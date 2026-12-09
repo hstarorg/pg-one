@@ -16,7 +16,7 @@ export function getSession(signal: AbortSignal) {
   return request<Session>("/session", { signal });
 }
 
-export function setupAdministrator(credentials: Credentials & { setupToken: string }) {
+export function setupAdministrator(credentials: Credentials) {
   return request<Session>("/setup", { method: "POST", data: credentials });
 }
 

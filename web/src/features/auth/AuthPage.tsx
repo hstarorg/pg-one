@@ -25,7 +25,7 @@ export function AuthPage({ mode }: { mode: "setup" | "login" }) {
     setError("");
     try {
       const session = setup
-        ? await setupAdministrator({ ...credentials, setupToken: String(form.get("setupToken") ?? "") })
+        ? await setupAdministrator(credentials)
         : await signIn(credentials);
       await updateSession(session);
     } catch (cause) {
@@ -39,20 +39,6 @@ export function AuthPage({ mode }: { mode: "setup" | "login" }) {
     <Panel title={setup ? "Set up pg-one" : "Sign in to pg-one"}>
       {setup && <p>Create the administrator account for this installation.</p>}
       <form className="form" onSubmit={submit} aria-busy={pending}>
-        {setup && (
-          <div className="field">
-            <Label htmlFor="setup-token">Setup token</Label>
-            <Input
-              id="setup-token"
-              name="setupToken"
-              type="password"
-              autoComplete="off"
-              aria-describedby="setup-hint"
-              required
-            />
-            <small id="setup-hint">Use the token set when starting pg-one.</small>
-          </div>
-        )}
         <div className="field">
           <Label htmlFor="username">Username</Label>
           <Input id="username" autoComplete="username" name="username" maxLength={64} required />

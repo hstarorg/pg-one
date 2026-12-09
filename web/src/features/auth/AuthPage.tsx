@@ -36,7 +36,7 @@ export function AuthPage({ mode }: { mode: "setup" | "login" }) {
   }
 
   return (
-    <Panel title={setup ? "Set up pg-one" : "Sign in to pg-one"}>
+    <Panel title={setup ? "Set up PGOne" : "Sign in to PGOne"}>
       {setup && <p>Create the administrator account for this installation.</p>}
       <form className="form" onSubmit={submit} aria-busy={pending}>
         <div className="field">

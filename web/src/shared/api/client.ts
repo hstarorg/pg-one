@@ -30,7 +30,7 @@ export async function request<T>(
     const message =
       error && typeof error === "object" && "message" in error && typeof error.message === "string"
         ? error.message
-        : "pg-one could not complete the request.";
+        : "PGOne could not complete the request.";
     throw new APIError(message, response.status);
   }
 
@@ -39,5 +39,5 @@ export async function request<T>(
 }
 
 export function errorMessage(error: unknown) {
-  return error instanceof APIError ? error.message : "Could not reach pg-one. Try again.";
+  return error instanceof APIError ? error.message : "Could not reach PGOne. Try again.";
 }

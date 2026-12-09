@@ -37,14 +37,13 @@ type sessionState struct {
 
 func (r authRoutes) setup(c *echo.Context) error {
 	var input struct {
-		SetupToken string `json:"setupToken"`
-		Username   string `json:"username"`
-		Password   string `json:"password"`
+		Username string `json:"username"`
+		Password string `json:"password"`
 	}
 	if err := reply.DecodeJSON(c, &input); err != nil {
 		return err
 	}
-	if err := r.auth.Setup(c.Request().Context(), input.SetupToken, input.Username, input.Password); err != nil {
+	if err := r.auth.Setup(c.Request().Context(), input.Username, input.Password); err != nil {
 		return err
 	}
 	return c.JSON(http.StatusCreated, sessionState{Initialized: true})

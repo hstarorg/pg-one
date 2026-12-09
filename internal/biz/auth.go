@@ -17,12 +17,10 @@ import (
 )
 
 var (
-	ErrSetupDisabled = errors.New("setup token is unavailable")
-	ErrSetupToken    = errors.New("invalid setup token")
-	ErrInitialized   = errors.New("administrator already exists")
-	ErrCredentials   = errors.New("incorrect username or password")
-	ErrSession       = errors.New("session is missing or expired")
-	ErrAuthBusy      = errors.New("authentication is busy")
+	ErrInitialized = errors.New("administrator already exists")
+	ErrCredentials = errors.New("incorrect username or password")
+	ErrSession     = errors.New("session is missing or expired")
+	ErrAuthBusy    = errors.New("authentication is busy")
 )
 
 const SessionLifetime = 12 * time.Hour
@@ -36,18 +34,14 @@ type Session struct {
 func (s Session) Username() string { return s.admin.Username }
 
 type Auth struct {
-	store       *data.AuthStore
-	setupDigest [sha256.Size]byte
-	setupOn     bool
-	hashSlots   chan struct{}
+	store     *data.AuthStore
+	hashSlots chan struct{}
 }
 
-func NewAuth(store *data.AuthStore, setupToken string) *Auth {
+func NewAuth(store *data.AuthStore) *Auth {
 	return &Auth{
-		store:       store,
-		setupDigest: sha256.Sum256([]byte(setupToken)),
-		setupOn:     setupToken != "",
-		hashSlots:   make(chan struct{}, 2),
+		store:     store,
+		hashSlots: make(chan struct{}, 2),
 	}
 }
 
@@ -56,20 +50,13 @@ func (a *Auth) Initialized(ctx context.Context) (bool, error) {
 	return found, err
 }
 
-func (a *Auth) Setup(ctx context.Context, setupToken, username, password string) error {
+func (a *Auth) Setup(ctx context.Context, username, password string) error {
 	initialized, err := a.Initialized(ctx)
 	if err != nil {
 		return err
 	}
 	if initialized {
 		return ErrInitialized
-	}
-	if !a.setupOn {
-		return ErrSetupDisabled
-	}
-	provided := sha256.Sum256([]byte(setupToken))
-	if !hmac.Equal(provided[:], a.setupDigest[:]) {
-		return ErrSetupToken
 	}
 	username = strings.TrimSpace(username)
 	if utf8.RuneCountInString(username) < 1 || len(username) > 64 {

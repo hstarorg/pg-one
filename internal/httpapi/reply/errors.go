@@ -44,10 +44,6 @@ func HandleError(c *echo.Context, err error) {
 	case errors.As(err, &fieldErr):
 		status, body.Code, body.Message = http.StatusBadRequest, "invalid_field", fieldErr.Message
 		body.FieldErrors = map[string]string{fieldErr.Field: fieldErr.Message}
-	case errors.Is(err, biz.ErrSetupDisabled):
-		status, body.Code, body.Message = http.StatusServiceUnavailable, "setup_disabled", "Set PGONE_SETUP_TOKEN and restart pg-one to begin setup."
-	case errors.Is(err, biz.ErrSetupToken):
-		status, body.Code, body.Message = http.StatusForbidden, "invalid_setup_token", "The setup token is incorrect."
 	case errors.Is(err, biz.ErrInitialized):
 		status, body.Code, body.Message = http.StatusConflict, "already_initialized", "The administrator account has already been set up."
 	case errors.Is(err, biz.ErrCredentials):

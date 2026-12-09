@@ -16,11 +16,8 @@ import (
 )
 
 func TestAdministratorLifecycle(t *testing.T) {
-	const (
-		origin = "https://pg-one.example"
-		token  = "test-setup-token-for-local-tests"
-	)
-	handler := newTestApp(t, token, origin, nil)
+	const origin = "https://pg-one.example"
+	handler := newTestApp(t, origin, nil)
 	type sessionState struct {
 		Initialized   bool   `json:"initialized"`
 		Authenticated bool   `json:"authenticated"`
@@ -48,7 +45,11 @@ func TestAdministratorLifecycle(t *testing.T) {
 	if state := session(send("GET", "/api/v1/session", "", nil, 200)); state.Initialized {
 		t.Fatal("new installation is marked as initialized")
 	}
-	setup := `{"setupToken":"` + token + `","username":"admin","password":"initial-test-password"}`
+	setup := `{"username":"admin","password":"initial-test-password"}`
+	foreignSetup := httptest.NewRequest("POST", "/api/v1/setup", strings.NewReader(setup))
+	foreignSetup.Header.Set("Content-Type", "application/json")
+	foreignSetup.Header.Set("Origin", "https://another.example")
+	assertStatus(t, handler, foreignSetup, http.StatusForbidden)
 	send("POST", "/api/v1/setup", setup, nil, 201)
 	send("POST", "/api/v1/setup", setup, nil, 409)
 	send("POST", "/api/v1/session", `{"username":"admin","password":"invalid"}`, nil, 401)
@@ -110,7 +111,7 @@ func TestSPAFallbackDoesNotServeHTMLForUnknownAPIsOrAssets(t *testing.T) {
 		"index.html":    {Data: []byte("<title>pg-one</title>")},
 		"assets/app.js": {Data: []byte("const app = {};")},
 	}
-	handler := newTestApp(t, "", "", assets)
+	handler := newTestApp(t, "", assets)
 	for _, tc := range []struct {
 		path, wantType string
 		status         int
@@ -134,14 +135,14 @@ func TestSPAFallbackDoesNotServeHTMLForUnknownAPIsOrAssets(t *testing.T) {
 	}
 }
 
-func newTestApp(t *testing.T, token, origin string, assets fs.FS) http.Handler {
+func newTestApp(t *testing.T, origin string, assets fs.FS) http.Handler {
 	t.Helper()
 	db, err := data.OpenSQLite(t.Context(), filepath.Join(t.TempDir(), "test.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	auth := biz.NewAuth(data.NewAuthStore(db), token)
+	auth := biz.NewAuth(data.NewAuthStore(db))
 	return httpapi.New(auth, db.PingContext, assets, origin)
 }
 

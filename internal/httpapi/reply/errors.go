@@ -1,0 +1,74 @@
+package reply
+
+import (
+	"errors"
+	"net/http"
+
+	"github.com/hstarorg/pg-one/internal/biz"
+	"github.com/labstack/echo/v5"
+)
+
+type Error struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+func NewError(status int, code, message string) *Error {
+	return &Error{Status: status, Code: code, Message: message}
+}
+
+func (e *Error) Error() string   { return e.Message }
+func (e *Error) StatusCode() int { return e.Status }
+
+type errorBody struct {
+	Code        string            `json:"code"`
+	Message     string            `json:"message"`
+	RequestID   string            `json:"requestId,omitempty"`
+	FieldErrors map[string]string `json:"fieldErrors,omitempty"`
+}
+
+func HandleError(c *echo.Context, err error) {
+	if response, _ := echo.UnwrapResponse(c.Response()); response != nil && response.Committed {
+		return
+	}
+
+	status := echo.StatusCode(err)
+	body := errorBody{RequestID: c.Response().Header().Get("X-Request-ID")}
+	var apiErr *Error
+	var fieldErr *biz.FieldError
+
+	switch {
+	case errors.As(err, &apiErr):
+		status, body.Code, body.Message = apiErr.Status, apiErr.Code, apiErr.Message
+	case errors.As(err, &fieldErr):
+		status, body.Code, body.Message = http.StatusBadRequest, "invalid_field", fieldErr.Message
+		body.FieldErrors = map[string]string{fieldErr.Field: fieldErr.Message}
+	case errors.Is(err, biz.ErrSetupDisabled):
+		status, body.Code, body.Message = http.StatusServiceUnavailable, "setup_disabled", "Set PGONE_SETUP_TOKEN and restart pg-one to begin setup."
+	case errors.Is(err, biz.ErrSetupToken):
+		status, body.Code, body.Message = http.StatusForbidden, "invalid_setup_token", "The setup token is incorrect."
+	case errors.Is(err, biz.ErrInitialized):
+		status, body.Code, body.Message = http.StatusConflict, "already_initialized", "The administrator account has already been set up."
+	case errors.Is(err, biz.ErrCredentials):
+		status, body.Code, body.Message = http.StatusUnauthorized, "invalid_credentials", "Check your username and password and try again."
+	case errors.Is(err, biz.ErrSession):
+		status, body.Code, body.Message = http.StatusUnauthorized, "session_expired", "Sign in to continue."
+	case errors.Is(err, biz.ErrAuthBusy):
+		status, body.Code, body.Message = http.StatusTooManyRequests, "auth_busy", "Please wait a moment and try again."
+	case status == http.StatusNotFound:
+		body.Code, body.Message = "not_found", "That page or endpoint does not exist."
+	case status >= 400 && status < 500:
+		body.Code, body.Message = "request_rejected", http.StatusText(status)
+	default:
+		c.Logger().Error("request failed", "request_id", body.RequestID, "error", err)
+		status, body.Code, body.Message = http.StatusInternalServerError, "internal_error", "pg-one could not complete this request."
+	}
+
+	c.Response().Header().Set("Cache-Control", "no-store")
+	if c.Request().Method == http.MethodHead {
+		_ = c.NoContent(status)
+		return
+	}
+	_ = c.JSON(status, body)
+}

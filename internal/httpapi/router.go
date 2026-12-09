@@ -1,0 +1,39 @@
+package httpapi
+
+import (
+	"context"
+	"io/fs"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/hstarorg/pg-one/internal/biz"
+	"github.com/hstarorg/pg-one/internal/httpapi/reply"
+	"github.com/hstarorg/pg-one/internal/httpapi/routes"
+	"github.com/labstack/echo/v5"
+	"github.com/labstack/echo/v5/middleware"
+)
+
+func New(auth *biz.Auth, ping func(context.Context) error, assets fs.FS, publicOrigin string) *echo.Echo {
+	e := echo.New()
+	e.HTTPErrorHandler = reply.HandleError
+	e.Use(middleware.RequestID(), middleware.Recover(), securityHeaders)
+	e.GET("/healthz", func(c *echo.Context) error {
+		ctx, cancel := context.WithTimeout(c.Request().Context(), time.Second)
+		defer cancel()
+		if err := ping(ctx); err != nil {
+			return reply.NewError(http.StatusServiceUnavailable, "database_unavailable", "The application database is unavailable.")
+		}
+		return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
+	})
+
+	api := e.Group("/api/v1", browserAPI(publicOrigin))
+	routes.MountAuth(api, auth, strings.HasPrefix(publicOrigin, "https://"), func(next routes.SessionHandler) echo.HandlerFunc {
+		return protectSession(auth, next)
+	})
+	if assets != nil {
+		e.GET("/*", staticHandler(assets))
+		e.HEAD("/*", staticHandler(assets))
+	}
+	return e
+}

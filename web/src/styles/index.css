@@ -7,6 +7,8 @@
   --color-foreground: var(--foreground);
   --color-card: var(--card);
   --color-card-foreground: var(--foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
   --color-primary: var(--primary);
   --color-primary-foreground: var(--primary-foreground);
   --color-secondary: var(--accent);
@@ -19,6 +21,7 @@
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
+  --font-mono: var(--mono);
 }
 
 :root {
@@ -32,6 +35,8 @@
   --background: #f5f5f1;
   --foreground: #202333;
   --card: #fff;
+  --popover: #fff;
+  --popover-foreground: #202333;
   --primary: #40336c;
   --primary-foreground: #fff;
   --muted: #eeedf3;
@@ -51,6 +56,7 @@ a { color: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: wait; }
 :focus-visible { outline: 3px solid var(--ring); outline-offset: 3px; }
+[data-slot="select-item"]:focus-visible { outline: none; }
 
 .shell { min-height: 100svh; }
 .topbar {
@@ -121,6 +127,16 @@ button:disabled { cursor: wait; }
   background: #fcfcfa;
   color: inherit;
   font-size: 16px;
+}
+.field [data-slot="select-trigger"] {
+  width: 100%;
+  min-height: 43px;
+  padding: 8px 11px;
+  border-color: var(--input);
+  border-radius: 4px;
+  background: #fcfcfa;
+  color: inherit;
+  font-size: 14px;
 }
 .field small { color: var(--muted-foreground); font-weight: 450; font-size: 13px; line-height: 1.4; }
 .actions { display: flex; flex-wrap: wrap; gap: 10px; }

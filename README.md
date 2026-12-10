@@ -4,7 +4,7 @@ Self-hosted PostgreSQL management for individual developers.
 
 ## Development
 
-Requires Go 1.27.4, Node.js 24, and pnpm 12.28.0.
+Requires Go 1.27.4, Node.js 26, and pnpm 12.28.0.
 
 Run the backend and frontend in separate terminals:
 

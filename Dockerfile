@@ -1,4 +1,4 @@
-FROM node:24-bookworm-slim AS frontend
+FROM node:26-bookworm-slim AS frontend
 RUN corepack enable pnpm
 WORKDIR /app/web
 COPY web/package.json web/pnpm-lock.yaml ./

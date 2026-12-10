@@ -108,35 +108,6 @@ export function NewServerPage({ onAdd }: { onAdd: (details: ServerDetails) => vo
     }, 260);
   }
 
-  function fillSamplePreset(preset: "local" | "prod-tls") {
-    setFormError("");
-    if (preset === "local") {
-      setName((prev) => prev || "Local PostgreSQL 17");
-      setHost("127.0.0.1");
-      setPort("5432");
-      setMaintenanceDatabase("postgres");
-      setTlsMode("prefer");
-      setCaCertRef("");
-      setAdminUsername("postgres");
-      setAdminPassword("local-dev-secret");
-      setQueryConnectionEnabled(true);
-      setQueryUsername("app_readonly");
-      setQueryPassword("readonly-secret");
-    } else {
-      setName("Prod Primary · ap-northeast");
-      setHost("pg-prod-01.internal");
-      setPort("5432");
-      setMaintenanceDatabase("postgres");
-      setTlsMode("verify-full");
-      setCaCertRef("/etc/pg-one/certs/internal-root-ca.pem");
-      setAdminUsername("pgone_admin");
-      setAdminPassword("prod-admin-scram-secret");
-      setQueryConnectionEnabled(true);
-      setQueryUsername("pgone_reader");
-      setQueryPassword("prod-reader-scram-secret");
-    }
-  }
-
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setFormError("");
@@ -198,7 +169,7 @@ export function NewServerPage({ onAdd }: { onAdd: (details: ServerDetails) => vo
     : "host:5432/postgres";
 
   return (
-    <section className="w-full max-w-5xl" aria-labelledby="register-server-heading">
+    <section className="mx-auto w-full max-w-6xl" aria-labelledby="register-server-heading">
       <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
         <div>
           <div className="mb-2 flex items-center gap-2 text-sm text-muted-foreground">
@@ -215,15 +186,6 @@ export function NewServerPage({ onAdd }: { onAdd: (details: ServerDetails) => vo
             Register an existing PostgreSQL cluster with separate admin and read-only query roles. Passwords are only
             used during verification and never echoed back.
           </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs text-muted-foreground">Mock presets:</span>
-          <Button type="button" variant="outline" size="sm" onClick={() => fillSamplePreset("local")}>
-            Fill local dev
-          </Button>
-          <Button type="button" variant="outline" size="sm" onClick={() => fillSamplePreset("prod-tls")}>
-            Fill TLS prod
-          </Button>
         </div>
       </div>
 
@@ -495,20 +457,12 @@ export function NewServerPage({ onAdd }: { onAdd: (details: ServerDetails) => vo
                 credentials, and PostgreSQL cluster identity.
               </p>
               <div className="rounded-md border border-border bg-muted/40 px-3.5 py-3 text-xs text-muted-foreground">
-                <p className="font-semibold text-foreground">Tip for mock preview</p>
+                <p className="font-semibold text-foreground">Verification checks</p>
                 <ul className="mt-1.5 list-disc space-y-1 pl-4">
-                  <li>
-                    Use <strong>Fill local dev</strong> or enter any password to simulate a healthy cluster probe.
-                  </li>
-                  <li>
-                    Include <code className="font-mono">unreachable</code> in Host to preview a network timeout.
-                  </li>
-                  <li>
-                    Choose <code className="font-mono">verify-full</code> without a CA path to preview a TLS error.
-                  </li>
-                  <li>
-                    Enter <code className="font-mono">wrong</code> as a password to preview an authentication failure.
-                  </li>
+                  <li>TCP socket reachability &amp; round-trip latency</li>
+                  <li>TLS handshake &amp; server certificate CA chain</li>
+                  <li>Admin role privileges on maintenance database</li>
+                  <li>Isolated <code className="font-mono">READ ONLY</code> session check for query role</li>
                 </ul>
               </div>
             </div>

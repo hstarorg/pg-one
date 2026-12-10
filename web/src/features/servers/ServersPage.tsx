@@ -4,7 +4,7 @@ import { formatServerAddress, serverPath, type MockServer } from "./mockServers"
 
 export function ServersPage({ servers, currentServerId }: { servers: MockServer[]; currentServerId?: string }) {
   return (
-    <section className="w-full max-w-4xl" aria-labelledby="servers-heading">
+    <section className="mx-auto w-full max-w-5xl" aria-labelledby="servers-heading">
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 id="servers-heading" className="text-3xl font-bold tracking-tight">

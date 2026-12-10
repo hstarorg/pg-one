@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+      - dev
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    name: Backend Integration Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify Go build & vet
+        run: |
+          go vet ./...
+          go build ./cmd/pg-one
+
+      - name: Run integration tests
+        run: go test -race -v ./tests/integration/...
+
+  e2e:
+    name: Frontend Build & Full-Stack E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Enable Corepack (pnpm)
+        run: corepack enable pnpm
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: |
+            web/pnpm-lock.yaml
+            tests/e2e/pnpm-lock.yaml
+
+      - name: Install frontend & E2E dependencies
+        run: |
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir tests/e2e install --frozen-lockfile
+
+      - name: Typecheck & build frontend
+        run: pnpm --dir web build
+
+      - name: Install Playwright Chromium
+        run: pnpm --dir tests/e2e exec playwright install --with-deps chromium
+
+      - name: Run full-stack Playwright E2E tests
+        env:
+          PGONE_SKIP_WEB_BUILD: "1"
+        run: pnpm --dir tests/e2e test
+
+      - name: Upload Playwright failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-test-results
+          path: tests/e2e/test-results/
+          retention-days: 7

@@ -1,0 +1,91 @@
+package integration_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+
+	"github.com/hstarorg/pg-one/internal/biz"
+	"github.com/hstarorg/pg-one/internal/data"
+	"github.com/hstarorg/pg-one/internal/httpapi"
+)
+
+type TestServer struct {
+	T      *testing.T
+	Origin string
+	Server *httptest.Server
+	Client *http.Client
+}
+
+func NewTestServer(t *testing.T, publicOrigin string, assets fs.FS) *TestServer {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "pg-one-integration.sqlite")
+	db, err := data.OpenSQLite(t.Context(), dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	auth := biz.NewAuth(data.NewAuthStore(db))
+	ts := httptest.NewUnstartedServer(nil)
+	origin := publicOrigin
+	if origin == "" {
+		ts.Start()
+		origin = ts.URL
+		ts.Config.Handler = httpapi.New(auth, db.PingContext, assets, origin)
+	} else {
+		ts.Config.Handler = httpapi.New(auth, db.PingContext, assets, origin)
+		ts.Start()
+	}
+	t.Cleanup(ts.Close)
+
+	return &TestServer{
+		T:      t,
+		Origin: origin,
+		Server: ts,
+		Client: ts.Client(),
+	}
+}
+
+func (s *TestServer) RequestJSON(method, path string, payload any, cookie *http.Cookie) (*http.Response, []byte) {
+	s.T.Helper()
+	var bodyReader *bytes.Reader
+	if payload == nil {
+		bodyReader = bytes.NewReader(nil)
+	} else {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			s.T.Fatalf("marshal payload: %v", err)
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+
+	req, err := http.NewRequestWithContext(s.T.Context(), method, s.Server.URL+path, bodyReader)
+	if err != nil {
+		s.T.Fatalf("new request: %v", err)
+	}
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Accept", "application/json")
+	if method != http.MethodGet && method != http.MethodHead {
+		req.Header.Set("Origin", s.Origin)
+	}
+	if cookie != nil {
+		req.AddCookie(cookie)
+	}
+
+	resp, err := s.Client.Do(req)
+	if err != nil {
+		s.T.Fatalf("%s %s failed: %v", method, path, err)
+	}
+	defer resp.Body.Close()
+
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(resp.Body)
+	return resp, buf.Bytes()
+}

@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   integration:
-    name: Backend Integration Tests
+    name: Backend Integration Tests & Coverage
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -33,8 +33,44 @@ jobs:
           go vet ./...
           go build ./cmd/pg-one
 
-      - name: Run integration tests
-        run: go test -race -v ./tests/integration/...
+      - name: Run unit & integration tests with coverage
+        run: |
+          COV_DIR="${{ runner.temp }}/backend-coverage"
+          mkdir -p "$COV_DIR"
+          PGONE_TEST_COVERAGE_DIR="$COV_DIR" make test-unit
+          PGONE_TEST_COVERAGE_DIR="$COV_DIR" make test-integration
+
+      - name: Generate coverage summary and HTML report
+        run: |
+          COV_DIR="${{ runner.temp }}/backend-coverage"
+          OUT_DIR="${{ runner.temp }}/backend-coverage-report"
+          mkdir -p "$OUT_DIR"
+
+          go tool covdata textfmt -i="$COV_DIR" -o="$OUT_DIR/coverage.out"
+          go tool cover -html="$OUT_DIR/coverage.out" -o="$OUT_DIR/coverage.html"
+
+          {
+            echo "## Backend Test Coverage"
+            echo ""
+            echo "| Package | Statements |"
+            echo "| --- | ---: |"
+            go tool covdata percent -i="$COV_DIR" \
+              | awk '{sub(/^github\.com\/hstarorg\/pg-one\//, "", $1); printf "| `%s` | %s |\n", $1, $3}'
+            TOTAL=$(go tool cover -func="$OUT_DIR/coverage.out" | awk '/^total:/ {print $3}')
+            echo "| **Total** | **${TOTAL}** |"
+            echo ""
+            echo "Download the \`backend-coverage-report\` artifact below to view the interactive line-by-line \`coverage.html\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage HTML artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: backend-coverage-report
+          path: |
+            ${{ runner.temp }}/backend-coverage-report/coverage.html
+            ${{ runner.temp }}/backend-coverage-report/coverage.out
+          retention-days: 14
+          if-no-files-found: error
 
   e2e:
     name: Frontend Build & Full-Stack E2E
@@ -76,7 +112,7 @@ jobs:
       - name: Run full-stack Playwright E2E tests
         env:
           PGONE_SKIP_WEB_BUILD: "1"
-        run: pnpm --dir tests/e2e test
+        run: make test-e2e
 
       - name: Upload Playwright failure artifacts
         if: failure()

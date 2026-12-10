@@ -124,6 +124,18 @@ func TestSplitAndReviewTicketSQL(t *testing.T) {
 		if !resDb.HasErrors {
 			t.Fatalf("expected CREATE DATABASE to produce blocking error")
 		}
+		for _, escapeSQL := range []string{
+			"SET ROLE postgres; DROP TABLE public.orders;",
+			"SET LOCAL ROLE pgone_admin;",
+			"RESET ROLE;",
+			"SET SESSION AUTHORIZATION postgres;",
+			"DISCARD ALL;",
+		} {
+			resEsc := sqlguard.SplitAndReviewTicketSQL(escapeSQL, "DDL", "single_tx")
+			if !resEsc.HasErrors {
+				t.Fatalf("expected role escape %q to produce blocking error", escapeSQL)
+			}
+		}
 	})
 
 	t.Run("blocks CONCURRENTLY in single_tx but allows in autocommit", func(t *testing.T) {

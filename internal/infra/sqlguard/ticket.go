@@ -119,6 +119,18 @@ func SplitAndReviewTicketSQL(rawSQL, ticketKind, txMode string) TicketBatchAnaly
 			continue
 		}
 
+		// Rule 1b: Session / role identity escape inside ticket SQL is prohibited
+		if isSessionRoleEscapeStatement(toks) {
+			findings = append(findings, ReviewFinding{
+				RuleID:         "pg.security.no-inline-set-role",
+				Level:          "error",
+				StatementIndex: stmtNo,
+				Title:          fmt.Sprintf("Statement #%d: Inline SET/RESET ROLE or SET SESSION AUTHORIZATION is prohibited", stmtNo),
+				Detail:         "Select the desired PostgreSQL Execution role in the right-hand Rollout Configuration panel so PGOne enforces and audits the exact execution identity.",
+			})
+			continue
+		}
+
 		// Rule 2: Cluster-level CREATE/DROP/ALTER DATABASE belongs to Databases management
 		if (firstWord == "CREATE" || firstWord == "DROP" || firstWord == "ALTER") && secondWord == "DATABASE" {
 			findings = append(findings, ReviewFinding{
@@ -294,6 +306,37 @@ func isTxControlStatement(toks []Token) bool {
 		if len(toks) > 1 && toks[1].Kind == TokenWord && toks[1].Value == "TRANSACTION" {
 			return true
 		}
+	}
+	return false
+}
+
+func isSessionRoleEscapeStatement(toks []Token) bool {
+	if len(toks) == 0 || toks[0].Kind != TokenWord {
+		return false
+	}
+	switch toks[0].Value {
+	case "SET":
+		idx := 1
+		if idx < len(toks) && toks[idx].Kind == TokenWord && (toks[idx].Value == "LOCAL" || toks[idx].Value == "SESSION") {
+			if idx+1 < len(toks) && toks[idx+1].Kind == TokenWord && toks[idx+1].Value == "AUTHORIZATION" {
+				return true
+			}
+			idx++
+		}
+		if idx < len(toks) && toks[idx].Kind == TokenWord && toks[idx].Value == "ROLE" {
+			return true
+		}
+	case "RESET":
+		if len(toks) > 1 && toks[1].Kind == TokenWord {
+			if toks[1].Value == "ROLE" || toks[1].Value == "ALL" {
+				return true
+			}
+			if toks[1].Value == "SESSION" && len(toks) > 2 && toks[2].Kind == TokenWord && toks[2].Value == "AUTHORIZATION" {
+				return true
+			}
+		}
+	case "DISCARD":
+		return true
 	}
 	return false
 }

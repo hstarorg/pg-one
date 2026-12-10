@@ -504,6 +504,129 @@ func TestTicketsTransactionalRolloutIdempotencyRollbackCancelAndReconciliationIn
 	if doneOID.Status != "failed" || doneOID.ErrorCode != "target_changed" {
 		t.Fatalf("expected failed with target_changed, got status=%s code=%s msg=%s", doneOID.Status, doneOID.ErrorCode, doneOID.ErrorMessage)
 	}
+
+	// 10. ExecutionRole (SET LOCAL ROLE) + Roles & Grants app_owner / app_ro Default Privileges end-to-end loop
+	suffix := time.Now().UnixNano() % 100000
+	ownerRoleName := fmt.Sprintf("shop_owner_%d", suffix)
+	roRoleName := fmt.Sprintf("shop_ro_%d", suffix)
+	roPass := "ShopRoSecret99!"
+	t.Cleanup(func() {
+		dropRoleDirect(t, pg, roRoleName)
+		dropRoleDirect(t, pg, ownerRoleName)
+	})
+
+	createRole := func(name, pass string) int64 {
+		r, b := ts.RequestJSON(http.MethodPost, "/api/v1/servers/"+srv1.ID+"/roles", map[string]any{
+			"name":     name,
+			"canLogin": true,
+			"password": pass,
+		}, cookie)
+		if r.StatusCode != http.StatusCreated {
+			t.Fatalf("create role %s = %d: %s", name, r.StatusCode, string(b))
+		}
+		var out struct {
+			OID int64 `json:"oid"`
+		}
+		_ = json.Unmarshal(b, &out)
+		return out.OID
+	}
+	ownerOID := createRole(ownerRoleName, "ShopOwnerSecret99!")
+	roOID := createRole(roRoleName, roPass)
+
+	// Grant app_owner on schema "shop" (creating schema) and app_ro with ALTER DEFAULT PRIVILEGES FOR ROLE shop_owner
+	resp, body = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/roles/%d/grant-templates", srv1.ID, ownerOID), map[string]any{
+		"databaseName":          dbName,
+		"scope":                 "schema",
+		"schemaName":            "shop",
+		"createSchemaIfMissing": true,
+		"template":              "app_owner",
+		"strictIsolation":       true,
+		"bindSearchPath":        true,
+	}, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("grant app_owner = %d: %s", resp.StatusCode, string(body))
+	}
+
+	resp, body = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/roles/%d/grant-templates", srv1.ID, roOID), map[string]any{
+		"databaseName":             dbName,
+		"scope":                    "schema",
+		"schemaName":               "shop",
+		"template":                 "app_ro",
+		"includeDefaultPrivileges": true,
+		"creatorRole":              ownerRoleName,
+		"strictIsolation":          true,
+		"bindSearchPath":           true,
+	}, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("grant app_ro = %d: %s", resp.StatusCode, string(body))
+	}
+
+	// Execute a DDL ticket with executionRole = shop_owner AND defaultSchema = "shop" using UNQUALIFIED table name `products`!
+	// Verifies SET LOCAL ROLE shop_owner + SET LOCAL search_path = "shop", pg_catalog work together seamlessly!
+	resp, body = ts.RequestJSON(http.MethodPost, "/api/v1/servers/"+srv1.ID+"/tickets", map[string]any{
+		"databaseId":      targetDB.ID,
+		"executionRole":   ownerRoleName,
+		"kind":            "DDL",
+		"title":           "Create unqualified products in defaultSchema shop as shop_owner",
+		"reason":          "Verify SET LOCAL ROLE + defaultSchema search_path",
+		"sqlText":         "CREATE TABLE products (id serial PRIMARY KEY, sku text NOT NULL); INSERT INTO products (sku) VALUES ('SKU-001');",
+		"confirmWarnings": true,
+		"config":          map[string]any{"defaultSchema": "shop", "timing": "immediate", "transactionMode": "single_tx"},
+	}, cookie)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("submit shop_owner DDL ticket = %d: %s", resp.StatusCode, string(body))
+	}
+	var ownerTkt biz.TicketDTO
+	_ = json.Unmarshal(body, &ownerTkt)
+	doneOwnerTkt := waitForTicketTerminalStatus(t, ts, cookie, srv1.ID, ownerTkt.ID, 10*time.Second)
+	if doneOwnerTkt.Status != "succeeded" || doneOwnerTkt.ExecutionRole != ownerRoleName {
+		t.Fatalf("shop_owner ticket = %+v", doneOwnerTkt)
+	}
+
+	// Connect directly as shop_ro and verify SELECT succeeds AND table owner is ownerRoleName!
+	func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		roDSN := fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=prefer", roRoleName, roPass, pg.Host, pg.Port, dbName)
+		roConn, err := pgx.Connect(ctx, roDSN)
+		if err != nil {
+			t.Fatalf("connect as %s: %v", roRoleName, err)
+		}
+		defer roConn.Close(context.Background())
+
+		var sku, tblOwner string
+		if err := roConn.QueryRow(ctx, `
+			SELECT p.sku, pg_get_userbyid(c.relowner)
+			FROM products p
+			JOIN pg_class c ON c.oid = 'shop.products'::regclass
+			LIMIT 1
+		`).Scan(&sku, &tblOwner); err != nil {
+			t.Fatalf("shop_ro SELECT on newly migrated shop.products failed: %v", err)
+		}
+		if sku != "SKU-001" || tblOwner != ownerRoleName {
+			t.Fatalf("sku=%q owner=%q, want SKU-001 / %q", sku, tblOwner, ownerRoleName)
+		}
+	}()
+
+	// Least-privilege sandbox check: submitting a DELETE DML ticket with executionRole = shop_ro MUST fail with 42501 insufficient_privilege!
+	resp, body = ts.RequestJSON(http.MethodPost, "/api/v1/servers/"+srv1.ID+"/tickets", map[string]any{
+		"databaseId":    targetDB.ID,
+		"executionRole": roRoleName,
+		"kind":          "DML",
+		"title":         "Unauthorized delete under shop_ro",
+		"reason":        "Verify SET LOCAL ROLE least-privilege enforcement",
+		"sqlText":       "DELETE FROM shop.products WHERE sku = 'SKU-001';",
+		"config":        map[string]any{"timing": "immediate", "transactionMode": "single_tx"},
+	}, cookie)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("submit shop_ro DML ticket = %d: %s", resp.StatusCode, string(body))
+	}
+	var roDmlTkt biz.TicketDTO
+	_ = json.Unmarshal(body, &roDmlTkt)
+	doneRoDml := waitForTicketTerminalStatus(t, ts, cookie, srv1.ID, roDmlTkt.ID, 10*time.Second)
+	if doneRoDml.Status != "failed" || doneRoDml.ErrorCode != "42501" {
+		t.Fatalf("expected shop_ro DELETE ticket to fail with 42501, got status=%s code=%s msg=%s", doneRoDml.Status, doneRoDml.ErrorCode, doneRoDml.ErrorMessage)
+	}
 }
 
 func queryAccountBalanceDirect(t *testing.T, pg pgTestTarget, dbName string, id int) int {

@@ -36,6 +36,7 @@ type PostgresTicketExecutor interface {
 }
 
 type TicketConfig struct {
+	DefaultSchema         string `json:"defaultSchema,omitempty"`
 	Timing                string `json:"timing"` // "immediate" | "scheduled" | "manual"
 	ScheduledAt           string `json:"scheduledAt,omitempty"`
 	TransactionMode       string `json:"transactionMode"`     // "single_tx" | "autocommit"
@@ -52,6 +53,8 @@ type TicketTargetSnapshot struct {
 	DatabaseID       string `json:"databaseId"`
 	DatabaseOID      int64  `json:"databaseOid"`
 	DatabaseName     string `json:"databaseName"`
+	DefaultSchema    string `json:"defaultSchema,omitempty"`
+	AdminRole        string `json:"adminRole,omitempty"`
 	ExecutionRole    string `json:"executionRole"`
 }
 
@@ -135,6 +138,7 @@ type ReviewTicketSQLRequest struct {
 
 type CreateTicketRequest struct {
 	DatabaseID         string       `json:"databaseId"`
+	ExecutionRole      string       `json:"executionRole,omitempty"`
 	Kind               string       `json:"kind"`
 	Title              string       `json:"title"`
 	Reason             string       `json:"reason"`
@@ -147,19 +151,21 @@ type CreateTicketRequest struct {
 }
 
 type UpdateDraftTicketRequest struct {
-	DatabaseID  string       `json:"databaseId"`
-	Kind        string       `json:"kind"`
-	Title       string       `json:"title"`
-	Reason      string       `json:"reason"`
-	SQLText     string       `json:"sqlText"`
-	RollbackSQL string       `json:"rollbackSql,omitempty"`
-	Config      TicketConfig `json:"config"`
-	Revision    int64        `json:"revision"`
+	DatabaseID    string       `json:"databaseId"`
+	ExecutionRole string       `json:"executionRole,omitempty"`
+	Kind          string       `json:"kind"`
+	Title         string       `json:"title"`
+	Reason        string       `json:"reason"`
+	SQLText       string       `json:"sqlText"`
+	RollbackSQL   string       `json:"rollbackSql,omitempty"`
+	Config        TicketConfig `json:"config"`
+	Revision      int64        `json:"revision"`
 }
 
 type ExecuteTicketRequest struct {
-	Revision        int64 `json:"revision,omitempty"`
-	ConfirmWarnings bool  `json:"confirmWarnings,omitempty"`
+	Revision        int64         `json:"revision,omitempty"`
+	ConfirmWarnings bool          `json:"confirmWarnings,omitempty"`
+	Config          *TicketConfig `json:"config,omitempty"`
 }
 
 type ReconcileJobRequest struct {
@@ -325,6 +331,11 @@ func (t *Tickets) Create(
 		return TicketDTO{}, false, err
 	}
 
+	execRole, err := resolveExecutionRole(req.ExecutionRole, srv.AdminConn.Username)
+	if err != nil {
+		return TicketDTO{}, false, err
+	}
+
 	kind, title, reason, sqlText, cfg, analysis, err := validateTicketFields(
 		req.Kind, req.Title, req.Reason, req.SQLText, req.Config, req.AsDraft, req.ConfirmWarnings,
 	)
@@ -348,7 +359,7 @@ func (t *Tickets) Create(
 			ParentTicketNumber: req.ParentTicketNumber,
 			ConfigJSON:         string(cfgBytes),
 			ReviewJSON:         string(revBytes),
-			ExecutionRole:      srv.AdminConn.Username,
+			ExecutionRole:      execRole,
 			CreatedBy:          actor,
 		})
 		if err != nil {
@@ -365,7 +376,9 @@ func (t *Tickets) Create(
 		DatabaseID:       dbRef.ID,
 		DatabaseOID:      dbRef.PostgresOID,
 		DatabaseName:     dbRef.Name,
-		ExecutionRole:    srv.AdminConn.Username,
+		DefaultSchema:    cfg.DefaultSchema,
+		AdminRole:        srv.AdminConn.Username,
+		ExecutionRole:    execRole,
 	}
 	snapBytes, _ := json.Marshal(snapshot)
 
@@ -378,7 +391,7 @@ func (t *Tickets) Create(
 	if opKey == "" {
 		opKey, _ = newWorkerOwnerID()
 	}
-	reqHash := hashTicketRequest(srv.ID, dbRef.ID, kind, title, reason, sqlText, cfg)
+	reqHash := hashTicketRequest(srv.ID, dbRef.ID, execRole, kind, title, reason, sqlText, cfg)
 
 	payloadBytes, _ := json.Marshal(TicketJobPayload{
 		Kind:       kind,
@@ -409,7 +422,7 @@ func (t *Tickets) Create(
 		Outcome:        "succeeded",
 		Target:         fmt.Sprintf("%s/%s", srv.Name, dbRef.Name),
 		TargetSnapshot: string(snapBytes),
-		Detail:         fmt.Sprintf("Submitted %s ticket %q (%d statement(s), mode=%s, timing=%s)", kind, title, len(analysis.Statements), cfg.TransactionMode, cfg.Timing),
+		Detail:         fmt.Sprintf("Submitted %s ticket %q as role %q (%d statement(s), mode=%s, timing=%s)", kind, title, execRole, len(analysis.Statements), cfg.TransactionMode, cfg.Timing),
 	}
 
 	created, dedup, err := t.store.CreateAndSubmit(ctx, data.TicketRecord{
@@ -425,7 +438,7 @@ func (t *Tickets) Create(
 		ConfigJSON:         string(cfgBytes),
 		ReviewJSON:         string(revBytes),
 		TargetSnapshot:     string(snapBytes),
-		ExecutionRole:      srv.AdminConn.Username,
+		ExecutionRole:      execRole,
 		CreatedBy:          actor,
 	}, job, auditEvt)
 	if errors.Is(err, data.ErrIdempotencyConflict) {
@@ -454,6 +467,10 @@ func (t *Tickets) UpdateDraft(
 	if err != nil {
 		return TicketDTO{}, err
 	}
+	execRole, err := resolveExecutionRole(req.ExecutionRole, srv.AdminConn.Username)
+	if err != nil {
+		return TicketDTO{}, err
+	}
 	kind, title, reason, sqlText, cfg, analysis, err := validateTicketFields(
 		req.Kind, req.Title, req.Reason, req.SQLText, req.Config, true, true,
 	)
@@ -476,7 +493,7 @@ func (t *Tickets) UpdateDraft(
 		RollbackSQL:   strings.TrimSpace(req.RollbackSQL),
 		ConfigJSON:    string(cfgBytes),
 		ReviewJSON:    string(revBytes),
-		ExecutionRole: srv.AdminConn.Username,
+		ExecutionRole: execRole,
 	}, req.Revision)
 	if errors.Is(err, data.ErrTicketAlreadySubmitted) {
 		return TicketDTO{}, ErrTicketImmutable
@@ -547,6 +564,13 @@ func (t *Tickets) Execute(
 
 	var cfg TicketConfig
 	_ = json.Unmarshal([]byte(existing.ConfigJSON), &cfg)
+	savedDefaultSchema := cfg.DefaultSchema
+	if req.Config != nil {
+		cfg = *req.Config
+		if strings.TrimSpace(cfg.DefaultSchema) == "" {
+			cfg.DefaultSchema = savedDefaultSchema
+		}
+	}
 	confirmWarnings := req.ConfirmWarnings || cfg.SkipSQLReviewWarnings
 
 	kind, title, reason, sqlText, normCfg, analysis, err := validateTicketFields(
@@ -556,12 +580,14 @@ func (t *Tickets) Execute(
 		return TicketDTO{}, err
 	}
 
-	// Explicit Execute call triggers immediate rollout unless scheduled in the future
-	availAt := time.Now().UTC()
-	if normCfg.Timing == "scheduled" {
-		if sched, sErr := computeAvailableAt(normCfg, availAt); sErr == nil && sched.After(availAt) {
-			availAt = sched
-		}
+	availAt, err := computeAvailableAt(normCfg, time.Now().UTC())
+	if err != nil {
+		return TicketDTO{}, err
+	}
+
+	execRole, err := resolveExecutionRole(existing.ExecutionRole, srv.AdminConn.Username)
+	if err != nil {
+		return TicketDTO{}, err
 	}
 
 	snapshot := TicketTargetSnapshot{
@@ -572,7 +598,9 @@ func (t *Tickets) Execute(
 		DatabaseID:       dbRef.ID,
 		DatabaseOID:      dbRef.PostgresOID,
 		DatabaseName:     dbRef.Name,
-		ExecutionRole:    srv.AdminConn.Username,
+		DefaultSchema:    cfg.DefaultSchema,
+		AdminRole:        srv.AdminConn.Username,
+		ExecutionRole:    execRole,
 	}
 	snapBytes, _ := json.Marshal(snapshot)
 	cfgBytes, _ := json.Marshal(normCfg)
@@ -582,7 +610,7 @@ func (t *Tickets) Execute(
 	if opKey == "" {
 		opKey = "exec_" + existing.ID
 	}
-	reqHash := hashTicketRequest(srv.ID, dbRef.ID, kind, title, reason, sqlText, normCfg)
+	reqHash := hashTicketRequest(srv.ID, dbRef.ID, execRole, kind, title, reason, sqlText, normCfg)
 
 	payloadBytes, _ := json.Marshal(TicketJobPayload{
 		TicketID:   existing.ID,
@@ -614,12 +642,12 @@ func (t *Tickets) Execute(
 		Outcome:        "succeeded",
 		Target:         fmt.Sprintf("%s/%s", srv.Name, dbRef.Name),
 		TargetSnapshot: string(snapBytes),
-		Detail:         fmt.Sprintf("Submitted draft #%d %q for execution (%d statement(s))", existing.Number, title, len(analysis.Statements)),
+		Detail:         fmt.Sprintf("Submitted draft #%d %q as role %q for execution (%d statement(s))", existing.Number, title, execRole, len(analysis.Statements)),
 	}
 
 	_, _, err = t.store.SubmitDraft(
 		ctx, srv.ID, existing.ID, req.Revision,
-		string(snapBytes), srv.AdminConn.Username, string(cfgBytes), string(revBytes),
+		string(snapBytes), execRole, string(cfgBytes), string(revBytes),
 		job, auditEvt,
 	)
 	if errors.Is(err, data.ErrIdempotencyConflict) {
@@ -635,7 +663,9 @@ func (t *Tickets) Execute(
 		return TicketDTO{}, err
 	}
 
-	t.notifyWorker()
+	if normCfg.Timing == "immediate" {
+		t.notifyWorker()
+	}
 	return t.Get(ctx, srv.ID, existing.ID)
 }
 
@@ -813,7 +843,11 @@ func (t *Tickets) runClaimedJob(appCtx context.Context, job data.JobRecord) {
 		t.finishClaimedJob(job, "failed", 0, "", "target_changed", "Server endpoint or target revision changed since ticket submission; clone into a new ticket to re-confirm.", "ticket.failed")
 		return
 	}
-	if snap.ExecutionRole != "" && srv.AdminConn.Username != snap.ExecutionRole {
+	if snap.AdminRole != "" && srv.AdminConn.Username != snap.AdminRole {
+		t.finishClaimedJob(job, "failed", 0, "", "target_changed", fmt.Sprintf("Server admin connection role changed from %q to %q since submission.", snap.AdminRole, srv.AdminConn.Username), "ticket.failed")
+		return
+	}
+	if snap.AdminRole == "" && snap.ExecutionRole != "" && srv.AdminConn.Username != snap.ExecutionRole {
 		t.finishClaimedJob(job, "failed", 0, "", "target_changed", fmt.Sprintf("Server admin execution role changed from %q to %q since submission.", snap.ExecutionRole, srv.AdminConn.Username), "ticket.failed")
 		return
 	}
@@ -850,9 +884,16 @@ func (t *Tickets) runClaimedJob(appCtx context.Context, job data.JobRecord) {
 		CARef:    srv.CARef,
 	}
 
+	defaultSchema := snap.DefaultSchema
+	if defaultSchema == "" {
+		defaultSchema = payload.Config.DefaultSchema
+	}
+
 	outcome := t.executor.Execute(execCtx, ep, postgres.TicketExecutionPlan{
 		ExpectedDatabaseOID: snap.DatabaseOID,
 		ExpectedSystemID:    snap.SystemIdentifier,
+		ExecutionRole:       snap.ExecutionRole,
+		DefaultSchema:       defaultSchema,
 		TransactionMode:     payload.Config.TransactionMode,
 		StatementTimeoutSec: payload.Config.StatementTimeoutSec,
 		LockTimeoutSec:      payload.Config.LockTimeoutSec,
@@ -1089,6 +1130,10 @@ func normalizeTxMode(m string) string {
 
 func normalizeTicketConfig(cfg TicketConfig) TicketConfig {
 	out := cfg
+	out.DefaultSchema = strings.TrimSpace(out.DefaultSchema)
+	if len(out.DefaultSchema) > 63 || strings.ContainsRune(out.DefaultSchema, 0) {
+		out.DefaultSchema = ""
+	}
 	switch strings.TrimSpace(out.Timing) {
 	case "scheduled", "manual":
 	default:
@@ -1140,10 +1185,24 @@ func computeAvailableAt(cfg TicketConfig, now time.Time) (time.Time, error) {
 	}
 }
 
-func hashTicketRequest(serverID, dbID, kind, title, reason, sqlText string, cfg TicketConfig) string {
+func resolveExecutionRole(rawRole, defaultAdminRole string) (string, error) {
+	role := strings.TrimSpace(rawRole)
+	if role == "" {
+		return defaultAdminRole, nil
+	}
+	if len(role) > 63 || strings.ContainsRune(role, 0) {
+		return "", &FieldError{
+			Field:   "executionRole",
+			Message: "Execution role must be a valid PostgreSQL identifier (1–63 bytes).",
+		}
+	}
+	return role, nil
+}
+
+func hashTicketRequest(serverID, dbID, execRole, kind, title, reason, sqlText string, cfg TicketConfig) string {
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%s|%s|%s|%s|%s|%s|%s|%s|%d|%d",
-		serverID, dbID, kind, title, reason, sqlText,
+	_, _ = fmt.Fprintf(h, "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%d|%d",
+		serverID, dbID, cfg.DefaultSchema, execRole, kind, title, reason, sqlText,
 		cfg.Timing, cfg.TransactionMode, cfg.StatementTimeoutSec, cfg.LockTimeoutSec,
 	)
 	return hex.EncodeToString(h.Sum(nil))

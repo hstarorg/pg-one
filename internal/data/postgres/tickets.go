@@ -23,6 +23,8 @@ type TicketStatementResult struct {
 type TicketExecutionPlan struct {
 	ExpectedDatabaseOID int64
 	ExpectedSystemID    string
+	ExecutionRole       string // optional target PostgreSQL role; when distinct from connection Username, switched via SET [LOCAL] ROLE
+	DefaultSchema       string // optional default schema bound via SET [LOCAL] search_path = "<schema>", pg_catalog
 	TransactionMode     string // "single_tx" | "autocommit"
 	StatementTimeoutSec int
 	LockTimeoutSec      int
@@ -161,15 +163,15 @@ func (e *TicketExecutor) Execute(
 	}
 
 	if txMode == "autocommit" {
-		return e.executeAutocommit(ctx, conn, plan, stmtTimeout, lockTimeout, start, liveDBOID)
+		return e.executeAutocommit(ctx, conn, ep.Username, plan, stmtTimeout, lockTimeout, start, liveDBOID)
 	}
-	return e.executeSingleTx(ctx, conn, ep.Database, plan, stmtTimeout, lockTimeout, start, liveDBOID)
+	return e.executeSingleTx(ctx, conn, ep.Database, ep.Username, plan, stmtTimeout, lockTimeout, start, liveDBOID)
 }
 
 func (e *TicketExecutor) executeSingleTx(
 	ctx context.Context,
 	conn *pgx.Conn,
-	dbName string,
+	dbName, sessionRole string,
 	plan TicketExecutionPlan,
 	stmtTimeout, lockTimeout time.Duration,
 	start time.Time,
@@ -217,6 +219,40 @@ func (e *TicketExecutor) executeSingleTx(
 			FailedStage:  "configure_timeouts",
 			ErrorCode:    code,
 			ErrorMessage: msg,
+		}
+	}
+
+	if targetRole := strings.TrimSpace(plan.ExecutionRole); targetRole != "" && targetRole != sessionRole {
+		roleSQL := fmt.Sprintf("SET LOCAL ROLE %s", pgx.Identifier{targetRole}.Sanitize())
+		if _, err := tx.Exec(ctx, roleSQL); err != nil {
+			_ = tx.Rollback(context.Background())
+			code, msg := describeTicketPgErr(err)
+			return TicketExecutionOutcome{
+				Outcome:           "failed",
+				DurationMs:        time.Since(start).Milliseconds(),
+				FailedStage:       "set_role",
+				ErrorCode:         code,
+				ErrorMessage:      fmt.Sprintf("Cannot switch execution role to %q (%s): %s", targetRole, code, msg),
+				ObservedDBOID:     liveDBOID,
+				ConfirmedRollback: true,
+			}
+		}
+	}
+
+	if targetSchema := strings.TrimSpace(plan.DefaultSchema); targetSchema != "" {
+		spSQL := fmt.Sprintf("SET LOCAL search_path = %s, pg_catalog", pgx.Identifier{targetSchema}.Sanitize())
+		if _, err := tx.Exec(ctx, spSQL); err != nil {
+			_ = tx.Rollback(context.Background())
+			code, msg := describeTicketPgErr(err)
+			return TicketExecutionOutcome{
+				Outcome:           "failed",
+				DurationMs:        time.Since(start).Milliseconds(),
+				FailedStage:       "set_search_path",
+				ErrorCode:         code,
+				ErrorMessage:      fmt.Sprintf("Cannot bind search_path to schema %q (%s): %s", targetSchema, code, msg),
+				ObservedDBOID:     liveDBOID,
+				ConfirmedRollback: true,
+			}
 		}
 	}
 
@@ -429,6 +465,7 @@ func (e *TicketExecutor) executeSingleTx(
 func (e *TicketExecutor) executeAutocommit(
 	ctx context.Context,
 	conn *pgx.Conn,
+	sessionRole string,
 	plan TicketExecutionPlan,
 	stmtTimeout, lockTimeout time.Duration,
 	start time.Time,
@@ -437,6 +474,38 @@ func (e *TicketExecutor) executeAutocommit(
 	// Set session-level timeouts for autocommit statements (such as CREATE INDEX CONCURRENTLY)
 	_, _ = conn.Exec(ctx, fmt.Sprintf("SET statement_timeout = '%dms'", stmtTimeout.Milliseconds()))
 	_, _ = conn.Exec(ctx, fmt.Sprintf("SET lock_timeout = '%dms'", lockTimeout.Milliseconds()))
+
+	if targetRole := strings.TrimSpace(plan.ExecutionRole); targetRole != "" && targetRole != sessionRole {
+		roleSQL := fmt.Sprintf("SET ROLE %s", pgx.Identifier{targetRole}.Sanitize())
+		if _, err := conn.Exec(ctx, roleSQL); err != nil {
+			code, msg := describeTicketPgErr(err)
+			return TicketExecutionOutcome{
+				Outcome:           "failed",
+				DurationMs:        time.Since(start).Milliseconds(),
+				FailedStage:       "set_role",
+				ErrorCode:         code,
+				ErrorMessage:      fmt.Sprintf("Cannot switch execution role to %q (%s): %s", targetRole, code, msg),
+				ObservedDBOID:     liveDBOID,
+				ConfirmedRollback: true,
+			}
+		}
+	}
+
+	if targetSchema := strings.TrimSpace(plan.DefaultSchema); targetSchema != "" {
+		spSQL := fmt.Sprintf("SET search_path = %s, pg_catalog", pgx.Identifier{targetSchema}.Sanitize())
+		if _, err := conn.Exec(ctx, spSQL); err != nil {
+			code, msg := describeTicketPgErr(err)
+			return TicketExecutionOutcome{
+				Outcome:           "failed",
+				DurationMs:        time.Since(start).Milliseconds(),
+				FailedStage:       "set_search_path",
+				ErrorCode:         code,
+				ErrorMessage:      fmt.Sprintf("Cannot bind search_path to schema %q (%s): %s", targetSchema, code, msg),
+				ObservedDBOID:     liveDBOID,
+				ConfirmedRollback: true,
+			}
+		}
+	}
 
 	results := make([]TicketStatementResult, 0, len(plan.Statements))
 

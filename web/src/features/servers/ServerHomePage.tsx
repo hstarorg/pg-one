@@ -1,14 +1,29 @@
 import { useState } from "react";
 import { Link } from "react-router";
+import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
-import { formatServerAddress, simulateConnectionProbe, type MockServer, type ProbeDiagnostic } from "./mockServers";
+import { useMockWorkspace } from "../workspace/mockWorkspace";
+import {
+  formatServerAddress,
+  serverPath,
+  simulateConnectionProbe,
+  type MockServer,
+  type ProbeDiagnostic,
+} from "./mockServers";
 
 export function ServerHomePage({ server }: { server: MockServer }) {
+  const { getWorkspace } = useMockWorkspace();
+  const ws = getWorkspace(server);
   const [liveProbe, setLiveProbe] = useState<ProbeDiagnostic | undefined>(server.probe);
   const [reprobing, setReprobing] = useState(false);
 
   const probe = liveProbe ?? server.probe;
+  const base = serverPath(server.id);
   const endpoint = `${formatServerAddress(server)}/${server.maintenanceDatabase}`;
+  const userDatabases = ws.databases.filter((d) => !d.isTemplate);
+  const latestBackup = ws.backupSets[0];
+  const recentTickets = ws.tickets.slice(0, 3);
+  const failedTickets = ws.tickets.filter((t) => t.status === "failed");
 
   function handleReprobe() {
     setReprobing(true);
@@ -27,11 +42,11 @@ export function ServerHomePage({ server }: { server: MockServer }) {
       });
       setLiveProbe(updated);
       setReprobing(false);
-    }, 240);
+    }, 220);
   }
 
   return (
-    <section className="w-full max-w-5xl" aria-labelledby="server-heading">
+    <section className="w-full min-w-0" aria-labelledby="server-heading">
       {/* Header */}
       <div className="mb-6 flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0">
@@ -39,186 +54,302 @@ export function ServerHomePage({ server }: { server: MockServer }) {
             <h1 id="server-heading" className="text-3xl font-bold tracking-tight wrap-anywhere">
               {server.name}
             </h1>
-            <span className="rounded-full border border-[#a9d5ba] bg-[#edf8f1] px-2.5 py-0.5 text-xs font-semibold text-[#1b6539]">
-              Connected (mock)
-            </span>
+            <Badge variant="ok">Connected</Badge>
+            {probe?.pgVersion && <Badge variant="mono">{probe.pgVersion}</Badge>}
           </div>
           <p className="mt-1.5 font-mono text-sm text-muted-foreground wrap-anywhere">
-            {endpoint}
-            {probe?.pgVersion ? ` · ${probe.pgVersion}` : ""}
+            {endpoint} · tls={server.tlsMode}
+            {probe?.checkedAt ? ` · Last probed ${new Date(probe.checkedAt).toLocaleTimeString()}` : ""}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          <Button type="button" variant="outline" className="min-h-10" onClick={handleReprobe} disabled={reprobing}>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button type="button" variant="outline" className="min-h-9" onClick={handleReprobe} disabled={reprobing}>
             {reprobing ? "Probing…" : "Re-test connection"}
           </Button>
-          <Button render={<Link to="/servers" />} variant="outline" className="min-h-10">
-            All servers
+          <Button render={<Link to={`${base}/sql`} />} variant="outline" className="min-h-9">
+            Open SQL workbench
+          </Button>
+          <Button render={<Link to={`${base}/tickets`} />} className="min-h-9">
+            New change ticket
           </Button>
         </div>
       </div>
 
-      {/* Top Health Strip */}
-      <div className="mb-6 grid gap-3 sm:grid-cols-3">
-        <StatusCard
+      {/* Independent Health Strip: Connection / Query Isolation / WAL & Backup Repo */}
+      <div className="mb-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <HealthCard
           title="Database connection"
           badge="Healthy"
-          tone="ok"
+          variant="ok"
           detail={
             probe
-              ? `${probe.pgVersion ?? "PostgreSQL"} · ${probe.latencyMs} ms round-trip`
+              ? `${probe.latencyMs} ms round-trip · admin="${server.adminUsername}"`
               : `TCP ${formatServerAddress(server)}`
           }
         />
-        <StatusCard
-          title="Query role isolation"
-          badge={server.queryConnectionEnabled && server.queryUsername ? "Isolated" : "Not configured"}
-          tone={server.queryConnectionEnabled && server.queryUsername ? "ok" : "warn"}
+        <HealthCard
+          title="Read-only query pool"
+          badge={server.queryConnectionEnabled && server.queryUsername ? "Isolated" : "Admin fallback"}
+          variant={server.queryConnectionEnabled && server.queryUsername ? "ok" : "warn"}
           detail={
             server.queryConnectionEnabled && server.queryUsername
-              ? `Read-only sessions run as "${server.queryUsername}"`
-              : "Catalog loads via admin role; SQL workbench awaits query role"
+              ? `SQL & previews isolated as "${server.queryUsername}"`
+              : "Configure a dedicated query role in Settings"
           }
         />
-        <StatusCard
-          title="WAL & pgBackRest backup"
-          badge="Pending setup"
-          tone="neutral"
-          detail="Stanza and repository not bound yet"
+        <HealthCard
+          title="WAL archiving"
+          badge={ws.backupRepo.walArchiveOk ? "Archiving OK" : "Check required"}
+          variant={ws.backupRepo.walArchiveOk ? "ok" : "warn"}
+          detail={`stanza="${ws.backupRepo.stanza}" · continuous WAL stream`}
+        />
+        <HealthCard
+          title="Backup repository"
+          badge={ws.backupRepo.status === "active" ? `${ws.backupRepo.kind.toUpperCase()} active` : "Pending"}
+          variant={ws.backupRepo.status === "active" ? "ok" : "neutral"}
+          detail={
+            latestBackup
+              ? `Latest ${latestBackup.type.toUpperCase()}: ${latestBackup.sizeLabel}`
+              : "No backup set observed yet"
+          }
         />
       </div>
 
-      <div className="grid gap-6 lg:grid-cols-[1.2fr_1fr]">
-        {/* Endpoint & Identity */}
-        <section className="rounded-lg border border-border bg-card" aria-labelledby="connection-heading">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-5 py-4">
-            <h2 id="connection-heading" className="font-semibold">
-              Cluster endpoint &amp; transport
-            </h2>
-            {probe?.checkedAt && (
-              <span className="text-xs text-muted-foreground">
-                Last probed {new Date(probe.checkedAt).toLocaleTimeString()}
-              </span>
-            )}
-          </div>
-          <dl className="grid gap-4 px-5 py-5 text-sm sm:grid-cols-2">
-            <div className="min-w-0">
-              <dt className="text-xs text-muted-foreground">Host</dt>
-              <dd className="mt-1 font-mono font-medium wrap-anywhere">{server.host}</dd>
-            </div>
-            <div>
-              <dt className="text-xs text-muted-foreground">Port</dt>
-              <dd className="mt-1 font-mono font-medium">{server.port}</dd>
-            </div>
-            <div>
-              <dt className="text-xs text-muted-foreground">Maintenance database</dt>
-              <dd className="mt-1 font-mono font-medium">{server.maintenanceDatabase}</dd>
-            </div>
-            <div>
-              <dt className="text-xs text-muted-foreground">TLS policy</dt>
-              <dd className="mt-1 font-mono font-medium">
-                {server.tlsMode}
-                {server.caCertRef ? " (custom CA)" : ""}
-              </dd>
-            </div>
-            {server.caCertRef && (
-              <div className="col-span-full min-w-0">
-                <dt className="text-xs text-muted-foreground">CA certificate reference</dt>
-                <dd className="mt-1 font-mono text-xs wrap-anywhere">{server.caCertRef}</dd>
+      {/* Main Dashboard Grid */}
+      <div className="grid gap-6 lg:grid-cols-[1.25fr_1fr]">
+        {/* Left column: Databases + Recent Tickets */}
+        <div className="grid content-start gap-6">
+          <section className="rounded-lg border border-border bg-card" aria-labelledby="overview-dbs-heading">
+            <div className="flex items-center justify-between gap-2 border-b border-border px-5 py-3.5">
+              <div>
+                <h2 id="overview-dbs-heading" className="font-semibold">
+                  Databases ({userDatabases.length})
+                </h2>
+                <p className="text-xs text-muted-foreground">Browse schemas, table structures, and live row previews</p>
               </div>
-            )}
-            {probe?.systemIdentifier && (
-              <div className="col-span-full border-t border-border pt-3">
-                <dt className="text-xs text-muted-foreground">PostgreSQL system identifier</dt>
-                <dd className="mt-1 font-mono text-xs wrap-anywhere">{probe.systemIdentifier}</dd>
-              </div>
-            )}
-          </dl>
-        </section>
-
-        {/* Connection Roles */}
-        <section className="rounded-lg border border-border bg-card" aria-labelledby="roles-heading">
-          <div className="flex items-center justify-between gap-2 border-b border-border px-5 py-4">
-            <h2 id="roles-heading" className="font-semibold">
-              Registered connection pools
-            </h2>
-            <span className="text-xs text-muted-foreground">Credentials redacted</span>
-          </div>
-
-          <div className="grid gap-3.5 px-5 py-5 text-sm">
-            <div className="rounded-md border border-border bg-[#fbfbf9] p-3.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold">Admin connection</span>
-                <span className="rounded border border-[#a9d5ba] bg-[#edf8f1] px-2 py-0.5 text-[11px] font-medium text-[#1b6539]">
-                  Active
-                </span>
-              </div>
-              <p className="mt-1.5 font-mono text-sm font-semibold">{server.adminUsername}</p>
-              <p className="mt-1 text-xs text-muted-foreground">
-                Password stored (masked) · Handles catalog discovery, database/role management, and DDL/DML tickets.
-              </p>
+              <Button render={<Link to={`${base}/databases`} />} variant="outline" size="sm">
+                Manage databases
+              </Button>
             </div>
+            <ul className="divide-y divide-border">
+              {userDatabases.map((db) => {
+                const relCount = ws.relations.filter((r) => r.databaseId === db.id).length;
+                const userSchemas = db.schemas.filter((s) => !s.isSystem);
+                return (
+                  <li key={db.id}>
+                    <Link
+                      to={`${base}/databases/${db.id}`}
+                      className="flex items-center justify-between gap-4 px-5 py-3.5 hover:bg-accent/60"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono font-semibold text-foreground">{db.name}</span>
+                          <Badge variant="mono">{db.sizeLabel}</Badge>
+                        </div>
+                        <p className="mt-0.5 text-xs text-muted-foreground">
+                          owner: <span className="font-mono">{db.owner}</span> · {userSchemas.length} schemas ·{" "}
+                          {relCount} relations
+                        </p>
+                      </div>
+                      <span className="shrink-0 text-xs font-semibold text-primary">Explore</span>
+                    </Link>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
 
-            <div className="rounded-md border border-border bg-[#fbfbf9] p-3.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold">Read-only query connection</span>
-                {server.queryConnectionEnabled && server.queryUsername ? (
-                  <span className="rounded border border-[#a9d5ba] bg-[#edf8f1] px-2 py-0.5 text-[11px] font-medium text-[#1b6539]">
-                    Active
-                  </span>
-                ) : (
-                  <span className="rounded border border-[#d9c99e] bg-[#fdf9ec] px-2 py-0.5 text-[11px] font-medium text-[#6e5314]">
-                    Unconfigured
-                  </span>
+          <section className="rounded-lg border border-border bg-card" aria-labelledby="overview-tickets-heading">
+            <div className="flex items-center justify-between gap-2 border-b border-border px-5 py-3.5">
+              <div className="flex items-center gap-2">
+                <h2 id="overview-tickets-heading" className="font-semibold">
+                  Recent change tickets
+                </h2>
+                {failedTickets.length > 0 && (
+                  <Badge variant="error">{failedTickets.length} failed</Badge>
                 )}
               </div>
-              {server.queryConnectionEnabled && server.queryUsername ? (
-                <>
-                  <p className="mt-1.5 font-mono text-sm font-semibold">{server.queryUsername}</p>
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    Password stored (masked) · Enforces <code className="font-mono">READ ONLY</code> transactions for
-                    SQL workbench and table data preview.
-                  </p>
-                </>
-              ) : (
-                <p className="mt-1.5 text-xs text-muted-foreground">
-                  No dedicated query role configured yet. SQL workbench and table data preview remain disabled until a
-                  read-only role is bound.
-                </p>
-              )}
+              <Button render={<Link to={`${base}/tickets`} />} variant="outline" size="sm">
+                All tickets
+              </Button>
             </div>
-          </div>
-        </section>
+            <ul className="divide-y divide-border">
+              {recentTickets.map((ticket) => (
+                <li key={ticket.id}>
+                  <Link
+                    to={`${base}/tickets/${ticket.id}`}
+                    className="flex items-start justify-between gap-3 px-5 py-3.5 hover:bg-accent/60"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-xs text-muted-foreground">#{ticket.number}</span>
+                        <Badge variant="mono">{ticket.kind}</Badge>
+                        <span className="font-medium text-sm truncate">{ticket.title}</span>
+                      </div>
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        db: <span className="font-mono">{ticket.databaseName}</span> · role:{" "}
+                        <span className="font-mono">{ticket.executionRole}</span>
+                      </p>
+                      {ticket.status === "failed" && ticket.errorMessage && (
+                        <p className="mt-1 font-mono text-[11px] text-destructive truncate">{ticket.errorMessage}</p>
+                      )}
+                    </div>
+                    <TicketStatusBadge status={ticket.status} />
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          </section>
+        </div>
+
+        {/* Right column: Latest Backup + Connection & Audit */}
+        <div className="grid content-start gap-6">
+          <section className="rounded-lg border border-border bg-card" aria-labelledby="overview-backup-heading">
+            <div className="flex items-center justify-between gap-2 border-b border-border px-5 py-3.5">
+              <h2 id="overview-backup-heading" className="font-semibold">
+                pgBackRest recovery posture
+              </h2>
+              <Button render={<Link to={`${base}/backups`} />} variant="outline" size="sm">
+                Backups &amp; schedule
+              </Button>
+            </div>
+            <div className="grid gap-3.5 px-5 py-4 text-sm">
+              {latestBackup ? (
+                <div className="rounded-md border border-border bg-[#fbfbf9] p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-muted-foreground">Latest successful backup</span>
+                    <Badge variant="ok">{latestBackup.type.toUpperCase()}</Badge>
+                  </div>
+                  <p className="mt-1.5 font-mono text-xs font-semibold wrap-anywhere">{latestBackup.label}</p>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    Size {latestBackup.sizeLabel} · Completed {new Date(latestBackup.stoppedAt).toLocaleString()}
+                  </p>
+                </div>
+              ) : (
+                <p className="text-xs text-muted-foreground">No backups completed yet.</p>
+              )}
+
+              <dl className="grid grid-cols-2 gap-3 text-xs">
+                <div>
+                  <dt className="text-muted-foreground">Active repository</dt>
+                  <dd className="mt-0.5 font-mono font-medium">
+                    {ws.backupRepo.kind.toUpperCase()} · {ws.backupRepo.pathOrBucket}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-muted-foreground">Retention policy</dt>
+                  <dd className="mt-0.5 font-mono font-medium">{ws.backupRepo.retentionFull} full chains</dd>
+                </div>
+                <div className="col-span-2">
+                  <dt className="text-muted-foreground">Next scheduled run</dt>
+                  <dd className="mt-0.5 font-mono">
+                    {ws.backupRepo.scheduleEnabled
+                      ? `${ws.backupRepo.localTime} (${ws.backupRepo.timezone}) · Weekly Full / Daily Diff`
+                      : "Schedule paused"}
+                  </dd>
+                </div>
+              </dl>
+            </div>
+          </section>
+
+          <section className="rounded-lg border border-border bg-card" aria-labelledby="overview-conn-heading">
+            <div className="flex items-center justify-between gap-2 border-b border-border px-5 py-3.5">
+              <h2 id="overview-conn-heading" className="font-semibold">
+                Cluster identity &amp; pools
+              </h2>
+              <Button render={<Link to={`${base}/settings`} />} variant="ghost" size="sm">
+                Settings
+              </Button>
+            </div>
+            <dl className="grid grid-cols-2 gap-3.5 px-5 py-4 text-xs">
+              <div className="min-w-0">
+                <dt className="text-muted-foreground">Endpoint</dt>
+                <dd className="mt-0.5 font-mono font-medium wrap-anywhere">{endpoint}</dd>
+              </div>
+              <div>
+                <dt className="text-muted-foreground">TLS policy</dt>
+                <dd className="mt-0.5 font-mono font-medium">{server.tlsMode}</dd>
+              </div>
+              <div>
+                <dt className="text-muted-foreground">Admin role</dt>
+                <dd className="mt-0.5 font-mono font-medium">{server.adminUsername}</dd>
+              </div>
+              <div>
+                <dt className="text-muted-foreground">Query role</dt>
+                <dd className="mt-0.5 font-mono font-medium">
+                  {server.queryConnectionEnabled && server.queryUsername ? server.queryUsername : "Not configured"}
+                </dd>
+              </div>
+              {probe?.systemIdentifier && (
+                <div className="col-span-2 border-t border-border pt-2.5">
+                  <dt className="text-muted-foreground">System identifier</dt>
+                  <dd className="mt-0.5 font-mono">{probe.systemIdentifier}</dd>
+                </div>
+              )}
+            </dl>
+          </section>
+
+          <section className="rounded-lg border border-border bg-card" aria-labelledby="overview-events-heading">
+            <div className="border-b border-border px-5 py-3.5">
+              <h2 id="overview-events-heading" className="font-semibold">
+                Recent audit events
+              </h2>
+            </div>
+            <ul className="divide-y divide-border text-xs">
+              {ws.auditEvents.slice(0, 4).map((evt) => (
+                <li key={evt.id} className="px-5 py-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono font-semibold text-foreground">{evt.action}</span>
+                    <span className="text-[11px] text-muted-foreground">
+                      {new Date(evt.createdAt).toLocaleDateString()}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-muted-foreground">{evt.detail}</p>
+                </li>
+              ))}
+            </ul>
+          </section>
+        </div>
       </div>
     </section>
   );
 }
 
-function StatusCard({
+function HealthCard({
   title,
   badge,
-  tone,
+  variant,
   detail,
 }: {
   title: string;
   badge: string;
-  tone: "ok" | "warn" | "neutral";
+  variant: "ok" | "warn" | "neutral";
   detail: string;
 }) {
-  const badgeClasses = {
-    ok: "border-[#a9d5ba] bg-[#edf8f1] text-[#1b6539]",
-    warn: "border-[#d9c99e] bg-[#fdf9ec] text-[#6e5314]",
-    neutral: "border-border bg-muted text-muted-foreground",
-  }[tone];
-
   return (
     <div className="rounded-lg border border-border bg-card px-4 py-3.5">
       <div className="flex items-center justify-between gap-2">
         <span className="text-xs font-semibold text-muted-foreground">{title}</span>
-        <span className={`rounded border px-2 py-0.5 text-[11px] font-semibold ${badgeClasses}`}>{badge}</span>
+        <Badge variant={variant}>{badge}</Badge>
       </div>
       <p className="mt-2 text-xs text-foreground wrap-anywhere">{detail}</p>
     </div>
   );
+}
+
+export function TicketStatusBadge({ status }: { status: string }) {
+  switch (status) {
+    case "succeeded":
+      return <Badge variant="ok">Succeeded</Badge>;
+    case "failed":
+      return <Badge variant="error">Failed</Badge>;
+    case "running":
+    case "queued":
+      return <Badge variant="default">{status}</Badge>;
+    case "needs_reconciliation":
+      return <Badge variant="warn">Needs check</Badge>;
+    default:
+      return <Badge variant="neutral">{status}</Badge>;
+  }
 }

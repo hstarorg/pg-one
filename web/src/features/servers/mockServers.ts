@@ -295,5 +295,20 @@ export function useMockServers(routeServerId?: string) {
     return server;
   }
 
-  return { servers: state.servers, routeServer, currentServer, addServer };
+  function updateServer(id: string, patch: Partial<ServerDetails>) {
+    setState((previous) => ({
+      ...previous,
+      servers: previous.servers.map((server) => (server.id === id ? { ...server, ...patch } : server)),
+    }));
+  }
+
+  function removeServer(id: string) {
+    setState((previous) => {
+      const nextServers = previous.servers.filter((server) => server.id !== id);
+      const nextRecent = previous.recentId === id ? nextServers[0]?.id : previous.recentId;
+      return { servers: nextServers, recentId: nextRecent };
+    });
+  }
+
+  return { servers: state.servers, routeServer, currentServer, addServer, updateServer, removeServer };
 }

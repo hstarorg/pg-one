@@ -627,6 +627,59 @@ func TestTicketsTransactionalRolloutIdempotencyRollbackCancelAndReconciliationIn
 	if doneRoDml.Status != "failed" || doneRoDml.ErrorCode != "42501" {
 		t.Fatalf("expected shop_ro DELETE ticket to fail with 42501, got status=%s code=%s msg=%s", doneRoDml.Status, doneRoDml.ErrorCode, doneRoDml.ErrorMessage)
 	}
+
+	// 11. Keyset cursor pagination across all created tickets on srv1 (no duplicates, exact totalCount match, descending number order)
+	var seenIDs = make(map[string]bool)
+	var cursor string
+	var expectedTotal int
+	var prevNumber int64 = 1 << 60
+	pagesFetched := 0
+	for {
+		pagesFetched++
+		if pagesFetched > 15 {
+			t.Fatal("pagination loop exceeded 15 pages")
+		}
+		path := fmt.Sprintf("/api/v1/servers/%s/tickets?limit=3", srv1.ID)
+		if cursor != "" {
+			path += "&cursor=" + cursor
+		}
+		r, b := ts.RequestJSON(http.MethodGet, path, nil, cookie)
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("GET paginated tickets = %d: %s", r.StatusCode, string(b))
+		}
+		var page biz.TicketListResult
+		if err := json.Unmarshal(b, &page); err != nil {
+			t.Fatal(err)
+		}
+		if pagesFetched == 1 {
+			expectedTotal = page.TotalCount
+			if expectedTotal < 7 {
+				t.Fatalf("expected at least 7 tickets on srv1, got totalCount=%d", expectedTotal)
+			}
+		} else if page.TotalCount != expectedTotal {
+			t.Fatalf("page %d totalCount = %d, want %d", pagesFetched, page.TotalCount, expectedTotal)
+		}
+		for _, item := range page.Tickets {
+			if seenIDs[item.ID] {
+				t.Fatalf("duplicate ticket %s across cursor pages", item.ID)
+			}
+			seenIDs[item.ID] = true
+			if item.Number >= prevNumber {
+				t.Fatalf("expected strictly descending ticket order, got #%d after #%d", item.Number, prevNumber)
+			}
+			prevNumber = item.Number
+		}
+		if !page.HasMore {
+			break
+		}
+		if page.NextCursor == "" {
+			t.Fatal("hasMore=true but nextCursor is empty")
+		}
+		cursor = page.NextCursor
+	}
+	if len(seenIDs) != expectedTotal {
+		t.Fatalf("traversed %d tickets across %d pages, want totalCount=%d", len(seenIDs), pagesFetched, expectedTotal)
+	}
 }
 
 func queryAccountBalanceDirect(t *testing.T, pg pgTestTarget, dbName string, id int) int {

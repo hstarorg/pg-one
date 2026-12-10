@@ -44,7 +44,7 @@ func (r ticketRoutes) reviewSQL(c *echo.Context, _ biz.Session) error {
 }
 
 func (r ticketRoutes) listTickets(c *echo.Context, _ biz.Session) error {
-	limit := 100
+	limit := 20
 	if raw := c.QueryParam("limit"); raw != "" {
 		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
 			limit = parsed
@@ -55,13 +55,14 @@ func (r ticketRoutes) listTickets(c *echo.Context, _ biz.Session) error {
 		Kind:       c.QueryParam("kind"),
 		Status:     c.QueryParam("status"),
 		Query:      c.QueryParam("q"),
+		Cursor:     c.QueryParam("cursor"),
 		Limit:      limit,
 	}
-	items, err := r.tickets.List(c.Request().Context(), c.Param("serverId"), filter)
+	result, err := r.tickets.List(c.Request().Context(), c.Param("serverId"), filter)
 	if err != nil {
 		return err
 	}
-	return c.JSON(http.StatusOK, map[string]any{"tickets": items})
+	return c.JSON(http.StatusOK, result)
 }
 
 func (r ticketRoutes) createTicket(c *echo.Context, session biz.Session) error {

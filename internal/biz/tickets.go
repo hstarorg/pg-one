@@ -245,24 +245,36 @@ func (t *Tickets) ReviewSQL(ctx context.Context, serverID string, req ReviewTick
 	return sqlguard.SplitAndReviewTicketSQL(req.SQLText, kind, txMode), nil
 }
 
-func (t *Tickets) List(ctx context.Context, serverID string, filter data.TicketFilter) ([]TicketDTO, error) {
+type TicketListResult struct {
+	Tickets    []TicketDTO `json:"tickets"`
+	TotalCount int         `json:"totalCount"`
+	HasMore    bool        `json:"hasMore"`
+	NextCursor string      `json:"nextCursor,omitempty"`
+}
+
+func (t *Tickets) List(ctx context.Context, serverID string, filter data.TicketFilter) (TicketListResult, error) {
 	// Allow listing historical tickets even after a server is retired (spec 3.1 / PRD 7.3)
 	_, found, err := t.servers.GetAny(ctx, strings.TrimSpace(serverID))
 	if err != nil {
-		return nil, err
+		return TicketListResult{}, err
 	}
 	if !found {
-		return nil, ErrServerNotFound
+		return TicketListResult{}, ErrServerNotFound
 	}
-	records, err := t.store.ListTickets(ctx, strings.TrimSpace(serverID), filter)
+	page, err := t.store.ListTickets(ctx, strings.TrimSpace(serverID), filter)
 	if err != nil {
-		return nil, err
+		return TicketListResult{}, err
 	}
-	out := make([]TicketDTO, 0, len(records))
-	for _, rec := range records {
+	out := make([]TicketDTO, 0, len(page.Tickets))
+	for _, rec := range page.Tickets {
 		out = append(out, toTicketDTO(rec, nil))
 	}
-	return out, nil
+	return TicketListResult{
+		Tickets:    out,
+		TotalCount: page.TotalCount,
+		HasMore:    page.HasMore,
+		NextCursor: page.NextCursor,
+	}, nil
 }
 
 func (t *Tickets) Get(ctx context.Context, serverID, ticketID string) (TicketDTO, error) {

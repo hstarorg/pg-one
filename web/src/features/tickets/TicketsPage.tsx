@@ -25,7 +25,7 @@ import {
   createServerTicket,
   executeServerTicket,
   getServerTicket,
-  listServerTickets,
+  listServerTicketsPage,
   reconcileServerJob,
   updateServerTicketDraft,
   type SqlReviewFinding,
@@ -246,24 +246,45 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
     [dbsQuery.data?.databases],
   );
 
-  // List filters
+  // List filters & keyset cursor pagination stack (cursorStack[0] is always "" for Page 1)
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [kindFilter, setKindFilter] = useState<string>("all");
   const [dbFilter, setDbFilter] = useState<string>("all");
   const [searchQuery, setSearchQuery] = useState<string>("");
+  const [pageSize, setPageSize] = useState<number>(20);
+  const [cursorStack, setCursorStack] = useState<string[]>([""]);
 
-  // 2. Ticket List Query (polls automatically if any ticket is queued or running)
+  const currentCursor = cursorStack[cursorStack.length - 1] ?? "";
+  const currentPageNumber = cursorStack.length;
+
+  function resetToFirstPage() {
+    setCursorStack([""]);
+  }
+
+  // 2. Ticket List Query (keyset paginated; polls automatically if any ticket on current page is queued or running)
   const ticketsListQuery = useQuery({
-    queryKey: ["tickets", server.id, "list", { statusFilter, kindFilter, dbFilter, searchQuery }] as const,
+    queryKey: [
+      "tickets",
+      server.id,
+      "list",
+      { statusFilter, kindFilter, dbFilter, searchQuery, currentCursor, pageSize },
+    ] as const,
     queryFn: ({ signal }) =>
-      listServerTickets(
+      listServerTicketsPage(
         server.id,
-        { status: statusFilter, kind: kindFilter, databaseId: dbFilter, q: searchQuery },
+        {
+          status: statusFilter,
+          kind: kindFilter,
+          databaseId: dbFilter,
+          q: searchQuery,
+          cursor: currentCursor || undefined,
+          limit: pageSize,
+        },
         signal,
       ),
     enabled: !createMode && !ticketId,
     refetchInterval: (query) => {
-      const list = query.state.data ?? [];
+      const list = query.state.data?.tickets ?? [];
       return list.some((t) => t.status === "queued" || t.status === "running") ? 1000 : false;
     },
   });
@@ -1667,9 +1688,14 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
   }
 
   // ============================================================================
-  // VIEW C: Ticket List
+  // VIEW C: Ticket List (with Keyset Cursor Pagination)
   // ============================================================================
-  const tickets = ticketsListQuery.data ?? [];
+  const ticketPage = ticketsListQuery.data;
+  const tickets = ticketPage?.tickets ?? [];
+  const totalCount = ticketPage?.totalCount ?? 0;
+  const hasMore = Boolean(ticketPage?.hasMore && ticketPage.nextCursor);
+  const rangeStart = tickets.length === 0 ? 0 : (currentPageNumber - 1) * pageSize + 1;
+  const rangeEnd = tickets.length === 0 ? 0 : rangeStart + tickets.length - 1;
 
   return (
     <section className="w-full min-w-0" aria-labelledby="tickets-heading">
@@ -1689,80 +1715,115 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
       </div>
 
       {/* Filters: Database / Status / Workflow / Number or Title Search */}
-      <div className="mb-4 flex flex-wrap items-center gap-3 text-xs">
-        <Select
-          value={dbFilter}
-          onValueChange={(v) => {
-            if (v) setDbFilter(v);
-          }}
-        >
-          <SelectTrigger className="h-8 w-44 bg-card" aria-label="Filter by database">
-            <SelectValue>
-              {(v: string | null) => {
-                if (!v || v === "all") return "All databases";
-                const match = userDbs.find((d) => d.id === v);
-                return match ? `DB: ${match.name}` : "Database";
-              }}
-            </SelectValue>
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">All databases</SelectItem>
-            {userDbs.map((d) => (
-              <SelectItem key={d.id} value={d.id}>
-                <span className="font-mono">{d.name}</span>
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-
-        <Select
-          value={statusFilter}
-          onValueChange={(v) => {
-            if (v) setStatusFilter(v);
-          }}
-        >
-          <SelectTrigger className="h-8 w-44 bg-card" aria-label="Filter by status">
-            <SelectValue>
-              {(v: string | null) =>
-                !v || v === "all" ? "All statuses" : v === "draft" ? "Status: Ready to execute" : `Status: ${v}`
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="flex flex-wrap items-center gap-3">
+          <Select
+            value={dbFilter}
+            onValueChange={(v) => {
+              if (v) {
+                setDbFilter(v);
+                resetToFirstPage();
               }
-            </SelectValue>
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">All statuses</SelectItem>
-            <SelectItem value="draft">Ready to execute</SelectItem>
-            <SelectItem value="succeeded">Succeeded</SelectItem>
-            <SelectItem value="running">Running</SelectItem>
-            <SelectItem value="queued">Queued / Scheduled</SelectItem>
-            <SelectItem value="failed">Failed</SelectItem>
-            <SelectItem value="needs_reconciliation">Needs check</SelectItem>
-            <SelectItem value="cancelled">Cancelled</SelectItem>
-          </SelectContent>
-        </Select>
+            }}
+          >
+            <SelectTrigger className="h-8 w-44 bg-card" aria-label="Filter by database">
+              <SelectValue>
+                {(v: string | null) => {
+                  if (!v || v === "all") return "All databases";
+                  const match = userDbs.find((d) => d.id === v);
+                  return match ? `DB: ${match.name}` : "Database";
+                }}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All databases</SelectItem>
+              {userDbs.map((d) => (
+                <SelectItem key={d.id} value={d.id}>
+                  <span className="font-mono">{d.name}</span>
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
 
-        <Select
-          value={kindFilter}
-          onValueChange={(v) => {
-            if (v) setKindFilter(v);
-          }}
-        >
-          <SelectTrigger className="h-8 w-40 bg-card" aria-label="Filter by kind">
-            <SelectValue>{(v: string | null) => (!v || v === "all" ? "All workflows" : v)}</SelectValue>
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">All workflows</SelectItem>
-            <SelectItem value="DML">DML (Data Change)</SelectItem>
-            <SelectItem value="DDL">DDL (Schema Migration)</SelectItem>
-          </SelectContent>
-        </Select>
+          <Select
+            value={statusFilter}
+            onValueChange={(v) => {
+              if (v) {
+                setStatusFilter(v);
+                resetToFirstPage();
+              }
+            }}
+          >
+            <SelectTrigger className="h-8 w-44 bg-card" aria-label="Filter by status">
+              <SelectValue>
+                {(v: string | null) =>
+                  !v || v === "all" ? "All statuses" : v === "draft" ? "Status: Ready to execute" : `Status: ${v}`
+                }
+              </SelectValue>
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All statuses</SelectItem>
+              <SelectItem value="draft">Ready to execute</SelectItem>
+              <SelectItem value="succeeded">Succeeded</SelectItem>
+              <SelectItem value="running">Running</SelectItem>
+              <SelectItem value="queued">Queued / Scheduled</SelectItem>
+              <SelectItem value="failed">Failed</SelectItem>
+              <SelectItem value="needs_reconciliation">Needs check</SelectItem>
+              <SelectItem value="cancelled">Cancelled</SelectItem>
+            </SelectContent>
+          </Select>
 
-        <Input
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          placeholder="Search #number, title, or reason…"
-          aria-label="Search tickets"
-          className="h-8 w-60 bg-card text-xs"
-        />
+          <Select
+            value={kindFilter}
+            onValueChange={(v) => {
+              if (v) {
+                setKindFilter(v);
+                resetToFirstPage();
+              }
+            }}
+          >
+            <SelectTrigger className="h-8 w-40 bg-card" aria-label="Filter by kind">
+              <SelectValue>{(v: string | null) => (!v || v === "all" ? "All workflows" : v)}</SelectValue>
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All workflows</SelectItem>
+              <SelectItem value="DML">DML (Data Change)</SelectItem>
+              <SelectItem value="DDL">DDL (Schema Migration)</SelectItem>
+            </SelectContent>
+          </Select>
+
+          <Input
+            value={searchQuery}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              resetToFirstPage();
+            }}
+            placeholder="Search #number, title, or reason…"
+            aria-label="Search tickets"
+            className="h-8 w-60 bg-card text-xs"
+          />
+        </div>
+
+        <div className="flex items-center gap-2 text-muted-foreground">
+          <span>Rows per page:</span>
+          <Select
+            value={String(pageSize)}
+            onValueChange={(v) => {
+              if (v) {
+                setPageSize(Number(v));
+                resetToFirstPage();
+              }
+            }}
+          >
+            <SelectTrigger className="h-8 w-20 bg-card font-mono" aria-label="Tickets per page">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="20">20</SelectItem>
+              <SelectItem value="50">50</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
       </div>
 
       <div className="overflow-hidden rounded-lg border border-border bg-card">
@@ -1777,38 +1838,81 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
             </p>
           </div>
         ) : (
-          <ul className="divide-y divide-border">
-            {tickets.map((t) => (
-              <li key={t.id}>
-                <Link
-                  to={`${base}/tickets/${t.id}`}
-                  className="flex flex-wrap items-center justify-between gap-4 px-5 py-4 hover:bg-accent/50"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono text-xs text-muted-foreground">#{t.number}</span>
-                      <Badge variant="mono">{t.kind}</Badge>
-                      <span className="font-semibold text-sm">{t.title}</span>
-                      {t.status !== "draft" && t.config?.transactionMode === "autocommit" && (
-                        <Badge variant="neutral">Autocommit</Badge>
-                      )}
+          <>
+            <ul className="divide-y divide-border">
+              {tickets.map((t) => (
+                <li key={t.id}>
+                  <Link
+                    to={`${base}/tickets/${t.id}`}
+                    className="flex flex-wrap items-center justify-between gap-4 px-5 py-4 hover:bg-accent/50"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-xs text-muted-foreground">#{t.number}</span>
+                        <Badge variant="mono">{t.kind}</Badge>
+                        <span className="font-semibold text-sm">{t.title}</span>
+                        {t.status !== "draft" && t.config?.transactionMode === "autocommit" && (
+                          <Badge variant="neutral">Autocommit</Badge>
+                        )}
+                      </div>
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        Database:{" "}
+                        <span className="font-mono">
+                          {t.databaseName}
+                          {t.config?.defaultSchema ? `.${t.config.defaultSchema}` : ""}
+                        </span>{" "}
+                        · Role: <span className="font-mono">{t.executionRole}</span> · Reason: {t.reason} ·{" "}
+                        {new Date(t.createdAt).toLocaleString()}
+                      </p>
                     </div>
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      Database: <span className="font-mono">{t.databaseName}</span> · Role:{" "}
-                      <span className="font-mono">{t.executionRole}</span> · Reason: {t.reason} ·{" "}
-                      {new Date(t.createdAt).toLocaleString()}
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-3">
-                    {t.durationMs !== undefined && (
-                      <span className="font-mono text-xs text-muted-foreground">{t.durationMs} ms</span>
-                    )}
-                    <TicketStatusBadge status={t.status} />
-                  </div>
-                </Link>
-              </li>
-            ))}
-          </ul>
+                    <div className="flex items-center gap-3">
+                      {t.durationMs !== undefined && (
+                        <span className="font-mono text-xs text-muted-foreground">{t.durationMs} ms</span>
+                      )}
+                      <TicketStatusBadge status={t.status} />
+                    </div>
+                  </Link>
+                </li>
+              ))}
+            </ul>
+
+            {/* Footer Pagination Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border bg-[#fbfbf9] px-5 py-3 text-xs">
+              <span className="text-muted-foreground">
+                Showing <strong className="font-mono text-foreground">{rangeStart}</strong>–
+                <strong className="font-mono text-foreground">{rangeEnd}</strong> of{" "}
+                <strong className="font-mono text-foreground">{totalCount}</strong>{" "}
+                {totalCount === 1 ? "ticket" : "tickets"} · Page{" "}
+                <span className="font-mono text-foreground">{currentPageNumber}</span>
+              </span>
+
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={cursorStack.length <= 1 || ticketsListQuery.isFetching}
+                  onClick={() => setCursorStack((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev))}
+                >
+                  ← Previous
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={!hasMore || ticketsListQuery.isFetching}
+                  onClick={() => {
+                    const next = ticketPage?.nextCursor;
+                    if (next) {
+                      setCursorStack((prev) => [...prev, next]);
+                    }
+                  }}
+                >
+                  Next →
+                </Button>
+              </div>
+            </div>
+          </>
         )}
       </div>
     </section>

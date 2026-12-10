@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -782,60 +783,124 @@ type TicketFilter struct {
 	Kind       string
 	Status     string
 	Query      string
+	Cursor     string // optional keyset cursor "<createdAtMs>:<number>"
 	Limit      int
 }
 
-func (s *TicketStore) ListTickets(ctx context.Context, serverID string, filter TicketFilter) ([]TicketRecord, error) {
+type TicketPage struct {
+	Tickets    []TicketRecord
+	TotalCount int
+	HasMore    bool
+	NextCursor string
+}
+
+func (s *TicketStore) ListTickets(ctx context.Context, serverID string, filter TicketFilter) (TicketPage, error) {
 	limit := filter.Limit
-	if limit <= 0 || limit > 200 {
+	if limit <= 0 {
+		limit = 20
+	} else if limit > 100 {
 		limit = 100
 	}
 
-	var clauses []string
-	var args []any
-	clauses = append(clauses, "t.server_id = ?")
-	args = append(args, serverID)
+	var baseClauses []string
+	var baseArgs []any
+	baseClauses = append(baseClauses, "t.server_id = ?")
+	baseArgs = append(baseArgs, serverID)
 
-	if filter.DatabaseID != "" {
-		clauses = append(clauses, "t.database_id = ?")
-		args = append(args, filter.DatabaseID)
+	if filter.DatabaseID != "" && filter.DatabaseID != "all" {
+		baseClauses = append(baseClauses, "t.database_id = ?")
+		baseArgs = append(baseArgs, filter.DatabaseID)
 	}
 	if filter.Kind != "" && filter.Kind != "all" {
-		clauses = append(clauses, "t.kind = ?")
-		args = append(args, filter.Kind)
+		baseClauses = append(baseClauses, "t.kind = ?")
+		baseArgs = append(baseArgs, filter.Kind)
 	}
 	if filter.Status != "" && filter.Status != "all" {
 		if filter.Status == "draft" {
-			clauses = append(clauses, "t.submitted_at IS NULL")
+			baseClauses = append(baseClauses, "t.submitted_at IS NULL")
 		} else {
-			clauses = append(clauses, "j.status = ?")
-			args = append(args, filter.Status)
+			baseClauses = append(baseClauses, "j.status = ?")
+			baseArgs = append(baseArgs, filter.Status)
 		}
 	}
 	if q := strings.TrimSpace(filter.Query); q != "" {
 		like := "%" + q + "%"
-		clauses = append(clauses, "(t.title LIKE ? OR t.reason LIKE ? OR CAST(t.number AS TEXT) = ?)")
-		args = append(args, like, like, strings.TrimPrefix(q, "#"))
+		baseClauses = append(baseClauses, "(t.title LIKE ? OR t.reason LIKE ? OR CAST(t.number AS TEXT) = ?)")
+		baseArgs = append(baseArgs, like, like, strings.TrimPrefix(q, "#"))
 	}
 
-	args = append(args, limit)
-	query := ticketSelectSQL + " WHERE " + strings.Join(clauses, " AND ") + " ORDER BY t.created_at DESC, t.number DESC LIMIT ?"
+	// Total matching ticket count (across all pages for the active filters)
+	countSQL := `
+		SELECT COUNT(1)
+		FROM tickets t
+		LEFT JOIN jobs j ON j.id = t.job_id
+		WHERE ` + strings.Join(baseClauses, " AND ")
+	var totalCount int
+	if err := s.db.QueryRowContext(ctx, countSQL, baseArgs...).Scan(&totalCount); err != nil {
+		return TicketPage{}, err
+	}
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	pageClauses := append([]string{}, baseClauses...)
+	pageArgs := append([]any{}, baseArgs...)
+	if curCreatedMs, curNumber, ok := parseTicketCursor(filter.Cursor); ok {
+		pageClauses = append(pageClauses, "(t.created_at < ? OR (t.created_at = ? AND t.number < ?))")
+		pageArgs = append(pageArgs, curCreatedMs, curCreatedMs, curNumber)
+	}
+
+	// Fetch limit + 1 rows to compute HasMore accurately without an extra query
+	pageArgs = append(pageArgs, limit+1)
+	query := ticketSelectSQL + " WHERE " + strings.Join(pageClauses, " AND ") + " ORDER BY t.created_at DESC, t.number DESC LIMIT ?"
+
+	rows, err := s.db.QueryContext(ctx, query, pageArgs...)
 	if err != nil {
-		return nil, err
+		return TicketPage{}, err
 	}
 	defer rows.Close()
 
-	out := make([]TicketRecord, 0)
+	out := make([]TicketRecord, 0, limit+1)
 	for rows.Next() {
 		rec, err := scanTicketWithJob(rows)
 		if err != nil {
-			return nil, err
+			return TicketPage{}, err
 		}
 		out = append(out, rec)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return TicketPage{}, err
+	}
+
+	hasMore := false
+	nextCursor := ""
+	if len(out) > limit {
+		hasMore = true
+		out = out[:limit]
+		last := out[len(out)-1]
+		nextCursor = fmt.Sprintf("%d:%d", last.CreatedAt.UTC().UnixMilli(), last.Number)
+	}
+
+	return TicketPage{
+		Tickets:    out,
+		TotalCount: totalCount,
+		HasMore:    hasMore,
+		NextCursor: nextCursor,
+	}, nil
+}
+
+func parseTicketCursor(raw string) (createdMs int64, number int64, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, 0, false
+	}
+	parts := strings.SplitN(trimmed, ":", 2)
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	ms, err1 := strconv.ParseInt(parts[0], 10, 64)
+	num, err2 := strconv.ParseInt(parts[1], 10, 64)
+	if err1 != nil || err2 != nil || ms <= 0 || num <= 0 {
+		return 0, 0, false
+	}
+	return ms, num, true
 }
 
 const ticketSelectSQL = `

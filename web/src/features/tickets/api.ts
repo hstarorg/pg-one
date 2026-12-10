@@ -143,23 +143,39 @@ export interface UpdateDraftTicketPayload {
   revision: number;
 }
 
-export async function listServerTickets(
+export interface TicketPageResponse {
+  tickets: TicketItem[];
+  totalCount: number;
+  hasMore: boolean;
+  nextCursor?: string;
+}
+
+export async function listServerTicketsPage(
   serverId: string,
-  params?: { databaseId?: string; kind?: string; status?: string; q?: string; limit?: number },
+  params?: { databaseId?: string; kind?: string; status?: string; q?: string; cursor?: string; limit?: number },
   signal?: AbortSignal,
-) {
+): Promise<TicketPageResponse> {
   const qs = new URLSearchParams();
   if (params?.databaseId && params.databaseId !== "all") qs.set("databaseId", params.databaseId);
   if (params?.kind && params.kind !== "all") qs.set("kind", params.kind);
   if (params?.status && params.status !== "all") qs.set("status", params.status);
   if (params?.q?.trim()) qs.set("q", params.q.trim());
+  if (params?.cursor) qs.set("cursor", params.cursor);
   if (params?.limit) qs.set("limit", String(params.limit));
   const suffix = qs.toString() ? `?${qs.toString()}` : "";
 
-  const res = await request<{ tickets: TicketItem[] }>(
+  return request<TicketPageResponse>(
     `/servers/${encodeURIComponent(serverId)}/tickets${suffix}`,
     { signal },
   );
+}
+
+export async function listServerTickets(
+  serverId: string,
+  params?: { databaseId?: string; kind?: string; status?: string; q?: string; limit?: number },
+  signal?: AbortSignal,
+) {
+  const res = await listServerTicketsPage(serverId, params, signal);
   return res.tickets;
 }
 

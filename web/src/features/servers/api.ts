@@ -132,10 +132,29 @@ export function updateServerConfig(serverId: string, input: UpdateServerInput) {
   });
 }
 
+export interface ServerAuditEvent {
+  id: string;
+  actorType: "admin" | "scheduler" | "system";
+  actor: string;
+  action: string;
+  outcome: "succeeded" | "failed";
+  target: string;
+  detail: string;
+  createdAt: string;
+}
+
 export function retireServerConnection(serverId: string) {
   return request<void>(`/servers/${encodeURIComponent(serverId)}`, {
     method: "DELETE",
   });
+}
+
+export async function listServerAuditEvents(serverId: string, limit = 40, signal?: AbortSignal) {
+  const res = await request<{ events: ServerAuditEvent[] }>(
+    `/servers/${encodeURIComponent(serverId)}/audit-events?limit=${limit}`,
+    { signal },
+  );
+  return res.events ?? [];
 }
 
 function readRecentServerId(): string | undefined {

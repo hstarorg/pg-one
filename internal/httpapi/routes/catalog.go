@@ -35,12 +35,12 @@ func (r catalogRoutes) listDatabases(c *echo.Context, _ biz.Session) error {
 	return c.JSON(http.StatusOK, res)
 }
 
-func (r catalogRoutes) createDatabase(c *echo.Context, _ biz.Session) error {
+func (r catalogRoutes) createDatabase(c *echo.Context, session biz.Session) error {
 	var input biz.CreateDatabaseRequest
 	if err := reply.DecodeJSON(c, &input); err != nil {
 		return err
 	}
-	created, err := r.catalog.CreateDatabase(c.Request().Context(), c.Param("serverId"), input)
+	created, err := r.catalog.CreateDatabase(c.Request().Context(), session.Username(), c.Param("serverId"), input)
 	if err != nil {
 		return err
 	}
@@ -55,12 +55,12 @@ func (r catalogRoutes) listSchemas(c *echo.Context, _ biz.Session) error {
 	return c.JSON(http.StatusOK, map[string]any{"schemas": schemas})
 }
 
-func (r catalogRoutes) createSchema(c *echo.Context, _ biz.Session) error {
+func (r catalogRoutes) createSchema(c *echo.Context, session biz.Session) error {
 	var input biz.CreateSchemaRequest
 	if err := reply.DecodeJSON(c, &input); err != nil {
 		return err
 	}
-	created, err := r.catalog.CreateSchema(c.Request().Context(), c.Param("serverId"), c.Param("databaseId"), input)
+	created, err := r.catalog.CreateSchema(c.Request().Context(), session.Username(), c.Param("serverId"), c.Param("databaseId"), input)
 	if err != nil {
 		return err
 	}

@@ -2,6 +2,7 @@ package routes
 
 import (
 	"net/http"
+	"strconv"
 
 	"github.com/hstarorg/pg-one/internal/biz"
 	"github.com/hstarorg/pg-one/internal/httpapi/reply"
@@ -23,6 +24,7 @@ func MountServers(api *echo.Group, servers *biz.Servers, protect func(SessionHan
 	api.GET("/servers/:serverId", protect(r.get))
 	api.PATCH("/servers/:serverId", protect(r.update))
 	api.DELETE("/servers/:serverId", protect(r.retire))
+	api.GET("/servers/:serverId/audit-events", protect(r.auditEvents))
 }
 
 func (r serverRoutes) testConnection(c *echo.Context, _ biz.Session) error {
@@ -45,12 +47,12 @@ func (r serverRoutes) list(c *echo.Context, _ biz.Session) error {
 	return c.JSON(http.StatusOK, map[string]any{"servers": items})
 }
 
-func (r serverRoutes) register(c *echo.Context, _ biz.Session) error {
+func (r serverRoutes) register(c *echo.Context, session biz.Session) error {
 	var input biz.CreateServerRequest
 	if err := reply.DecodeJSON(c, &input); err != nil {
 		return err
 	}
-	created, err := r.servers.Register(c.Request().Context(), input)
+	created, err := r.servers.Register(c.Request().Context(), session.Username(), input)
 	if err != nil {
 		return err
 	}
@@ -65,21 +67,35 @@ func (r serverRoutes) get(c *echo.Context, _ biz.Session) error {
 	return c.JSON(http.StatusOK, srv)
 }
 
-func (r serverRoutes) update(c *echo.Context, _ biz.Session) error {
+func (r serverRoutes) update(c *echo.Context, session biz.Session) error {
 	var input biz.UpdateServerRequest
 	if err := reply.DecodeJSON(c, &input); err != nil {
 		return err
 	}
-	updated, err := r.servers.Update(c.Request().Context(), c.Param("serverId"), input)
+	updated, err := r.servers.Update(c.Request().Context(), session.Username(), c.Param("serverId"), input)
 	if err != nil {
 		return err
 	}
 	return c.JSON(http.StatusOK, updated)
 }
 
-func (r serverRoutes) retire(c *echo.Context, _ biz.Session) error {
-	if err := r.servers.Retire(c.Request().Context(), c.Param("serverId")); err != nil {
+func (r serverRoutes) retire(c *echo.Context, session biz.Session) error {
+	if err := r.servers.Retire(c.Request().Context(), session.Username(), c.Param("serverId")); err != nil {
 		return err
 	}
 	return c.NoContent(http.StatusNoContent)
+}
+
+func (r serverRoutes) auditEvents(c *echo.Context, _ biz.Session) error {
+	limit := 40
+	if raw := c.QueryParam("limit"); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+	items, err := r.servers.ListAuditEvents(c.Request().Context(), c.Param("serverId"), limit)
+	if err != nil {
+		return err
+	}
+	return c.JSON(http.StatusOK, map[string]any{"events": items})
 }

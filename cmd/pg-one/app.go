@@ -32,8 +32,10 @@ func run(ctx context.Context, cfg config) error {
 	serverStore := data.NewServerStore(db)
 	dbRefStore := data.NewDatabaseRefStore(db)
 	historyStore := data.NewQueryHistoryStore(db)
-	servers := biz.NewServers(serverStore, postgres.NewProber(), box)
-	catalog := biz.NewCatalog(serverStore, dbRefStore, historyStore, postgres.NewCatalog(), box)
+	auditStore := data.NewAuditStore(db)
+	pgCatalog := postgres.NewCatalog()
+	servers := biz.NewServers(serverStore, auditStore, postgres.NewProber(), box)
+	catalog := biz.NewCatalog(serverStore, dbRefStore, historyStore, auditStore, pgCatalog, box)
 	queries := biz.NewQueries(serverStore, dbRefStore, historyStore, postgres.NewQueryRunner(), box)
 	api := httpapi.New(auth, servers, catalog, queries, db.PingContext, web.Assets(), cfg.publicOrigin)
 	server := &http.Server{

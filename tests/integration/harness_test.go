@@ -53,8 +53,10 @@ func NewTestServerWithDBPath(t *testing.T, dbPath, publicOrigin string, assets f
 	serverStore := data.NewServerStore(db)
 	dbRefStore := data.NewDatabaseRefStore(db)
 	historyStore := data.NewQueryHistoryStore(db)
-	servers := biz.NewServers(serverStore, postgres.NewProber(), box)
-	catalog := biz.NewCatalog(serverStore, dbRefStore, historyStore, postgres.NewCatalog(), box)
+	auditStore := data.NewAuditStore(db)
+	pgCatalog := postgres.NewCatalog()
+	servers := biz.NewServers(serverStore, auditStore, postgres.NewProber(), box)
+	catalog := biz.NewCatalog(serverStore, dbRefStore, historyStore, auditStore, pgCatalog, box)
 	queries := biz.NewQueries(serverStore, dbRefStore, historyStore, postgres.NewQueryRunner(), box)
 	ts := httptest.NewUnstartedServer(nil)
 	start := ts.Start

@@ -701,13 +701,63 @@ func TestServersLivePostgresLifecycleIntegration(t *testing.T) {
 		t.Fatalf("expected 400 when changing queryUsername without password, got %d", resp.StatusCode)
 	}
 
-	// Rotating admin & query passwords in place succeeds
+	// Testing connection with serverId + changed adminUsername without password returns 400 invalid_field
+	resp, _ = ts.RequestJSON(http.MethodPost, "/api/v1/server-connection-tests", map[string]any{
+		"serverId":      second.ID,
+		"adminUsername": "different_admin",
+	}, cookie)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when testing changed adminUsername without password, got %d", resp.StatusCode)
+	}
+
+	// Testing connection with serverId + changed queryUsername without password returns 400 invalid_field
+	resp, _ = ts.RequestJSON(http.MethodPost, "/api/v1/server-connection-tests", map[string]any{
+		"serverId":               second.ID,
+		"queryConnectionEnabled": true,
+		"queryUsername":          "different_reader",
+	}, cookie)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when testing changed queryUsername without password, got %d", resp.StatusCode)
+	}
+
+	// Rotating admin & query passwords in place succeeds; failed rotation attempt records failed audit event & returns 422
+	resp, _ = ts.RequestJSON(http.MethodPatch, "/api/v1/servers/"+second.ID, map[string]any{
+		"adminPassword": "wrong-rotated-password",
+	}, cookie)
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on wrong rotated password, got %d", resp.StatusCode)
+	}
+
 	resp, body = ts.RequestJSON(http.MethodPatch, "/api/v1/servers/"+second.ID, map[string]any{
 		"adminPassword": pg.AdminPassword,
 		"queryPassword": pg.QueryPassword,
 	}, cookie)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("rotate passwords = %d: %s", resp.StatusCode, string(body))
+	}
+
+	// GET /servers/:serverId/audit-events lists persisted redacted audit events
+	resp, body = ts.RequestJSON(http.MethodGet, "/api/v1/servers/"+second.ID+"/audit-events?limit=20", nil, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /audit-events = %d: %s", resp.StatusCode, string(body))
+	}
+	if strings.Contains(string(body), pg.AdminPassword) || strings.Contains(string(body), pg.QueryPassword) || strings.Contains(string(body), "wrong-rotated-password") {
+		t.Fatal("audit-events leaked credentials!")
+	}
+	var auditPayload struct {
+		Events []biz.AuditEvent `json:"events"`
+	}
+	if err := json.Unmarshal(body, &auditPayload); err != nil {
+		t.Fatal(err)
+	}
+	seenActions := make(map[string]bool)
+	for _, evt := range auditPayload.Events {
+		seenActions[evt.Action] = true
+	}
+	for _, wantAction := range []string{"server.registered", "server.settings.update_failed", "server.settings.updated"} {
+		if !seenActions[wantAction] {
+			t.Fatalf("expected audit action %q, saw %+v", wantAction, seenActions)
+		}
 	}
 
 	// Retire second server

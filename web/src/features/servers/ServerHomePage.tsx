@@ -8,6 +8,7 @@ import { listServerDatabases } from "../catalog/api";
 import { useMockWorkspace } from "../workspace/mockWorkspace";
 import {
   formatServerAddress,
+  listServerAuditEvents,
   serverPath,
   testServerConnection,
   type ManagedServer,
@@ -38,6 +39,11 @@ export function ServerHomePage({
     queryKey: ["catalog", server.id, "databases"] as const,
     queryFn: ({ signal }) => listServerDatabases(server.id, signal),
     staleTime: 10_000,
+  });
+  const auditQuery = useQuery({
+    queryKey: ["servers", server.id, "audit-events"] as const,
+    queryFn: ({ signal }) => listServerAuditEvents(server.id, 6, signal),
+    staleTime: 5_000,
   });
   const userDatabases = (dbsQuery.data?.databases ?? []).filter((d) => !d.isTemplate);
   const latestBackup = ws.backupSets[0];
@@ -339,17 +345,23 @@ export function ServerHomePage({
               </h2>
             </div>
             <ul className="divide-y divide-border text-xs">
-              {ws.auditEvents.slice(0, 4).map((evt) => (
-                <li key={evt.id} className="px-5 py-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono font-semibold text-foreground">{evt.action}</span>
-                    <span className="text-[11px] text-muted-foreground">
-                      {new Date(evt.createdAt).toLocaleDateString()}
-                    </span>
-                  </div>
-                  <p className="mt-0.5 text-muted-foreground">{evt.detail}</p>
-                </li>
-              ))}
+              {auditQuery.isLoading ? (
+                <li className="px-5 py-3.5 text-muted-foreground">Loading audit events…</li>
+              ) : (auditQuery.data ?? []).length === 0 ? (
+                <li className="px-5 py-3.5 text-muted-foreground">No operation events recorded yet.</li>
+              ) : (
+                (auditQuery.data ?? []).slice(0, 4).map((evt) => (
+                  <li key={evt.id} className="px-5 py-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono font-semibold text-foreground">{evt.action}</span>
+                      <span className="text-[11px] text-muted-foreground">
+                        {new Date(evt.createdAt).toLocaleDateString()}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-muted-foreground">{evt.detail}</p>
+                  </li>
+                ))
+              )}
             </ul>
           </section>
         </div>

@@ -44,15 +44,27 @@ test("register real PostgreSQL server, update settings, browse object tree, quer
   await page.getByRole("button", { name: "Re-test connection" }).click();
   await expect(page.getByText("Connected", { exact: true })).toBeVisible();
 
-  // 2. Update server display name via Server Settings API and verify persistence after reload
+  // 2. Test connection on Server Settings (catch wrong connection password first, then verify stored password & save rename)
   await page.getByRole("link", { name: "Settings", exact: true }).click();
   await expect(page).toHaveURL(/\/settings$/);
+
+  await page.getByLabel("Admin connection password").fill("wrong-password-check");
+  await page.getByRole("button", { name: "Test connection" }).click();
+  await expect(page.getByText("Failed", { exact: true })).toBeVisible();
+  await expect(page.getByText(/Probe failed at AUTH stage/)).toBeVisible();
+
+  await page.getByLabel("Admin connection password").fill("");
+  await page.getByRole("button", { name: "Test connection" }).click();
+  await expect(page.getByText("Verified", { exact: true })).toBeVisible();
+
   await page.getByLabel("Display name").fill("Primary Production PG");
-  await page.getByRole("button", { name: "Save & rotate pools" }).click();
-  await expect(page.getByText(/Settings saved/)).toBeVisible();
+  await page.getByRole("button", { name: "Save connection settings" }).click();
+  await expect(page.getByText(/Settings verified, saved/)).toBeVisible();
+  await expect(page.getByText("server.settings.updated")).toBeVisible();
 
   await page.reload();
   await expect(page.getByLabel("Display name")).toHaveValue("Primary Production PG");
+  await expect(page.getByText("server.registered")).toBeVisible();
 
   // 3. Real PostgreSQL Databases object tree -> Create database & schema -> Table structure & live data preview
   await page.getByRole("link", { name: "Databases", exact: true }).click();

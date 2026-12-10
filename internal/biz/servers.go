@@ -93,15 +93,28 @@ type UpdateServerRequest struct {
 	QueryPassword          *string `json:"queryPassword,omitempty"`
 }
 
+type AuditEvent struct {
+	ID        string `json:"id"`
+	ActorType string `json:"actorType"`
+	Actor     string `json:"actor"`
+	Action    string `json:"action"`
+	Outcome   string `json:"outcome"`
+	Target    string `json:"target"`
+	Detail    string `json:"detail"`
+	CreatedAt string `json:"createdAt"`
+}
+
 type Servers struct {
 	store  *data.ServerStore
+	audit  *data.AuditStore
 	prober PostgresProber
 	box    *secretbox.Box
 }
 
-func NewServers(store *data.ServerStore, prober PostgresProber, box *secretbox.Box) *Servers {
+func NewServers(store *data.ServerStore, audit *data.AuditStore, prober PostgresProber, box *secretbox.Box) *Servers {
 	return &Servers{
 		store:  store,
+		audit:  audit,
 		prober: prober,
 		box:    box,
 	}
@@ -164,22 +177,42 @@ func (s *Servers) TestConnection(ctx context.Context, req ConnectionTestRequest)
 			req.AdminUsername = existing.AdminConn.Username
 		}
 		if req.AdminPassword == "" {
+			if strings.TrimSpace(req.AdminUsername) != existing.AdminConn.Username {
+				return postgres.ProbeDiagnostic{}, &FieldError{
+					Field:   "adminPassword",
+					Message: "Enter the password when testing a different admin role.",
+				}
+			}
 			opened, err := s.openCredential(existing.ID, "admin", existing.AdminConn.CredentialCiphertext)
 			if err != nil {
 				return postgres.ProbeDiagnostic{}, err
 			}
 			req.AdminPassword = opened
 		}
-		if req.QueryConnectionEnabled && existing.QueryConn != nil {
-			if strings.TrimSpace(req.QueryUsername) == "" {
-				req.QueryUsername = existing.QueryConn.Username
-			}
-			if req.QueryPassword == "" && req.QueryUsername == existing.QueryConn.Username {
-				opened, err := s.openCredential(existing.ID, "query", existing.QueryConn.CredentialCiphertext)
-				if err != nil {
-					return postgres.ProbeDiagnostic{}, err
+		if req.QueryConnectionEnabled {
+			if existing.QueryConn == nil && req.QueryPassword == "" {
+				return postgres.ProbeDiagnostic{}, &FieldError{
+					Field:   "queryPassword",
+					Message: "Enter the password when testing a newly enabled read-only query role.",
 				}
-				req.QueryPassword = opened
+			}
+			if existing.QueryConn != nil {
+				if strings.TrimSpace(req.QueryUsername) == "" {
+					req.QueryUsername = existing.QueryConn.Username
+				}
+				if req.QueryPassword == "" {
+					if strings.TrimSpace(req.QueryUsername) != existing.QueryConn.Username {
+						return postgres.ProbeDiagnostic{}, &FieldError{
+							Field:   "queryPassword",
+							Message: "Enter the password when testing a different query role.",
+						}
+					}
+					opened, err := s.openCredential(existing.ID, "query", existing.QueryConn.CredentialCiphertext)
+					if err != nil {
+						return postgres.ProbeDiagnostic{}, err
+					}
+					req.QueryPassword = opened
+				}
 			}
 		}
 	}
@@ -217,7 +250,7 @@ func (s *Servers) TestConnection(ctx context.Context, req ConnectionTestRequest)
 	return result, nil
 }
 
-func (s *Servers) Register(ctx context.Context, req CreateServerRequest) (Server, error) {
+func (s *Servers) Register(ctx context.Context, actor string, req CreateServerRequest) (Server, error) {
 	name, err := validateServerName(req.Name)
 	if err != nil {
 		return Server{}, err
@@ -311,10 +344,20 @@ func (s *Servers) Register(ctx context.Context, req CreateServerRequest) (Server
 	if err := s.store.Create(ctx, rec); err != nil {
 		return Server{}, err
 	}
+
+	queryDetail := "query=unset"
+	if rec.QueryConn != nil {
+		queryDetail = fmt.Sprintf("query=%q", rec.QueryConn.Username)
+	}
+	s.recordAudit(ctx, rec, actor, "server.registered", "succeeded", fmt.Sprintf(
+		"Registered PostgreSQL instance %s:%d/%s (tls=%s, admin=%q, %s)",
+		rec.Host, rec.Port, rec.MaintenanceDatabase, rec.TLSMode, rec.AdminConn.Username, queryDetail,
+	))
+
 	return toServerDTO(rec), nil
 }
 
-func (s *Servers) Update(ctx context.Context, serverID string, req UpdateServerRequest) (Server, error) {
+func (s *Servers) Update(ctx context.Context, actor, serverID string, req UpdateServerRequest) (Server, error) {
 	rec, found, err := s.store.GetActive(ctx, strings.TrimSpace(serverID))
 	if err != nil {
 		return Server{}, err
@@ -425,9 +468,22 @@ func (s *Servers) Update(ctx context.Context, serverID string, req UpdateServerR
 		nextQueryEnabled != (rec.QueryConn != nil) ||
 		(nextQueryEnabled && (rec.QueryConn == nil || nextQueryUser != rec.QueryConn.Username || queryRotated))
 
+	prevName := rec.Name
+	prevTLS := rec.TLSMode
+	prevAdminUser := rec.AdminConn.Username
+	prevQueryEnabled := rec.QueryConn != nil
+	prevQueryUser := ""
+	if rec.QueryConn != nil {
+		prevQueryUser = rec.QueryConn.Username
+	}
+
 	if connectionChanged {
 		diag := s.prober.Probe(ctx, probeInput)
 		if diag.Overall != "ok" {
+			s.recordAudit(ctx, rec, actor, "server.settings.update_failed", "failed", fmt.Sprintf(
+				"Rejected connection update at %s stage: %s",
+				strings.ToUpper(diag.ErrorStage), diag.ErrorMessage,
+			))
 			return Server{}, &ProbeFailureError{Probe: diag}
 		}
 		if diag.PGVersion != "" {
@@ -498,18 +554,111 @@ func (s *Servers) Update(ctx context.Context, serverID string, req UpdateServerR
 	if !updated {
 		return Server{}, ErrServerNotFound
 	}
+
+	var changes []string
+	if rec.Name != prevName {
+		changes = append(changes, fmt.Sprintf("renamed %q -> %q", prevName, rec.Name))
+	}
+	if rec.TLSMode != prevTLS {
+		changes = append(changes, fmt.Sprintf("tls=%s", rec.TLSMode))
+	}
+	if rec.AdminConn.Username != prevAdminUser {
+		changes = append(changes, fmt.Sprintf("admin role -> %q", rec.AdminConn.Username))
+	} else if adminRotated {
+		changes = append(changes, fmt.Sprintf("rotated admin secret (%s)", rec.AdminConn.Username))
+	}
+	if rec.QueryConn != nil {
+		if !prevQueryEnabled {
+			changes = append(changes, fmt.Sprintf("enabled query pool (%s)", rec.QueryConn.Username))
+		} else if rec.QueryConn.Username != prevQueryUser {
+			changes = append(changes, fmt.Sprintf("query role -> %q", rec.QueryConn.Username))
+		} else if queryRotated {
+			changes = append(changes, fmt.Sprintf("rotated query secret (%s)", rec.QueryConn.Username))
+		}
+	} else if prevQueryEnabled {
+		changes = append(changes, "disabled dedicated query pool")
+	}
+	detail := "Updated server settings"
+	if len(changes) > 0 {
+		detail = "Updated settings: " + strings.Join(changes, ", ")
+	}
+	s.recordAudit(ctx, rec, actor, "server.settings.updated", "succeeded", detail)
+
 	return toServerDTO(rec), nil
 }
 
-func (s *Servers) Retire(ctx context.Context, serverID string) error {
-	retired, err := s.store.Retire(ctx, strings.TrimSpace(serverID), time.Now().UTC())
+func (s *Servers) Retire(ctx context.Context, actor, serverID string) error {
+	rec, found, err := s.store.GetActive(ctx, strings.TrimSpace(serverID))
+	if err != nil {
+		return err
+	}
+	if !found {
+		return ErrServerNotFound
+	}
+	retired, err := s.store.Retire(ctx, rec.ID, time.Now().UTC())
 	if err != nil {
 		return err
 	}
 	if !retired {
 		return ErrServerNotFound
 	}
+	s.recordAudit(ctx, rec, actor, "server.retired", "succeeded", fmt.Sprintf(
+		"Retired PostgreSQL server connection %q (%s:%d/%s)",
+		rec.Name, rec.Host, rec.Port, rec.MaintenanceDatabase,
+	))
 	return nil
+}
+
+func (s *Servers) ListAuditEvents(ctx context.Context, serverID string, limit int) ([]AuditEvent, error) {
+	rec, found, err := s.store.GetActive(ctx, strings.TrimSpace(serverID))
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, ErrServerNotFound
+	}
+	if s.audit == nil {
+		return []AuditEvent{}, nil
+	}
+	items, err := s.audit.ListByServer(ctx, rec.ID, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]AuditEvent, 0, len(items))
+	for _, item := range items {
+		out = append(out, AuditEvent{
+			ID:        item.ID,
+			ActorType: item.ActorType,
+			Actor:     item.ActorName,
+			Action:    item.Action,
+			Outcome:   item.Outcome,
+			Target:    item.Target,
+			Detail:    item.Detail,
+			CreatedAt: item.CreatedAt.Format(time.RFC3339),
+		})
+	}
+	return out, nil
+}
+
+func (s *Servers) recordAudit(ctx context.Context, rec data.ServerRecord, actor, action, outcome, detail string) {
+	if s.audit == nil {
+		return
+	}
+	snap, _ := json.Marshal(map[string]any{
+		"serverId":       rec.ID,
+		"serverName":     rec.Name,
+		"targetRevision": rec.TargetRevision,
+	})
+	_, _ = s.audit.Append(ctx, data.AuditEventRecord{
+		ServerID:       rec.ID,
+		ActorType:      "admin",
+		ActorName:      actor,
+		Action:         action,
+		Outcome:        outcome,
+		Target:         rec.Name,
+		TargetSnapshot: string(snap),
+		Detail:         detail,
+	})
 }
 
 func (s *Servers) sealCredential(serverID, purpose, plaintext string) (string, error) {

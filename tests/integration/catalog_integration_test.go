@@ -419,7 +419,7 @@ func seedTestDatabaseObjects(t *testing.T, pg pgTestTarget, dbName string) {
 func dropDatabaseDirect(t *testing.T, pg pgTestTarget, dbName string) {
 	t.Helper()
 	connStr := fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=disable", pg.AdminUser, pg.AdminPassword, pg.Host, pg.Port, pg.Database)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	conn, err := pgx.Connect(ctx, connStr)

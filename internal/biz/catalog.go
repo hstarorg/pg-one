@@ -88,6 +88,7 @@ type Catalog struct {
 	servers *data.ServerStore
 	dbRefs  *data.DatabaseRefStore
 	history *data.QueryHistoryStore
+	audit   *data.AuditStore
 	pg      PostgresCatalog
 	box     *secretbox.Box
 }
@@ -96,6 +97,7 @@ func NewCatalog(
 	servers *data.ServerStore,
 	dbRefs *data.DatabaseRefStore,
 	history *data.QueryHistoryStore,
+	audit *data.AuditStore,
 	pg PostgresCatalog,
 	box *secretbox.Box,
 ) *Catalog {
@@ -103,6 +105,7 @@ func NewCatalog(
 		servers: servers,
 		dbRefs:  dbRefs,
 		history: history,
+		audit:   audit,
 		pg:      pg,
 		box:     box,
 	}
@@ -167,7 +170,7 @@ func (c *Catalog) ListDatabases(ctx context.Context, serverID string) (DatabaseL
 	}, nil
 }
 
-func (c *Catalog) CreateDatabase(ctx context.Context, serverID string, req CreateDatabaseRequest) (Database, error) {
+func (c *Catalog) CreateDatabase(ctx context.Context, actor, serverID string, req CreateDatabaseRequest) (Database, error) {
 	name, err := validatePGIdentifier("name", req.Name, "Enter a database name (1–63 bytes).")
 	if err != nil {
 		return Database{}, err
@@ -203,6 +206,27 @@ func (c *Catalog) CreateDatabase(ctx context.Context, serverID string, req Creat
 		return Database{}, err
 	}
 
+	if c.audit != nil {
+		snap, _ := json.Marshal(map[string]any{
+			"serverId":     srv.ID,
+			"serverName":   srv.Name,
+			"databaseId":   ref.ID,
+			"databaseOid":  createdMeta.OID,
+			"databaseName": createdMeta.Name,
+		})
+		_, _ = c.audit.Append(ctx, data.AuditEventRecord{
+			ServerID:       srv.ID,
+			DatabaseID:     ref.ID,
+			ActorType:      "admin",
+			ActorName:      actor,
+			Action:         "database.created",
+			Outcome:        "succeeded",
+			Target:         createdMeta.Name,
+			TargetSnapshot: string(snap),
+			Detail:         `Created database "` + createdMeta.Name + `" (owner=` + createdMeta.Owner + `, encoding=` + createdMeta.Encoding + `)`,
+		})
+	}
+
 	return Database{
 		ID:               ref.ID,
 		OID:              createdMeta.OID,
@@ -232,7 +256,7 @@ func (c *Catalog) ListSchemas(ctx context.Context, serverID, databaseID string) 
 	return schemas, nil
 }
 
-func (c *Catalog) CreateSchema(ctx context.Context, serverID, databaseID string, req CreateSchemaRequest) (postgres.SchemaMeta, error) {
+func (c *Catalog) CreateSchema(ctx context.Context, actor, serverID, databaseID string, req CreateSchemaRequest) (postgres.SchemaMeta, error) {
 	name, err := validatePGIdentifier("name", req.Name, "Enter a schema name (1–63 bytes).")
 	if err != nil {
 		return postgres.SchemaMeta{}, err
@@ -262,6 +286,26 @@ func (c *Catalog) CreateSchema(ctx context.Context, serverID, databaseID string,
 	created, err := c.pg.CreateSchema(ctx, adminEP, name, owner)
 	if err != nil {
 		return postgres.SchemaMeta{}, wrapPgError(err)
+	}
+	if c.audit != nil {
+		target := dbRef.Name + "." + created.Name
+		snap, _ := json.Marshal(map[string]any{
+			"serverId":     srv.ID,
+			"databaseId":   dbRef.ID,
+			"databaseName": dbRef.Name,
+			"schemaName":   created.Name,
+		})
+		_, _ = c.audit.Append(ctx, data.AuditEventRecord{
+			ServerID:       srv.ID,
+			DatabaseID:     dbRef.ID,
+			ActorType:      "admin",
+			ActorName:      actor,
+			Action:         "schema.created",
+			Outcome:        "succeeded",
+			Target:         target,
+			TargetSnapshot: string(snap),
+			Detail:         `Created schema "` + created.Name + `" in database "` + dbRef.Name + `" (owner=` + created.Owner + `)`,
+		})
 	}
 	return created, nil
 }

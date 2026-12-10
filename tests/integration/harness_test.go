@@ -2,6 +2,7 @@ package integration_test
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"io/fs"
 	"net/http"
@@ -16,6 +17,8 @@ import (
 
 type TestServer struct {
 	T      *testing.T
+	DBPath string
+	DB     *sql.DB
 	Origin string
 	Server *httptest.Server
 	Client *http.Client
@@ -24,6 +27,11 @@ type TestServer struct {
 func NewTestServer(t *testing.T, publicOrigin string, assets fs.FS) *TestServer {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "pg-one-integration.sqlite")
+	return NewTestServerWithDBPath(t, dbPath, publicOrigin, assets, false)
+}
+
+func NewTestServerWithDBPath(t *testing.T, dbPath, publicOrigin string, assets fs.FS, useTLS bool) *TestServer {
+	t.Helper()
 	db, err := data.OpenSQLite(t.Context(), dbPath)
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
@@ -32,19 +40,26 @@ func NewTestServer(t *testing.T, publicOrigin string, assets fs.FS) *TestServer 
 
 	auth := biz.NewAuth(data.NewAuthStore(db))
 	ts := httptest.NewUnstartedServer(nil)
+	start := ts.Start
+	if useTLS {
+		start = ts.StartTLS
+	}
+
 	origin := publicOrigin
 	if origin == "" {
-		ts.Start()
+		start()
 		origin = ts.URL
 		ts.Config.Handler = httpapi.New(auth, db.PingContext, assets, origin)
 	} else {
-		ts.Config.Handler = httpapi.New(auth, db.PingContext, assets, origin)
-		ts.Start()
+		ts.Config.Handler = httpapi.New(auth, db.PingContext, assets, "")
+		start()
 	}
 	t.Cleanup(ts.Close)
 
 	return &TestServer{
 		T:      t,
+		DBPath: dbPath,
+		DB:     db,
 		Origin: origin,
 		Server: ts,
 		Client: ts.Client(),

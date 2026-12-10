@@ -24,10 +24,15 @@ export function AuthPage({ mode }: { mode: "setup" | "login" }) {
     setPending(true);
     setError("");
     try {
-      const session = setup
-        ? await setupAdministrator(credentials)
-        : await signIn(credentials);
-      await updateSession(session);
+      if (setup) {
+        const createdState = await setupAdministrator(credentials);
+        await updateSession(createdState);
+        const signedInSession = await signIn(credentials);
+        await updateSession(signedInSession);
+      } else {
+        const session = await signIn(credentials);
+        await updateSession(session);
+      }
     } catch (cause) {
       setError(errorMessage(cause));
     } finally {
@@ -37,7 +42,11 @@ export function AuthPage({ mode }: { mode: "setup" | "login" }) {
 
   return (
     <Panel title={setup ? "Set up PGOne" : "Sign in to PGOne"}>
-      {setup && <p>Create the administrator account for this installation.</p>}
+      <p>
+        {setup
+          ? "Create the administrator account for this PGOne installation."
+          : "Sign in with your administrator credentials."}
+      </p>
       <form className="form" onSubmit={submit} aria-busy={pending}>
         <div className="field">
           <Label htmlFor="username">Username</Label>
@@ -51,15 +60,19 @@ export function AuthPage({ mode }: { mode: "setup" | "login" }) {
             type="password"
             autoComplete={setup ? "new-password" : "current-password"}
             aria-describedby={setup ? "password-hint" : undefined}
-            minLength={setup ? 12 : undefined}
+            minLength={setup ? 8 : undefined}
             maxLength={1024}
             required
           />
-          {setup && <small id="password-hint">At least 12 characters.</small>}
+          {setup && <small id="password-hint">At least 8 characters.</small>}
         </div>
-        {error && <p className="error" role="alert">{error}</p>}
+        {error && (
+          <p className="error" role="alert">
+            {error}
+          </p>
+        )}
         <Button className="min-h-11" disabled={pending} type="submit">
-          {pending ? (setup ? "Creating account…" : "Signing in…") : (setup ? "Create account" : "Sign in")}
+          {pending ? (setup ? "Creating account…" : "Signing in…") : setup ? "Create account" : "Sign in"}
         </Button>
       </form>
     </Panel>

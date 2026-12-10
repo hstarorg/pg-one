@@ -54,9 +54,22 @@ test("register real PostgreSQL server, update settings, browse object tree, quer
   await page.reload();
   await expect(page.getByLabel("Display name")).toHaveValue("Primary Production PG");
 
-  // 3. Multi-level Databases object tree -> Table structure & data preview
+  // 3. Real PostgreSQL Databases object tree -> Create database & schema -> Table structure & live data preview
   await page.getByRole("link", { name: "Databases", exact: true }).click();
   await expect(page).toHaveURL(/\/databases$/);
+
+  await page.getByRole("button", { name: "+ New database" }).click();
+  await page.getByLabel("Database name").fill("billing_e2e");
+  await page.getByRole("button", { name: "Create database" }).click();
+  await expect(page).toHaveURL(/\/databases\/dbr_[0-9a-f]+$/);
+  await expect(page.getByRole("heading", { name: "billing_e2e" })).toBeVisible();
+
+  await page.getByRole("button", { name: "+ New schema" }).click();
+  await page.getByLabel("Schema name").fill("ledger_ops");
+  await page.getByRole("button", { name: "Create schema" }).click();
+  await expect(page.getByRole("heading", { name: "ledger_ops" })).toBeVisible();
+
+  // Inspect live public.customers table structure + READ ONLY data preview in postgres database
   await page.locator('[role="tree"]').getByRole("link", { name: /customers/ }).click();
   await expect(page.getByRole("heading", { name: "public.customers" })).toBeVisible();
 

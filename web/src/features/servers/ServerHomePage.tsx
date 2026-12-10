@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router";
 import { errorMessage } from "@/shared/api/client";
 import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
+import { listServerDatabases } from "../catalog/api";
 import { useMockWorkspace } from "../workspace/mockWorkspace";
 import {
   formatServerAddress,
@@ -32,7 +34,12 @@ export function ServerHomePage({
   const probe = liveProbe ?? server.probe;
   const base = serverPath(server.id);
   const endpoint = `${formatServerAddress(server)}/${server.maintenanceDatabase}`;
-  const userDatabases = ws.databases.filter((d) => !d.isTemplate);
+  const dbsQuery = useQuery({
+    queryKey: ["catalog", server.id, "databases"] as const,
+    queryFn: ({ signal }) => listServerDatabases(server.id, signal),
+    staleTime: 10_000,
+  });
+  const userDatabases = (dbsQuery.data?.databases ?? []).filter((d) => !d.isTemplate);
   const latestBackup = ws.backupSets[0];
   const recentTickets = ws.tickets.slice(0, 3);
   const failedTickets = ws.tickets.filter((t) => t.status === "failed");
@@ -166,10 +173,12 @@ export function ServerHomePage({
               </Button>
             </div>
             <ul className="divide-y divide-border">
-              {userDatabases.map((db) => {
-                const relCount = ws.relations.filter((r) => r.databaseId === db.id).length;
-                const userSchemas = db.schemas.filter((s) => !s.isSystem);
-                return (
+              {dbsQuery.isLoading ? (
+                <li className="px-5 py-4 text-xs text-muted-foreground">Loading live PostgreSQL databases…</li>
+              ) : userDatabases.length === 0 ? (
+                <li className="px-5 py-4 text-xs text-muted-foreground">No non-template databases discovered yet.</li>
+              ) : (
+                userDatabases.map((db) => (
                   <li key={db.id}>
                     <Link
                       to={`${base}/databases/${db.id}`}
@@ -179,17 +188,17 @@ export function ServerHomePage({
                         <div className="flex items-center gap-2">
                           <span className="font-mono font-semibold text-foreground">{db.name}</span>
                           <Badge variant="mono">{db.sizeLabel}</Badge>
+                          <Badge variant="mono">{db.encoding}</Badge>
                         </div>
                         <p className="mt-0.5 text-xs text-muted-foreground">
-                          owner: <span className="font-mono">{db.owner}</span> · {userSchemas.length} schemas ·{" "}
-                          {relCount} relations
+                          owner: <span className="font-mono">{db.owner}</span> · OID {db.oid}
                         </p>
                       </div>
                       <span className="shrink-0 text-xs font-semibold text-primary">Explore</span>
                     </Link>
                   </li>
-                );
-              })}
+                ))
+              )}
             </ul>
           </section>
 

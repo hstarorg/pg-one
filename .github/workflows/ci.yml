@@ -145,10 +145,22 @@ jobs:
       - name: Install Playwright Chromium
         run: pnpm --dir tests/e2e exec playwright install --with-deps chromium
 
-      - name: Provision PostgreSQL read-only query role for E2E
+      - name: Provision PostgreSQL read-only query role and seed catalog for E2E
         run: |
-          PGPASSWORD=admin-secret-123 psql -h 127.0.0.1 -p 5432 -U pgone_admin -d postgres -v ON_ERROR_STOP=1 \
-            -c "CREATE ROLE pgone_reader LOGIN PASSWORD 'reader-secret-123';"
+          PGPASSWORD=admin-secret-123 psql -h 127.0.0.1 -p 5432 -U pgone_admin -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE pgone_reader LOGIN PASSWORD 'reader-secret-123';
+          GRANT pg_read_all_data TO pgone_reader;
+          CREATE TABLE IF NOT EXISTS public.customers (
+            id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            email text NOT NULL UNIQUE,
+            full_name text NOT NULL,
+            plan text NOT NULL DEFAULT 'enterprise',
+            created_at timestamptz NOT NULL DEFAULT now()
+          );
+          INSERT INTO public.customers (email, full_name, plan)
+          VALUES ('lin.mei@acme.io', 'Lin Mei', 'enterprise')
+          ON CONFLICT (email) DO NOTHING;
+          SQL
 
       - name: Run full-stack Playwright E2E tests
         env:

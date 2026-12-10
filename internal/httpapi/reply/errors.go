@@ -39,6 +39,7 @@ func HandleError(c *echo.Context, err error) {
 	var apiErr *Error
 	var fieldErr *biz.FieldError
 	var probeErr *biz.ProbeFailureError
+	var pgErr *biz.PostgresError
 
 	switch {
 	case errors.As(err, &apiErr):
@@ -49,8 +50,14 @@ func HandleError(c *echo.Context, err error) {
 	case errors.As(err, &probeErr):
 		status, body.Code, body.Message = http.StatusUnprocessableEntity, "connection_failed", probeErr.Error()
 		body.Probe = probeErr.Probe
+	case errors.As(err, &pgErr):
+		status, body.Code, body.Message = pgErr.Status, pgErr.Code, pgErr.Message
 	case errors.Is(err, biz.ErrServerNotFound):
 		status, body.Code, body.Message = http.StatusNotFound, "server_not_found", "The requested PostgreSQL server does not exist or has been retired."
+	case errors.Is(err, biz.ErrDatabaseNotFound):
+		status, body.Code, body.Message = http.StatusNotFound, "database_not_found", "The requested database does not exist on this server."
+	case errors.Is(err, biz.ErrRelationNotFound):
+		status, body.Code, body.Message = http.StatusNotFound, "relation_not_found", "The requested table or view does not exist in this database."
 	case errors.Is(err, biz.ErrInitialized):
 		status, body.Code, body.Message = http.StatusConflict, "already_initialized", "The administrator account has already been set up."
 	case errors.Is(err, biz.ErrCredentials):

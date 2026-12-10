@@ -65,7 +65,18 @@ function waitForContainerPostgres(
           "-v",
           "ON_ERROR_STOP=1",
           "-c",
-          `DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = '${queryUser}') THEN CREATE ROLE ${queryUser} LOGIN PASSWORD '${queryPass}'; ELSE ALTER ROLE ${queryUser} WITH LOGIN PASSWORD '${queryPass}'; END IF; END $$;`,
+          `DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = '${queryUser}') THEN CREATE ROLE ${queryUser} LOGIN PASSWORD '${queryPass}'; ELSE ALTER ROLE ${queryUser} WITH LOGIN PASSWORD '${queryPass}'; END IF; END $$;
+           GRANT pg_read_all_data TO ${queryUser};
+           CREATE TABLE IF NOT EXISTS public.customers (
+             id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+             email text NOT NULL UNIQUE,
+             full_name text NOT NULL,
+             plan text NOT NULL DEFAULT 'enterprise',
+             created_at timestamptz NOT NULL DEFAULT now()
+           );
+           INSERT INTO public.customers (email, full_name, plan)
+           VALUES ('lin.mei@acme.io', 'Lin Mei', 'enterprise')
+           ON CONFLICT (email) DO NOTHING;`,
         ],
         { stdio: "ignore" },
       );

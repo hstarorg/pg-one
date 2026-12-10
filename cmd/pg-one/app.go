@@ -29,8 +29,10 @@ func run(ctx context.Context, cfg config) error {
 	}
 
 	auth := biz.NewAuth(data.NewAuthStore(db))
-	servers := biz.NewServers(data.NewServerStore(db), postgres.NewProber(), box)
-	api := httpapi.New(auth, servers, db.PingContext, web.Assets(), cfg.publicOrigin)
+	serverStore := data.NewServerStore(db)
+	servers := biz.NewServers(serverStore, postgres.NewProber(), box)
+	catalog := biz.NewCatalog(serverStore, data.NewDatabaseRefStore(db), postgres.NewCatalog(), box)
+	api := httpapi.New(auth, servers, catalog, db.PingContext, web.Assets(), cfg.publicOrigin)
 	server := &http.Server{
 		Handler: api, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
 		WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,

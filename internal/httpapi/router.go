@@ -14,7 +14,14 @@ import (
 	"github.com/labstack/echo/v5/middleware"
 )
 
-func New(auth *biz.Auth, servers *biz.Servers, ping func(context.Context) error, assets fs.FS, publicOrigin string) *echo.Echo {
+func New(
+	auth *biz.Auth,
+	servers *biz.Servers,
+	catalog *biz.Catalog,
+	ping func(context.Context) error,
+	assets fs.FS,
+	publicOrigin string,
+) *echo.Echo {
 	e := echo.New()
 	e.HTTPErrorHandler = reply.HandleError
 	e.Use(middleware.RequestID(), middleware.Recover(), securityHeaders)
@@ -33,6 +40,7 @@ func New(auth *biz.Auth, servers *biz.Servers, ping func(context.Context) error,
 	}
 	routes.MountAuth(api, auth, strings.HasPrefix(publicOrigin, "https://"), protect)
 	routes.MountServers(api, servers, protect)
+	routes.MountCatalog(api, catalog, protect)
 	if assets != nil {
 		e.GET("/*", staticHandler(assets))
 		e.HEAD("/*", staticHandler(assets))

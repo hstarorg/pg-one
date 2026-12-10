@@ -105,8 +105,12 @@ test("register real PostgreSQL server, update settings, browse object tree, quer
   await expect(page.getByText("All policy checks passed")).toBeVisible();
 
   await page.getByLabel("Change reason / issue reference").fill("Upgrade customer plan to pro");
-  await page.getByRole("button", { name: "Create & rollout now" }).click();
+  await page.getByRole("button", { name: "Create ticket" }).click();
   await expect(page).toHaveURL(/\/tickets\/tkt_[0-9a-f]+$/);
+  await expect(page.getByText("Ready to execute")).toBeVisible();
+
+  await page.getByRole("button", { name: "Execute ticket…" }).first().click();
+  await page.getByRole("button", { name: "Confirm & execute now" }).click();
   await expect(page.getByText("Succeeded", { exact: true })).toBeVisible();
   await expect(page.getByText("Committed", { exact: true })).toBeVisible();
   await expect(page.getByText("1 row(s)")).toBeVisible();

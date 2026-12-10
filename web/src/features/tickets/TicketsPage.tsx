@@ -5,12 +5,18 @@ import { errorMessage } from "@/shared/api/client";
 import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
 import { Checkbox } from "@/shared/ui/checkbox";
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@/shared/ui/dialog";
 import { Input } from "@/shared/ui/input";
 import { Label } from "@/shared/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/select";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/shared/ui/tabs";
 import { Textarea } from "@/shared/ui/textarea";
-import { listDatabaseRelations, listServerDatabases, type CatalogRelationSummary } from "../catalog/api";
+import {
+  listDatabaseRelations,
+  listDatabaseSchemas,
+  listServerDatabases,
+  type CatalogRelationSummary,
+} from "../catalog/api";
+import { listServerRoles } from "../roles/api";
 import { TicketStatusBadge } from "../servers/ServerHomePage";
 import { serverPath, type ManagedServer } from "../servers/api";
 import { useMockWorkspace } from "../workspace/mockWorkspace";
@@ -27,6 +33,8 @@ import {
   type TicketItem,
   type TicketTransactionMode,
 } from "./api";
+
+const DB_DEFAULT_SCHEMA_VALUE = "__database_default__";
 
 function makeIdempotencyKey(prefix = "tkt_req") {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -69,13 +77,30 @@ function runClientSqlReview(
     });
   }
 
-  if (/^(?:[\s;]*)(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|START\s+TRANSACTION)\b/im.test(cleaned) || /\b(BEGIN|COMMIT|ROLLBACK|SAVEPOINT)\s*;/i.test(cleaned + ";")) {
+  if (
+    /^(?:[\s;]*)(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|START\s+TRANSACTION)\b/im.test(cleaned) ||
+    /\b(BEGIN|COMMIT|ROLLBACK|SAVEPOINT)\s*;/i.test(cleaned + ";")
+  ) {
     findings.push({
       ruleId: "pg.statement.no-explicit-tx",
       level: "error",
       title: "Explicit transaction control is prohibited",
       detail:
-        "PGOne manages transaction boundaries automatically based on the selected Transaction Mode. Remove BEGIN / COMMIT / ROLLBACK.",
+        "PGOne manages transaction boundaries automatically when executing the ticket. Remove BEGIN / COMMIT / ROLLBACK.",
+    });
+  }
+
+  if (
+    /\b(?:SET\s+(?:LOCAL\s+|SESSION\s+)?(?:ROLE|AUTHORIZATION)|RESET\s+(?:ROLE|ALL|SESSION\s+AUTHORIZATION)|DISCARD\s+ALL)\b/i.test(
+      cleaned,
+    )
+  ) {
+    findings.push({
+      ruleId: "pg.security.no-inline-set-role",
+      level: "error",
+      title: "Inline SET/RESET ROLE or SET SESSION AUTHORIZATION is prohibited",
+      detail:
+        "Select the desired PostgreSQL Execution role in the Target & Identity panel so PGOne enforces and audits the exact execution identity.",
     });
   }
 
@@ -101,9 +126,9 @@ function runClientSqlReview(
     findings.push({
       ruleId: "pg.ddl.concurrently-requires-autocommit",
       level: "error",
-      title: "CONCURRENTLY cannot run inside a transaction block",
+      title: "CONCURRENTLY cannot run inside a single transaction block",
       detail:
-        'PostgreSQL rejects CREATE/DROP/REINDEX CONCURRENTLY inside BEGIN…COMMIT. Switch Transaction Mode on the right panel to "Autocommit per statement".',
+        'PostgreSQL rejects CREATE/DROP/REINDEX CONCURRENTLY inside BEGIN…COMMIT. Switch Transaction Mode to "Autocommit per statement".',
     });
   }
 
@@ -137,7 +162,7 @@ function runClientSqlReview(
         level: "warning",
         statementIndex: stmtNo,
         title: `Statement #${stmtNo}: UPDATE/DELETE without WHERE clause`,
-        detail: "Will modify or delete every row in the target table. Explicit risk confirmation is required.",
+        detail: "Will modify or delete every row in the target table. Explicit risk confirmation will be required at execution.",
       });
     }
 
@@ -147,7 +172,7 @@ function runClientSqlReview(
         level: "warning",
         statementIndex: stmtNo,
         title: `Statement #${stmtNo}: Destructive DROP / TRUNCATE detected`,
-        detail: "Irreversible metadata or table data removal. Ensure Rollback SQL or a verified pgBackRest backup exists.",
+        detail: "Irreversible metadata or table data removal. Explicit risk confirmation will be required at execution.",
       });
     }
 
@@ -194,28 +219,13 @@ function runClientSqlReview(
   return findings;
 }
 
-function suggestRollbackSql(sqlText: string): string {
-  const cleaned = sqlText.replace(/--.*$/gm, "").trim();
-  const createIdx = cleaned.match(
-    /CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?([a-z0-9_."]+)/i,
-  );
-  if (createIdx) {
-    return `DROP INDEX IF EXISTS ${createIdx[1]};`;
-  }
-  const addCol = cleaned.match(/ALTER\s+TABLE\s+([a-z0-9_."]+)\s+ADD\s+(?:COLUMN\s+)?([a-z0-9_"]+)/i);
-  if (addCol) {
-    return `ALTER TABLE ${addCol[1]} DROP COLUMN IF EXISTS ${addCol[2]};`;
-  }
-  const createTbl = cleaned.match(/CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-z0-9_."]+)/i);
-  if (createTbl) {
-    return `DROP TABLE IF EXISTS ${createTbl[1]};`;
-  }
-  const updateMatch = cleaned.match(/UPDATE\s+([a-z0-9_."]+)\s+SET\s+([\s\S]+?)(?:\s+WHERE\s+([\s\S]+?))?;?$/i);
-  if (updateMatch) {
-    const [, tbl, , wherePart] = updateMatch;
-    return `-- Restore previous column values on ${tbl}\nUPDATE ${tbl}\n   SET /* column = previous_value */\n${wherePart ? ` WHERE ${wherePart.replace(/;$/, "")};` : ";"}`;
-  }
-  return "";
+function countSqlStatements(sqlText: string): number {
+  return sqlText
+    .replace(/--.*$/gm, "")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .split(";")
+    .map((s) => s.trim())
+    .filter(Boolean).length;
 }
 
 export function TicketsPage({ server, createMode = false }: { server: ManagedServer; createMode?: boolean }) {
@@ -269,37 +279,33 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
     },
   });
 
-  // Creation / Draft Editing Form State
+  // Step 1: Ticket Creation / Draft Editing State (focused strictly on WHAT & WHO, never executes directly!)
   const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
   const [editingDraftRevision, setEditingDraftRevision] = useState<number>(1);
   const [targetDbId, setTargetDbId] = useState("");
+  const [defaultSchema, setDefaultSchema] = useState<string>("public");
+  const [executionRole, setExecutionRole] = useState<string>(server.adminUsername);
   const [kind, setKind] = useState<"DDL" | "DML">("DML");
   const [title, setTitle] = useState("");
   const [reason, setReason] = useState("");
   const [sqlText, setSqlText] = useState("");
-  const [rollbackSql, setRollbackSql] = useState("");
-  const [sqlTab, setSqlTab] = useState("forward");
-  const [parentTicketNumber, setParentTicketNumber] = useState<number | undefined>(undefined);
-
-  // Execution & Safety Configuration
-  const [timing, setTiming] = useState<TicketExecutionTiming>("immediate");
-  const [scheduledAt, setScheduledAt] = useState("");
-  const [transactionMode, setTransactionMode] = useState<TicketTransactionMode>("single_tx");
-  const [statementTimeoutSec, setStatementTimeoutSec] = useState("300");
-  const [lockTimeoutSec, setLockTimeoutSec] = useState("5");
-
   const [reviewChecked, setReviewChecked] = useState(false);
-  const [riskConfirmed, setRiskConfirmed] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
+  const [savingDraft, setSavingDraft] = useState(false);
   const [formError, setFormError] = useState("");
 
-  // Stable Idempotency-Key per form state (regenerated whenever target/SQL/title changes so intentional edits submit fresh, while double-clicks reuse the exact same key)
-  const idempotencyKeyRef = useRef<string>(makeIdempotencyKey("tkt"));
-  useEffect(() => {
-    idempotencyKeyRef.current = makeIdempotencyKey("tkt");
-  }, [targetDbId, kind, title, reason, sqlText, timing, scheduledAt, transactionMode]);
+  // Step 2: Execute Confirmation Modal State on Ticket Detail View (focused on HOW & WHEN to run)
+  const [executeOpen, setExecuteOpen] = useState(false);
+  const [execTiming, setExecTiming] = useState<TicketExecutionTiming>("immediate");
+  const [execScheduledAt, setExecScheduledAt] = useState("");
+  const [execTxMode, setExecTxMode] = useState<TicketTransactionMode>("single_tx");
+  const [execStmtTimeoutSec, setExecStmtTimeoutSec] = useState("300");
+  const [execLockTimeoutSec, setExecLockTimeoutSec] = useState("5");
+  const [showAdvancedTimeouts, setShowAdvancedTimeouts] = useState(false);
+  const [execRiskConfirmed, setExecRiskConfirmed] = useState(false);
+  const [execError, setExecError] = useState("");
+  const execIdempotencyKeyRef = useRef<string>(makeIdempotencyKey("exec"));
 
-  // Action states on Ticket Detail view
+  // Other Detail Action States (Cancel / Reconcile / Promote Scheduled)
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState("");
   const [reconcileOutcome, setReconcileOutcome] = useState<"succeeded" | "failed">("succeeded");
@@ -313,28 +319,144 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
     }
   }, [server.maintenanceDatabase, targetDbId, userDbs]);
 
-  // Consume incoming seed from SQL Workbench ("Carry into new Ticket") or "Clone into draft" / "1-click rollback"
+  // Consume incoming seed from SQL Workbench ("Carry into new Ticket") or "Clone into new ticket"
   useEffect(() => {
     if (ticketSeed) {
       setEditingDraftId(null);
       if (ticketSeed.databaseId) setTargetDbId(ticketSeed.databaseId);
+      if (ticketSeed.defaultSchema !== undefined) {
+        setDefaultSchema(ticketSeed.defaultSchema || DB_DEFAULT_SCHEMA_VALUE);
+      }
+      if (ticketSeed.executionRole) setExecutionRole(ticketSeed.executionRole);
       if (ticketSeed.kind) setKind(ticketSeed.kind);
       if (ticketSeed.title) setTitle(ticketSeed.title);
       if (ticketSeed.reason) setReason(ticketSeed.reason);
       if (ticketSeed.sqlText) {
         setSqlText(ticketSeed.sqlText);
-        setRollbackSql(ticketSeed.rollbackSql ?? suggestRollbackSql(ticketSeed.sqlText));
+        // Auto-detect schema prefix from incoming SQL (e.g. `UPDATE blog.posts ...` -> select `blog`)
+        if (!ticketSeed.defaultSchema) {
+          const m = ticketSeed.sqlText.match(
+            /\b(?:UPDATE|INTO|FROM|TABLE)\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?(?:"?([a-z0-9_]+)"?)\.(?:"?[a-z0-9_]+"?)/i,
+          );
+          if (m?.[1]) setDefaultSchema(m[1]);
+        }
       }
-      if (ticketSeed.parentTicketNumber) setParentTicketNumber(ticketSeed.parentTicketNumber);
-      if (ticketSeed.config?.transactionMode) setTransactionMode(ticketSeed.config.transactionMode);
-      if (ticketSeed.config?.timing) setTiming(ticketSeed.config.timing);
-      if (ticketSeed.config?.statementTimeoutSec) setStatementTimeoutSec(String(ticketSeed.config.statementTimeoutSec));
-      if (ticketSeed.config?.lockTimeoutSec) setLockTimeoutSec(String(ticketSeed.config.lockTimeoutSec));
       setTicketSeed(null);
     }
   }, [ticketSeed, setTicketSeed]);
 
   const targetDb = userDbs.find((d) => d.id === targetDbId) ?? userDbs[0];
+
+  // Live cluster roles & target DB schemas for Execution Role picker and schema-owner smart recommendation
+  const rolesQuery = useQuery({
+    queryKey: ["roles", server.id, "list"] as const,
+    queryFn: ({ signal }) => listServerRoles(server.id, signal),
+    enabled: Boolean(createMode || editingDraftId),
+    staleTime: 15_000,
+  });
+
+  const schemasQuery = useQuery({
+    queryKey: ["catalog", server.id, "db", targetDb?.id, "schemas"] as const,
+    queryFn: ({ signal }) => listDatabaseSchemas(server.id, targetDb!.id, signal),
+    enabled: Boolean((createMode || editingDraftId) && targetDb?.id),
+    staleTime: 15_000,
+  });
+
+  const userSchemas = useMemo(() => {
+    const list = (schemasQuery.data ?? []).filter((s) => !s.isSystem);
+    return list.length > 0 ? list : [{ oid: 2200, name: "public", owner: server.adminUsername }];
+  }, [schemasQuery.data, server.adminUsername]);
+
+  // Keep defaultSchema valid when switching target database
+  useEffect(() => {
+    if (defaultSchema === DB_DEFAULT_SCHEMA_VALUE) return;
+    if (schemasQuery.data && !userSchemas.some((s) => s.name === defaultSchema)) {
+      const first = userSchemas[0];
+      setDefaultSchema(first ? first.name : DB_DEFAULT_SCHEMA_VALUE);
+    }
+  }, [defaultSchema, schemasQuery.data, userSchemas]);
+
+  function handleSelectDefaultSchema(nextSchema: string) {
+    setDefaultSchema(nextSchema);
+    if (nextSchema !== DB_DEFAULT_SCHEMA_VALUE) {
+      const matched = userSchemas.find((s) => s.name === nextSchema);
+      if (matched?.owner && matched.owner !== "postgres") {
+        setExecutionRole(matched.owner);
+      }
+    }
+  }
+
+  const selectableRoles = useMemo(() => {
+    const raw = rolesQuery.data ?? [];
+    const seen = new Set<string>([server.adminUsername]);
+    const list: { name: string; label: string }[] = [{ name: server.adminUsername, label: "Server Admin" }];
+
+    const schemaOwners = new Map<string, string[]>();
+    for (const sch of schemasQuery.data ?? []) {
+      if (!sch.isSystem && sch.owner && sch.owner !== server.adminUsername) {
+        const prev = schemaOwners.get(sch.owner) ?? [];
+        prev.push(sch.name);
+        schemaOwners.set(sch.owner, prev);
+      }
+    }
+
+    for (const r of raw) {
+      if (seen.has(r.name)) continue;
+      if (r.name.startsWith("pg_")) continue;
+      if (r.isSuperuser) continue;
+      if (server.queryConnectionEnabled && r.name === server.queryUsername) continue;
+      seen.add(r.name);
+
+      const ownedSchemas = schemaOwners.get(r.name);
+      const isDbOwner = targetDb?.owner === r.name;
+      const tags: string[] = [];
+      if (isDbOwner) tags.push(`${targetDb.name} DB owner`);
+      if (ownedSchemas?.length) tags.push(`owns schema ${ownedSchemas.join(", ")}`);
+      list.push({
+        name: r.name,
+        label: tags.join(" · ") || (r.canLogin ? "login role" : "nologin role"),
+      });
+    }
+
+    if (executionRole && !seen.has(executionRole)) {
+      list.push({ name: executionRole, label: "selected role" });
+    }
+    return list;
+  }, [
+    executionRole,
+    rolesQuery.data,
+    schemasQuery.data,
+    server.adminUsername,
+    server.queryConnectionEnabled,
+    server.queryUsername,
+    targetDb,
+  ]);
+
+  const suggestedOwnerRole = useMemo(() => {
+    if (executionRole !== server.adminUsername) return null;
+    const schemas = (schemasQuery.data ?? []).filter((s) => !s.isSystem);
+    if (schemas.length === 0) return null;
+
+    const cleaned = sqlText.replace(/--.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
+    const match = cleaned.match(
+      /\b(?:CREATE\s+(?:UNLOGGED\s+)?(?:TABLE|VIEW|SEQUENCE|TYPE|FUNCTION)|CREATE\s+(?:UNIQUE\s+)?INDEX(?:\s+CONCURRENTLY)?(?:\s+IF\s+NOT\s+EXISTS)?\s+[a-z0-9_"]+\s+ON|ALTER\s+(?:TABLE|VIEW|SEQUENCE)|DROP\s+(?:TABLE|VIEW|SEQUENCE)|TRUNCATE(?:\s+TABLE)?|INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?(?:"?([a-z0-9_]+)"?)\.(?:"?[a-z0-9_]+"?)/i,
+    );
+    const schemaName = match?.[1];
+    if (!schemaName) {
+      if (targetDb?.owner && targetDb.owner !== server.adminUsername && kind === "DDL") {
+        return { role: targetDb.owner, reason: `database "${targetDb.name}" owner` };
+      }
+      return null;
+    }
+    const matchedSchema = schemas.find((s) => s.name.toLowerCase() === schemaName.toLowerCase());
+    if (matchedSchema?.owner && matchedSchema.owner !== server.adminUsername) {
+      return {
+        role: matchedSchema.owner,
+        reason: `owner of schema "${matchedSchema.name}"`,
+      };
+    }
+    return null;
+  }, [executionRole, kind, schemasQuery.data, server.adminUsername, sqlText, targetDb]);
 
   const relationsQuery = useQuery({
     queryKey: ["catalog", server.id, "db", targetDb?.id, "relations"] as const,
@@ -343,26 +465,21 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
     staleTime: 15_000,
   });
 
+  // During creation, auto-infer default txMode (`autocommit` if SQL contains CONCURRENTLY, else `single_tx`)
+  const inferredDraftTxMode: TicketTransactionMode = /\bCONCURRENTLY\b/i.test(sqlText) ? "autocommit" : "single_tx";
+
   const findings = useMemo(
-    () => runClientSqlReview(sqlText, kind, transactionMode, relationsQuery.data ?? []),
-    [sqlText, kind, transactionMode, relationsQuery.data],
+    () => runClientSqlReview(sqlText, kind, inferredDraftTxMode, relationsQuery.data ?? []),
+    [sqlText, kind, inferredDraftTxMode, relationsQuery.data],
   );
   const blockingErrors = findings.filter((f) => f.level === "error");
   const warnings = findings.filter((f) => f.level === "warning");
   const infos = findings.filter((f) => f.level === "info");
+  const statementCount = useMemo(() => countSqlStatements(sqlText), [sqlText]);
 
-  const statementCount = useMemo(
-    () =>
-      sqlText
-        .replace(/--.*$/gm, "")
-        .split(";")
-        .map((s) => s.trim())
-        .filter(Boolean).length,
-    [sqlText],
-  );
+  const selectedTicket = ticketDetailQuery.data;
 
   // Refresh catalog & audit caches once a viewed ticket reaches succeeded
-  const selectedTicket = ticketDetailQuery.data;
   useEffect(() => {
     if (selectedTicket?.status === "succeeded") {
       void queryClient.invalidateQueries({ queryKey: ["catalog", server.id] });
@@ -370,6 +487,14 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
       void queryClient.invalidateQueries({ queryKey: ["tickets", server.id, "recent"] });
     }
   }, [queryClient, selectedTicket?.status, server.id]);
+
+  // Live review inside Execute Modal when user switches between single_tx and autocommit
+  const execModalFindings = useMemo(() => {
+    if (!selectedTicket) return [];
+    return runClientSqlReview(selectedTicket.sqlText, selectedTicket.kind, execTxMode, []);
+  }, [execTxMode, selectedTicket]);
+  const execModalErrors = execModalFindings.filter((f) => f.level === "error");
+  const execModalWarnings = execModalFindings.filter((f) => f.level === "warning");
 
   async function refreshAllTickets(detailId?: string) {
     await Promise.all([
@@ -386,23 +511,35 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
     setEditingDraftId(draft.id);
     setEditingDraftRevision(draft.revision);
     setTargetDbId(draft.databaseId);
+    setDefaultSchema(draft.config.defaultSchema || DB_DEFAULT_SCHEMA_VALUE);
+    setExecutionRole(draft.executionRole || server.adminUsername);
     setKind(draft.kind);
     setTitle(draft.title);
     setReason(draft.reason);
     setSqlText(draft.sqlText);
-    setRollbackSql(draft.rollbackSql ?? "");
-    setTiming(draft.config.timing);
-    setScheduledAt(draft.config.scheduledAt ?? "");
-    setTransactionMode(draft.config.transactionMode);
-    setStatementTimeoutSec(String(draft.config.statementTimeoutSec || 300));
-    setLockTimeoutSec(String(draft.config.lockTimeoutSec || 5));
-    setRiskConfirmed(Boolean(draft.config.skipSqlReviewWarnings));
     setFormError("");
   }
 
-  async function handleSubmit(e: FormEvent, asDraft = false) {
+  function openExecuteDialog(ticket: TicketItem) {
+    const defaultTxMode: TicketTransactionMode = /\bCONCURRENTLY\b/i.test(ticket.sqlText)
+      ? "autocommit"
+      : ticket.config.transactionMode || "single_tx";
+    setExecTiming(ticket.config.timing === "scheduled" ? "scheduled" : "immediate");
+    setExecScheduledAt(ticket.config.scheduledAt ?? "");
+    setExecTxMode(defaultTxMode);
+    setExecStmtTimeoutSec(String(ticket.config.statementTimeoutSec || 300));
+    setExecLockTimeoutSec(String(ticket.config.lockTimeoutSec || 5));
+    setShowAdvancedTimeouts(false);
+    setExecRiskConfirmed(false);
+    setExecError("");
+    execIdempotencyKeyRef.current = makeIdempotencyKey("exec");
+    setExecuteOpen(true);
+  }
+
+  // Step 1 Handler: Save ticket (creates a safe staged draft and navigates to detail view for review before execution!)
+  async function handleSaveTicket(e: FormEvent) {
     e.preventDefault();
-    if (submitting) return;
+    if (savingDraft) return;
     setFormError("");
     setReviewChecked(true);
 
@@ -419,98 +556,114 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
       return;
     }
     if (!sqlText.trim()) {
-      setFormError("Enter at least one SQL statement to execute.");
+      setFormError("Enter at least one SQL statement.");
       return;
     }
-    if (!asDraft && blockingErrors.length > 0) {
+    if (blockingErrors.length > 0) {
       setFormError(
-        `SQL Review blocked submission (${blockingErrors.length} error): ${blockingErrors[0]!.title}. Fix the policy error before creating rollout.`,
+        `SQL Review blocked saving (${blockingErrors.length} policy error): ${blockingErrors[0]!.title}. Fix the SQL error first.`,
       );
       return;
     }
-    if (!asDraft && timing === "scheduled" && !scheduledAt.trim()) {
-      setFormError("Specify a scheduled execution window.");
-      return;
-    }
-    if (!asDraft && warnings.length > 0 && !riskConfirmed) {
-      setFormError("Acknowledge the SQL Review warnings before submitting this rollout.");
-      return;
-    }
 
-    const configPayload = {
-      timing,
-      scheduledAt: timing === "scheduled" ? scheduledAt : undefined,
-      transactionMode,
-      statementTimeoutSec: Math.max(5, Number(statementTimeoutSec) || 300),
-      lockTimeoutSec: Math.max(1, Number(lockTimeoutSec) || 5),
-      skipSqlReviewWarnings: warnings.length > 0 && riskConfirmed,
+    const defaultConfig = {
+      defaultSchema: defaultSchema !== DB_DEFAULT_SCHEMA_VALUE ? defaultSchema : undefined,
+      timing: "immediate" as const,
+      transactionMode: inferredDraftTxMode,
+      statementTimeoutSec: 300,
+      lockTimeoutSec: 5,
     };
 
-    setSubmitting(true);
+    setSavingDraft(true);
     try {
-      let targetTicket: TicketItem;
+      let saved: TicketItem;
       if (editingDraftId) {
-        const updatedDraft = await updateServerTicketDraft(server.id, editingDraftId, {
+        saved = await updateServerTicketDraft(server.id, editingDraftId, {
           databaseId: targetDb.id,
+          executionRole,
           kind,
           title: title.trim(),
           reason: reason.trim(),
           sqlText: sqlText.trim(),
-          rollbackSql: rollbackSql.trim() || undefined,
-          config: configPayload,
+          config: defaultConfig,
           revision: editingDraftRevision,
         });
-        if (asDraft) {
-          targetTicket = updatedDraft;
-        } else {
-          targetTicket = await executeServerTicket(
-            server.id,
-            updatedDraft.id,
-            { revision: updatedDraft.revision, confirmWarnings: warnings.length > 0 && riskConfirmed },
-            idempotencyKeyRef.current,
-          );
-        }
         setEditingDraftId(null);
       } else {
-        targetTicket = await createServerTicket(
-          server.id,
-          {
-            databaseId: targetDb.id,
-            kind,
-            title: title.trim(),
-            reason: reason.trim(),
-            sqlText: sqlText.trim(),
-            rollbackSql: rollbackSql.trim() || undefined,
-            parentTicketNumber,
-            config: configPayload,
-            asDraft,
-            confirmWarnings: warnings.length > 0 && riskConfirmed,
-          },
-          asDraft ? undefined : idempotencyKeyRef.current,
-        );
+        saved = await createServerTicket(server.id, {
+          databaseId: targetDb.id,
+          executionRole,
+          kind,
+          title: title.trim(),
+          reason: reason.trim(),
+          sqlText: sqlText.trim(),
+          config: defaultConfig,
+          asDraft: true,
+        });
       }
 
-      setRiskConfirmed(false);
-      setParentTicketNumber(undefined);
-      await refreshAllTickets(targetTicket.id);
-      navigate(`${base}/tickets/${targetTicket.id}`);
+      await refreshAllTickets(saved.id);
+      navigate(`${base}/tickets/${saved.id}`);
     } catch (cause) {
       setFormError(errorMessage(cause));
     } finally {
-      setSubmitting(false);
+      setSavingDraft(false);
     }
   }
 
-  async function handleTriggerQueuedOrDraft(ticket: TicketItem) {
-    setActionError("");
+  // Step 2 Handler: Confirm & run (or schedule) from the Execute Dialog on Ticket Detail View
+  async function handleConfirmExecute(e: FormEvent, ticket: TicketItem) {
+    e.preventDefault();
+    if (actionBusy) return;
+    setExecError("");
+
+    if (execModalErrors.length > 0) {
+      setExecError(execModalErrors[0]!.title + ": " + execModalErrors[0]!.detail);
+      return;
+    }
+    if (execTiming === "scheduled" && !execScheduledAt.trim()) {
+      setExecError("Choose a scheduled execution date and time.");
+      return;
+    }
+    if (execModalWarnings.length > 0 && !execRiskConfirmed) {
+      setExecError("Please acknowledge the SQL Review warning(s) before executing.");
+      return;
+    }
+
     setActionBusy(true);
     try {
       await executeServerTicket(
         server.id,
         ticket.id,
-        { revision: ticket.revision, confirmWarnings: true },
-        makeIdempotencyKey("exec"),
+        {
+          revision: ticket.revision,
+          confirmWarnings: execModalWarnings.length > 0 && execRiskConfirmed,
+          config: {
+            defaultSchema: ticket.config.defaultSchema,
+            timing: execTiming,
+            scheduledAt: execTiming === "scheduled" ? execScheduledAt : undefined,
+            transactionMode: execTxMode,
+            statementTimeoutSec: Math.max(5, Number(execStmtTimeoutSec) || 300),
+            lockTimeoutSec: Math.max(1, Number(execLockTimeoutSec) || 5),
+            skipSqlReviewWarnings: execModalWarnings.length > 0 && execRiskConfirmed,
+          },
+        },
+        execIdempotencyKeyRef.current,
       );
+      setExecuteOpen(false);
+      await refreshAllTickets(ticket.id);
+    } catch (cause) {
+      setExecError(errorMessage(cause));
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function handlePromoteScheduledNow(ticket: TicketItem) {
+    setActionError("");
+    setActionBusy(true);
+    try {
+      await executeServerTicket(server.id, ticket.id, { confirmWarnings: true }, makeIdempotencyKey("promote"));
       await refreshAllTickets(ticket.id);
     } catch (cause) {
       setActionError(errorMessage(cause));
@@ -553,17 +706,9 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
   }
 
   // ============================================================================
-  // VIEW A: Ticket Creation & Draft Editing Screen
+  // VIEW A: Step 1 — Clean Ticket Creation & Editing (Never executes directly!)
   // ============================================================================
   if (createMode || editingDraftId) {
-    const primaryCtaLabel = submitting
-      ? "Submitting…"
-      : timing === "immediate"
-        ? "Create & rollout now"
-        : timing === "scheduled"
-          ? "Create & schedule rollout"
-          : "Create & stage manual rollout";
-
     return (
       <section className="w-full min-w-0" aria-labelledby="new-ticket-heading">
         <div className="mb-5 flex flex-wrap items-end justify-between gap-4">
@@ -577,26 +722,22 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                 Tickets
               </Link>
               <span>/</span>
-              <span>{editingDraftId ? "Edit draft ticket" : "Create change ticket"}</span>
-              {parentTicketNumber && <Badge variant="warn">Rollback for #{parentTicketNumber}</Badge>}
+              <span>{editingDraftId ? "Edit ticket" : "Create change ticket"}</span>
             </div>
             <h1 id="new-ticket-heading" className="text-3xl font-bold tracking-tight">
-              {editingDraftId ? "Edit database change draft" : "Create database change ticket"}
+              {editingDraftId ? "Edit database change ticket" : "Create database change ticket"}
             </h1>
             <p className="mt-1 text-sm text-muted-foreground">
-              Configure target database, transactional DDL/DML statements, automated SQL policy review, and rollout
-              strategy.
+              Draft and verify your SQL against target database &amp; execution role first. Nothing executes until you
+              confirm on the ticket page.
             </p>
           </div>
         </div>
 
-        <form
-          onSubmit={(e) => void handleSubmit(e, false)}
-          className="grid items-start gap-6 lg:grid-cols-[1.45fr_1fr]"
-        >
-          {/* LEFT MAIN PANE: Change Type, Metadata, SQL + Rollback Editor, Live SQL Review Report */}
+        <form onSubmit={(e) => void handleSaveTicket(e)} className="grid items-start gap-6 lg:grid-cols-[1.5fr_1fr]">
+          {/* LEFT MAIN PANE: Change Type, Title & Reason, Change SQL, Live SQL Review */}
           <div className="grid gap-5 rounded-lg border border-border border-t-[3px] border-t-primary bg-card p-6">
-            {/* Step 1: Change Type Cards */}
+            {/* 1. Change Type Cards */}
             <div className="grid gap-2">
               <span className="text-sm font-semibold">Change workflow</span>
               <div className="grid gap-3 sm:grid-cols-2">
@@ -614,7 +755,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                     <Badge variant={kind === "DML" ? "default" : "mono"}>INSERT / UPDATE / DELETE</Badge>
                   </div>
                   <p className="mt-1 text-xs text-muted-foreground">
-                    Modify business rows inside an audited transaction with affected-row tracking and rollback SQL.
+                    Insert, update, or delete business rows with affected-row tracking and audit traceability.
                   </p>
                 </button>
 
@@ -632,13 +773,13 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                     <Badge variant={kind === "DDL" ? "default" : "mono"}>CREATE / ALTER / INDEX</Badge>
                   </div>
                   <p className="mt-1 text-xs text-muted-foreground">
-                    Evolve tables, columns, constraints, and indexes with lock-safety linting and down-migration SQL.
+                    Create or evolve tables, columns, constraints, and indexes with lock-safety linting.
                   </p>
                 </button>
               </div>
             </div>
 
-            {/* Step 2: Title & Reason */}
+            {/* 2. Title & Reason */}
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="field">
                 <Label htmlFor="tkt-title">Ticket title</Label>
@@ -649,7 +790,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                   placeholder={
                     kind === "DDL"
                       ? "Add index on public.orders(customer_id)"
-                      : "Settle wire payment on order #90043"
+                      : "Upgrade customer plan to pro"
                   }
                   required
                 />
@@ -666,66 +807,31 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
               </div>
             </div>
 
-            {/* Step 3: Forward SQL & Rollback SQL Tabs */}
-            <div>
-              <Tabs value={sqlTab} onValueChange={(v) => setSqlTab(String(v))}>
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <TabsList>
-                    <TabsTrigger value="forward">
-                      Change SQL ({statementCount} {statementCount === 1 ? "stmt" : "stmts"})
-                    </TabsTrigger>
-                    <TabsTrigger value="rollback">
-                      Rollback SQL {rollbackSql.trim() ? "· Ready" : "· Optional"}
-                    </TabsTrigger>
-                  </TabsList>
-
-                  {sqlTab === "rollback" && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="xs"
-                      onClick={() => setRollbackSql(suggestRollbackSql(sqlText))}
-                    >
-                      Auto-suggest inverse SQL
-                    </Button>
-                  )}
-                </div>
-
-                <TabsContent value="forward" className="mt-2.5">
-                  <Textarea
-                    id="tkt-sql"
-                    rows={8}
-                    value={sqlText}
-                    onChange={(e) => {
-                      setSqlText(e.target.value);
-                      setRiskConfirmed(false);
-                    }}
-                    className="font-mono text-xs leading-relaxed"
-                    aria-label="Change SQL statements"
-                    placeholder="Enter DDL or DML statements separated by semicolons…"
-                    required
-                  />
-                </TabsContent>
-
-                <TabsContent value="rollback" className="mt-2.5">
-                  <Textarea
-                    id="tkt-rollback-sql"
-                    rows={8}
-                    value={rollbackSql}
-                    onChange={(e) => setRollbackSql(e.target.value)}
-                    className="font-mono text-xs leading-relaxed"
-                    aria-label="Rollback SQL statements"
-                    placeholder="-- Optional compensating DDL/DML used for 1-click Rollback Ticket creation"
-                  />
-                  <p className="mt-1.5 text-xs text-muted-foreground">
-                    Stored alongside the ticket snapshot so you can spawn a pre-filled revert ticket in one click after
-                    deployment.
-                  </p>
-                </TabsContent>
-              </Tabs>
+            {/* 3. Single Clean Change SQL Editor */}
+            <div className="field">
+              <div className="flex items-center justify-between gap-2">
+                <Label htmlFor="tkt-sql">Change SQL</Label>
+                <span className="font-mono text-xs text-muted-foreground">
+                  {statementCount} {statementCount === 1 ? "statement" : "statements"}
+                </span>
+              </div>
+              <Textarea
+                id="tkt-sql"
+                rows={9}
+                value={sqlText}
+                onChange={(e) => setSqlText(e.target.value)}
+                className="font-mono text-xs leading-relaxed"
+                aria-label="Change SQL statements"
+                placeholder={
+                  defaultSchema && defaultSchema !== DB_DEFAULT_SCHEMA_VALUE
+                    ? `Enter DDL or DML statements (default search_path = "${defaultSchema}", pg_catalog)…`
+                    : "Enter schema-qualified DDL or DML statements separated by semicolons…"
+                }
+                required
+              />
             </div>
 
-            {/* Step 4: Automated SQL Review Panel */}
+            {/* 4. Automated SQL Review Panel */}
             <section
               className="rounded-lg border border-border bg-[#fbfbf9] p-4"
               aria-labelledby="sql-review-heading"
@@ -776,21 +882,6 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                   ))}
                 </ul>
               )}
-
-              {warnings.length > 0 && blockingErrors.length === 0 && (
-                <Label
-                  htmlFor="confirm-sql-warnings"
-                  className="mt-3 cursor-pointer text-xs font-semibold text-[#6e5314]"
-                >
-                  <Checkbox
-                    id="confirm-sql-warnings"
-                    checked={riskConfirmed}
-                    onCheckedChange={(c) => setRiskConfirmed(Boolean(c))}
-                  />
-                  Override {warnings.length} SQL Review warning(s) and confirm target {server.name} /{" "}
-                  {targetDb?.name ?? "database"}
-                </Label>
-              )}
             </section>
 
             {formError && (
@@ -803,31 +894,20 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
             )}
 
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
-              <div className="flex flex-wrap gap-2.5">
+              <div className="flex items-center gap-3">
                 <Button
                   type="submit"
                   className="min-h-10 px-5"
-                  disabled={submitting || blockingErrors.length > 0 || !targetDb}
+                  disabled={savingDraft || blockingErrors.length > 0 || !targetDb}
                 >
-                  {primaryCtaLabel}
+                  {savingDraft ? "Saving…" : editingDraftId ? "Save changes" : "Create ticket"}
                 </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  className="min-h-10"
-                  disabled={submitting || !targetDb}
-                  onClick={(e) => void handleSubmit(e as unknown as FormEvent, true)}
-                >
-                  Save draft
-                </Button>
+                <span className="text-xs text-muted-foreground">
+                  Next step: review target snapshot and choose when to execute.
+                </span>
               </div>
               {editingDraftId ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  className="min-h-10"
-                  onClick={() => setEditingDraftId(null)}
-                >
+                <Button type="button" variant="ghost" className="min-h-10" onClick={() => setEditingDraftId(null)}>
                   Cancel
                 </Button>
               ) : (
@@ -838,12 +918,12 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
             </div>
           </div>
 
-          {/* RIGHT CONFIGURATION SIDEBAR: Rollout & Execution Options */}
+          {/* RIGHT SIDEBAR: Strictly Target Database & Execution Identity */}
           <aside className="grid gap-4 rounded-lg border border-border bg-card p-5 lg:sticky lg:top-[116px]">
             <div className="border-b border-border pb-3">
-              <h2 className="font-semibold">Rollout &amp; execution config</h2>
+              <h2 className="font-semibold">Target &amp; execution identity</h2>
               <p className="mt-0.5 text-xs text-muted-foreground">
-                Single-admin direct workflow (no approval gate) · Target and SQL lock on submission.
+                Choose which database and PostgreSQL role will own or run these statements.
               </p>
             </div>
 
@@ -870,113 +950,107 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                   ))}
                 </SelectContent>
               </Select>
-              <small>
-                Executes via admin pool role <code className="font-mono">{server.adminUsername}</code>.
-              </small>
             </div>
 
-            <hr className="border-0 border-t border-border" />
-
-            {/* 2. Rollout Timing */}
+            {/* 2. Default Schema (search_path) */}
             <div className="field">
-              <Label htmlFor="cfg-timing">Rollout timing</Label>
+              <Label htmlFor="cfg-schema">Default schema (search_path)</Label>
               <Select
-                value={timing}
+                value={defaultSchema}
                 onValueChange={(v) => {
-                  if (v) setTiming(v as TicketExecutionTiming);
+                  if (v) handleSelectDefaultSchema(v);
                 }}
               >
-                <SelectTrigger id="cfg-timing">
+                <SelectTrigger id="cfg-schema">
                   <SelectValue>
-                    {(v: TicketExecutionTiming | null) =>
-                      v === "scheduled"
-                        ? "Scheduled window"
-                        : v === "manual"
-                          ? "Stage now · trigger manually"
-                          : "Immediate rollout"
+                    {(v: string | null) =>
+                      !v || v === DB_DEFAULT_SCHEMA_VALUE ? "Database default (require schema prefix)" : v
                     }
                   </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="immediate">Immediate rollout (run on submit)</SelectItem>
-                  <SelectItem value="scheduled">Scheduled maintenance window</SelectItem>
-                  <SelectItem value="manual">Stage queued · manual trigger</SelectItem>
+                  {userSchemas.map((s) => (
+                    <SelectItem key={s.name} value={s.name}>
+                      <span className="font-mono font-semibold">{s.name}</span>
+                      <span className="ml-2 text-xs text-muted-foreground">owner: {s.owner}</span>
+                    </SelectItem>
+                  ))}
+                  <SelectItem value={DB_DEFAULT_SCHEMA_VALUE}>
+                    <span className="text-muted-foreground">Database default (multi-schema SQL)</span>
+                  </SelectItem>
                 </SelectContent>
               </Select>
+              <small>
+                {defaultSchema !== DB_DEFAULT_SCHEMA_VALUE ? (
+                  <>
+                    Sets <code className="font-mono">search_path = &quot;{defaultSchema}&quot;, pg_catalog</code> so
+                    unqualified SQL resolves inside <code className="font-mono">{defaultSchema}</code>.
+                  </>
+                ) : (
+                  "Uses PostgreSQL default search_path; qualify table names as schema.table."
+                )}
+              </small>
             </div>
 
-            {timing === "scheduled" && (
-              <div className="field">
-                <Label htmlFor="cfg-schedule-time">Scheduled time (local)</Label>
-                <Input
-                  id="cfg-schedule-time"
-                  type="datetime-local"
-                  value={scheduledAt}
-                  onChange={(e) => setScheduledAt(e.target.value)}
-                  className="font-mono text-xs"
-                  required
-                />
-              </div>
-            )}
-
-            <hr className="border-0 border-t border-border" />
-
-            {/* 3. Transaction Wrapping Mode */}
+            {/* 3. Execution Role (PostgreSQL identity / SET ROLE) */}
             <div className="field">
-              <Label htmlFor="cfg-tx-mode">Transaction mode</Label>
+              <Label htmlFor="cfg-exec-role">Execution role (PostgreSQL)</Label>
               <Select
-                value={transactionMode}
+                value={executionRole}
                 onValueChange={(v) => {
-                  if (v) setTransactionMode(v as TicketTransactionMode);
+                  if (v) setExecutionRole(v);
                 }}
               >
-                <SelectTrigger id="cfg-tx-mode">
+                <SelectTrigger id="cfg-exec-role">
                   <SelectValue>
-                    {(v: TicketTransactionMode | null) =>
-                      v === "autocommit"
-                        ? "Autocommit per statement (CONCURRENTLY)"
-                        : "Single atomic transaction (BEGIN…COMMIT)"
+                    {(v: string | null) =>
+                      !v || v === server.adminUsername ? `${server.adminUsername} (Server Admin)` : v
                     }
                   </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="single_tx">Single atomic transaction (recommended)</SelectItem>
-                  <SelectItem value="autocommit">Autocommit per statement (for CONCURRENTLY)</SelectItem>
+                  {selectableRoles.map((r) => (
+                    <SelectItem key={r.name} value={r.name}>
+                      <span className="font-mono font-semibold">{r.name}</span>
+                      <span className="ml-2 text-xs text-muted-foreground">{r.label}</span>
+                    </SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
               <small>
-                {transactionMode === "single_tx"
-                  ? "All statements commit together or roll back cleanly on any failure."
-                  : "Required for CREATE/DROP INDEX CONCURRENTLY; earlier statements stay committed if a later one fails."}
+                {executionRole === server.adminUsername ? (
+                  <>
+                    Runs directly as server admin <code className="font-mono">{server.adminUsername}</code>.
+                  </>
+                ) : (
+                  <>
+                    Switches session identity via <code className="font-mono">SET ROLE &quot;{executionRole}&quot;</code>{" "}
+                    so new tables &amp; default privileges bind to <code className="font-mono">{executionRole}</code>.
+                  </>
+                )}
               </small>
+
+              {suggestedOwnerRole && (
+                <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#d9c99e] bg-[#fdf9ec] px-2.5 py-2 text-[11px] text-[#6e5314]">
+                  <span>
+                    Tip: <code className="font-mono font-semibold">{suggestedOwnerRole.role}</code> is{" "}
+                    {suggestedOwnerRole.reason}.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setExecutionRole(suggestedOwnerRole.role)}
+                    className="font-semibold underline hover:opacity-80"
+                  >
+                    Use {suggestedOwnerRole.role}
+                  </button>
+                </div>
+              )}
             </div>
 
-            {/* 4. Timeouts & Lock Safety */}
-            <div className="grid grid-cols-2 gap-3">
-              <div className="field">
-                <Label htmlFor="cfg-stmt-timeout">Statement timeout (s)</Label>
-                <Input
-                  id="cfg-stmt-timeout"
-                  type="number"
-                  min={5}
-                  max={3600}
-                  value={statementTimeoutSec}
-                  onChange={(e) => setStatementTimeoutSec(e.target.value)}
-                  className="font-mono"
-                />
-              </div>
-              <div className="field">
-                <Label htmlFor="cfg-lock-timeout">Lock wait timeout (s)</Label>
-                <Input
-                  id="cfg-lock-timeout"
-                  type="number"
-                  min={1}
-                  max={300}
-                  value={lockTimeoutSec}
-                  onChange={(e) => setLockTimeoutSec(e.target.value)}
-                  className="font-mono"
-                />
-              </div>
+            <div className="rounded-md border border-border bg-[#fbfbf9] p-3 text-xs text-muted-foreground leading-relaxed">
+              <strong className="text-foreground">Two-step safety:</strong> Saving this ticket will <strong>not</strong>{" "}
+              modify PostgreSQL yet. You will review the ticket summary and choose <em>Execute now</em> or{" "}
+              <em>Schedule</em> on the next screen.
             </div>
           </aside>
         </form>
@@ -985,7 +1059,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
   }
 
   // ============================================================================
-  // VIEW B: Ticket Detail, Pipeline Stages, Cancellation & Reconciliation
+  // VIEW B: Step 2 — Ticket Review & Execution Control Page
   // ============================================================================
   if (ticketId) {
     if (ticketDetailQuery.isLoading) {
@@ -1011,7 +1085,9 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
     }
 
     const cfg = selectedTicket.config;
-    const isRunningOrQueued = selectedTicket.status === "queued" || selectedTicket.status === "running";
+    const isDraft = selectedTicket.status === "draft";
+    const detailStmtCount = countSqlStatements(selectedTicket.sqlText);
+    const detailWarnings = (selectedTicket.reviewFindings ?? []).filter((f) => f.level === "warning");
 
     return (
       <section className="mx-auto w-full max-w-6xl" aria-labelledby="ticket-detail-heading">
@@ -1023,9 +1099,6 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
               </Link>
               <span>/</span>
               <span className="font-mono">#{selectedTicket.number}</span>
-              {selectedTicket.parentTicketNumber && (
-                <Badge variant="warn">Revert of #{selectedTicket.parentTicketNumber}</Badge>
-              )}
             </div>
             <div className="flex flex-wrap items-center gap-2.5">
               <h1 id="ticket-detail-heading" className="text-2xl font-bold tracking-tight">
@@ -1037,7 +1110,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {selectedTicket.status === "draft" && (
+            {isDraft && (
               <>
                 <Button
                   type="button"
@@ -1045,29 +1118,26 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                   size="sm"
                   onClick={() => loadDraftIntoEditor(selectedTicket)}
                 >
-                  Edit draft
+                  Edit ticket
                 </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={actionBusy}
-                  onClick={() => void handleTriggerQueuedOrDraft(selectedTicket)}
-                >
-                  {actionBusy ? "Submitting…" : "Execute draft now"}
+                <Button type="button" size="sm" onClick={() => openExecuteDialog(selectedTicket)}>
+                  Execute ticket…
                 </Button>
               </>
             )}
 
             {selectedTicket.status === "queued" && (
               <>
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={actionBusy}
-                  onClick={() => void handleTriggerQueuedOrDraft(selectedTicket)}
-                >
-                  Rollout now
-                </Button>
+                {cfg?.timing === "scheduled" && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={actionBusy}
+                    onClick={() => void handlePromoteScheduledNow(selectedTicket)}
+                  >
+                    Run now instead
+                  </Button>
+                )}
                 <Button
                   type="button"
                   variant="destructive"
@@ -1075,7 +1145,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                   disabled={actionBusy}
                   onClick={() => void handleCancelTicketJob(selectedTicket)}
                 >
-                  Cancel rollout
+                  Cancel queued run
                 </Button>
               </>
             )}
@@ -1092,7 +1162,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
               </Button>
             )}
 
-            {selectedTicket.status === "succeeded" && selectedTicket.rollbackSql && (
+            {!isDraft && (
               <Button
                 type="button"
                 variant="outline"
@@ -1100,51 +1170,19 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                 onClick={() => {
                   setTicketSeed({
                     databaseId: selectedTicket.databaseId,
+                    defaultSchema: selectedTicket.config.defaultSchema,
+                    executionRole: selectedTicket.executionRole,
                     kind: selectedTicket.kind,
-                    title: `Rollback #${selectedTicket.number}: ${selectedTicket.title}`,
-                    reason: `Revert change from ticket #${selectedTicket.number}`,
-                    sqlText: selectedTicket.rollbackSql,
-                    parentTicketNumber: selectedTicket.number,
-                    config: {
-                      timing: "immediate",
-                      transactionMode: selectedTicket.config.transactionMode,
-                      statementTimeoutSec: selectedTicket.config.statementTimeoutSec,
-                      lockTimeoutSec: selectedTicket.config.lockTimeoutSec,
-                      enablePriorBackup: false,
-                    },
+                    title: `${selectedTicket.title} (copy)`,
+                    reason: selectedTicket.reason,
+                    sqlText: selectedTicket.sqlText,
                   });
                   navigate(`${base}/tickets/new`);
                 }}
               >
-                Create 1-click rollback ticket
+                Clone into new ticket
               </Button>
             )}
-
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                setTicketSeed({
-                  databaseId: selectedTicket.databaseId,
-                  kind: selectedTicket.kind,
-                  title: `${selectedTicket.title} (copy)`,
-                  reason: selectedTicket.reason,
-                  sqlText: selectedTicket.sqlText,
-                  rollbackSql: selectedTicket.rollbackSql,
-                  config: {
-                    timing: selectedTicket.config.timing,
-                    transactionMode: selectedTicket.config.transactionMode,
-                    statementTimeoutSec: selectedTicket.config.statementTimeoutSec,
-                    lockTimeoutSec: selectedTicket.config.lockTimeoutSec,
-                    enablePriorBackup: false,
-                  },
-                });
-                navigate(`${base}/tickets/new`);
-              }}
-            >
-              Clone into draft
-            </Button>
           </div>
         </div>
 
@@ -1157,49 +1195,28 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
           </div>
         )}
 
-        {/* Pipeline Stage Strip */}
-        <div className="mb-5 grid gap-2.5 sm:grid-cols-3">
-          <PipelineStep
-            step="1. SQL Policy Review"
-            state="done"
-            detail={
-              selectedTicket.reviewFindings?.length
-                ? `${selectedTicket.reviewFindings.length} finding(s) checked`
-                : "Policy checks passed"
-            }
-          />
-          <PipelineStep
-            step="2. Rollout Execution"
-            state={
-              selectedTicket.status === "succeeded"
-                ? "done"
-                : selectedTicket.status === "failed" || selectedTicket.status === "needs_reconciliation"
-                  ? "failed"
-                  : isRunningOrQueued
-                    ? "active"
-                    : "skipped"
-            }
-            detail={
-              selectedTicket.status === "running"
-                ? "Executing against PostgreSQL…"
-                : selectedTicket.status === "queued"
-                  ? cfg?.scheduledAt
-                    ? `Scheduled ${cfg.scheduledAt}`
-                    : cfg?.timing === "manual"
-                      ? "Awaiting manual trigger"
-                      : "Queued for worker"
-                  : `${cfg?.transactionMode === "autocommit" ? "Autocommit" : "Single TX"}`
-            }
-          />
-          <PipelineStep
-            step="3. Rollback Readiness"
-            state={selectedTicket.rollbackSql ? "done" : "skipped"}
-            detail={selectedTicket.rollbackSql ? "Rollback SQL attached" : "Compensate via new ticket"}
-          />
-        </div>
+        {/* Prominent Ready-to-Execute Banner when ticket is in draft state */}
+        {isDraft && (
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-4 rounded-lg border border-primary/30 bg-accent/55 px-5 py-4">
+            <div className="min-w-0">
+              <p className="text-sm font-bold text-foreground">
+                Ticket #{selectedTicket.number} is saved and ready for execution
+              </p>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                Verify the target database (<code className="font-mono font-semibold">{selectedTicket.databaseName}</code>
+                ), execution role (<code className="font-mono font-semibold">{selectedTicket.executionRole}</code>), and{" "}
+                {detailStmtCount} SQL {detailStmtCount === 1 ? "statement" : "statements"} below, then click{" "}
+                <strong>Execute ticket…</strong> to run now or schedule.
+              </p>
+            </div>
+            <Button type="button" onClick={() => openExecuteDialog(selectedTicket)}>
+              Execute ticket…
+            </Button>
+          </div>
+        )}
 
         <div className="grid gap-5">
-          {/* Manual Reconciliation Box when outcome is uncertain (PRD 7.2 / Spec 4.2) */}
+          {/* Manual Reconciliation Box when outcome is uncertain */}
           {selectedTicket.status === "needs_reconciliation" && (
             <section className="rounded-lg border border-[#d9c99e] bg-[#fdf9ec] p-5 text-xs text-[#6e5314]">
               <h2 className="text-sm font-bold">Manual database outcome verification required</h2>
@@ -1215,7 +1232,10 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                 </p>
               )}
 
-              <form onSubmit={(e) => void handleReconcile(e, selectedTicket)} className="mt-4 grid gap-3 sm:grid-cols-[220px_1fr_auto]">
+              <form
+                onSubmit={(e) => void handleReconcile(e, selectedTicket)}
+                className="mt-4 grid gap-3 sm:grid-cols-[220px_1fr_auto]"
+              >
                 <Select
                   value={reconcileOutcome}
                   onValueChange={(v) => {
@@ -1238,7 +1258,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                 <Input
                   value={reconcileNote}
                   onChange={(e) => setReconcileNote(e.target.value)}
-                  placeholder="Verification note (e.g. Checked orders row #90043 in SQL workbench — status is paid)"
+                  placeholder="Verification note (e.g. Checked customer row in SQL workbench — plan is pro)"
                   className="bg-card text-foreground"
                   aria-label="Reconciliation verification note"
                   required
@@ -1251,36 +1271,51 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
             </section>
           )}
 
-          {/* Target Snapshot & Execution Configuration */}
+          {/* Target Snapshot & Execution Metadata */}
           <section className="rounded-lg border border-border bg-card p-5">
-            <h2 className="mb-3 text-sm font-semibold">Immutable target snapshot &amp; execution policy</h2>
+            <h2 className="mb-3 text-sm font-semibold">
+              {isDraft ? "Target & execution identity" : "Immutable target snapshot & execution policy"}
+            </h2>
             <dl className="grid gap-3.5 text-xs sm:grid-cols-4">
               <div>
-                <dt className="text-muted-foreground">Target</dt>
+                <dt className="text-muted-foreground">Target &amp; schema</dt>
                 <dd className="mt-0.5 font-mono font-semibold">
                   {selectedTicket.targetSnapshot?.serverName ?? server.name} / {selectedTicket.databaseName}
-                  {selectedTicket.targetSnapshot?.databaseOid
-                    ? ` (OID ${selectedTicket.targetSnapshot.databaseOid})`
-                    : ""}
+                  {(selectedTicket.targetSnapshot?.defaultSchema || cfg?.defaultSchema) && (
+                    <span className="text-primary">
+                      .{selectedTicket.targetSnapshot?.defaultSchema ?? cfg?.defaultSchema}
+                    </span>
+                  )}
                 </dd>
               </div>
               <div>
                 <dt className="text-muted-foreground">Execution role</dt>
                 <dd className="mt-0.5 font-mono">
-                  {selectedTicket.executionRole} · by {selectedTicket.createdBy}
+                  <span className="font-semibold">{selectedTicket.executionRole}</span>
+                  {selectedTicket.executionRole !== server.adminUsername ? " (SET ROLE)" : " (Admin)"} · by{" "}
+                  {selectedTicket.createdBy}
                 </dd>
               </div>
               <div>
-                <dt className="text-muted-foreground">Transaction &amp; timeouts</dt>
+                <dt className="text-muted-foreground">Transaction mode</dt>
                 <dd className="mt-0.5 font-mono">
-                  {cfg?.transactionMode === "autocommit" ? "autocommit" : "single_tx"} · stmt{" "}
-                  {cfg?.statementTimeoutSec ?? 300}s / lock {cfg?.lockTimeoutSec ?? 5}s
+                  {isDraft
+                    ? "Selected on execute"
+                    : `${cfg?.transactionMode === "autocommit" ? "autocommit" : "single_tx"} · stmt ${
+                        cfg?.statementTimeoutSec ?? 300
+                      }s / lock ${cfg?.lockTimeoutSec ?? 5}s`}
                 </dd>
               </div>
               <div>
-                <dt className="text-muted-foreground">Duration &amp; Job</dt>
+                <dt className="text-muted-foreground">Execution status</dt>
                 <dd className="mt-0.5 font-mono">
-                  {selectedTicket.durationMs !== undefined ? `${selectedTicket.durationMs} ms` : "Pending rollout"}
+                  {selectedTicket.durationMs !== undefined
+                    ? `${selectedTicket.durationMs} ms`
+                    : selectedTicket.status === "queued" && cfg?.scheduledAt
+                      ? `Scheduled ${cfg.scheduledAt}`
+                      : isDraft
+                        ? "Not executed yet"
+                        : selectedTicket.status}
                   {selectedTicket.jobId ? ` · ${selectedTicket.jobId}` : ""}
                 </dd>
               </div>
@@ -1309,26 +1344,50 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
 
           {selectedTicket.status === "cancelled" && selectedTicket.errorMessage && (
             <div className="rounded-md border border-border bg-[#fbfbf9] p-4 text-xs text-muted-foreground">
-              <p className="font-semibold text-foreground">Rollout cancelled</p>
+              <p className="font-semibold text-foreground">Execution cancelled</p>
               <p className="mt-1 font-mono">{selectedTicket.errorMessage}</p>
             </div>
           )}
 
-          {/* Forward & Rollback SQL */}
+          {/* SQL Review Findings on Detail Page (if warnings/advisories exist) */}
+          {selectedTicket.reviewFindings && selectedTicket.reviewFindings.length > 0 && (
+            <section className="rounded-lg border border-border bg-card p-5">
+              <div className="mb-2.5 flex items-center gap-2">
+                <h2 className="text-sm font-semibold">SQL Policy Review</h2>
+                {detailWarnings.length > 0 ? (
+                  <Badge variant="warn">{detailWarnings.length} warning</Badge>
+                ) : (
+                  <Badge variant="neutral">{selectedTicket.reviewFindings.length} advisory</Badge>
+                )}
+              </div>
+              <ul className="grid gap-2 text-xs">
+                {selectedTicket.reviewFindings.map((f, idx) => (
+                  <li
+                    key={`${f.ruleId}-${idx}`}
+                    className={`rounded-md border px-3 py-2 ${
+                      f.level === "warning"
+                        ? "border-[#d9c99e] bg-[#fdf9ec] text-[#6e5314]"
+                        : "border-border bg-[#fbfbf9] text-foreground"
+                    }`}
+                  >
+                    <span className="font-semibold">{f.title}</span> — {f.detail}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+
+          {/* Change SQL */}
           <section className="rounded-lg border border-border bg-card p-5">
-            <h2 className="mb-2.5 text-sm font-semibold">Change SQL</h2>
+            <div className="mb-2.5 flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold">Change SQL</h2>
+              <span className="font-mono text-xs text-muted-foreground">
+                {detailStmtCount} {detailStmtCount === 1 ? "statement" : "statements"}
+              </span>
+            </div>
             <pre className="overflow-x-auto rounded-md border border-border bg-[#fbfbf9] p-3.5 font-mono text-xs leading-relaxed">
               {selectedTicket.sqlText}
             </pre>
-
-            {selectedTicket.rollbackSql && (
-              <div className="mt-4">
-                <h3 className="mb-2 text-xs font-semibold text-muted-foreground">Attached Rollback SQL</h3>
-                <pre className="overflow-x-auto rounded-md border border-border bg-[#fbfbf9] p-3.5 font-mono text-xs leading-relaxed">
-                  {selectedTicket.rollbackSql}
-                </pre>
-              </div>
-            )}
           </section>
 
           {/* Per-statement Execution & Affected Rows */}
@@ -1387,6 +1446,222 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
             </section>
           )}
         </div>
+
+        {/* Step 2 Modal: Confirm & Choose How to Execute Ticket */}
+        <Dialog open={executeOpen} onOpenChange={setExecuteOpen}>
+          <DialogContent size="lg">
+            <div>
+              <DialogTitle>
+                Execute ticket <span className="font-mono">#{selectedTicket.number}</span>
+              </DialogTitle>
+              <DialogDescription className="mt-1">
+                Confirm the target database, execution role, and choose when and how PostgreSQL should run this change.
+              </DialogDescription>
+            </div>
+
+            <form onSubmit={(e) => void handleConfirmExecute(e, selectedTicket)} className="grid gap-4">
+              {/* Target, Schema & Role Summary Box */}
+              <div className="grid gap-2 rounded-md border border-border bg-[#fbfbf9] p-3.5 text-xs sm:grid-cols-3">
+                <div>
+                  <span className="text-muted-foreground">Target &amp; default schema</span>
+                  <p className="mt-0.5 font-mono font-bold text-foreground">
+                    {server.name} / {selectedTicket.databaseName}
+                    {cfg?.defaultSchema ? `.${cfg.defaultSchema}` : ""}
+                  </p>
+                </div>
+                <div>
+                  <span className="text-muted-foreground">Execution role</span>
+                  <p className="mt-0.5 font-mono font-bold text-foreground">
+                    {selectedTicket.executionRole}
+                    <span className="ml-1 font-normal text-muted-foreground">
+                      {selectedTicket.executionRole !== server.adminUsername ? "(SET ROLE)" : "(Admin)"}
+                    </span>
+                  </p>
+                </div>
+                <div>
+                  <span className="text-muted-foreground">Statements</span>
+                  <p className="mt-0.5 font-mono font-bold text-foreground">
+                    {detailStmtCount} {selectedTicket.kind} {detailStmtCount === 1 ? "statement" : "statements"}
+                  </p>
+                </div>
+              </div>
+
+              {/* 1. When to execute: Execute now vs Schedule */}
+              <div className="grid gap-2">
+                <span className="text-xs font-semibold text-muted-foreground">1. When to run</span>
+                <div className="grid gap-2.5 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    onClick={() => setExecTiming("immediate")}
+                    className={`rounded-lg border p-3 text-left transition-colors ${
+                      execTiming === "immediate"
+                        ? "border-primary bg-accent/65"
+                        : "border-border bg-[#fbfbf9] hover:bg-muted/50"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold">Execute now</span>
+                      <Badge variant={execTiming === "immediate" ? "default" : "mono"}>Immediate</Badge>
+                    </div>
+                    <p className="mt-1 text-[11px] text-muted-foreground">
+                      Enqueue and start execution immediately in the background worker.
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setExecTiming("scheduled")}
+                    className={`rounded-lg border p-3 text-left transition-colors ${
+                      execTiming === "scheduled"
+                        ? "border-primary bg-accent/65"
+                        : "border-border bg-[#fbfbf9] hover:bg-muted/50"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold">Schedule maintenance window</span>
+                      <Badge variant={execTiming === "scheduled" ? "default" : "mono"}>Scheduled</Badge>
+                    </div>
+                    <p className="mt-1 text-[11px] text-muted-foreground">
+                      Lock the ticket now and run automatically at the specified time.
+                    </p>
+                  </button>
+                </div>
+
+                {execTiming === "scheduled" && (
+                  <div className="field mt-1">
+                    <Label htmlFor="exec-schedule-time">Scheduled execution time (local)</Label>
+                    <Input
+                      id="exec-schedule-time"
+                      type="datetime-local"
+                      value={execScheduledAt}
+                      onChange={(e) => setExecScheduledAt(e.target.value)}
+                      className="font-mono text-xs"
+                      required
+                    />
+                  </div>
+                )}
+              </div>
+
+              {/* 2. Transaction Mode */}
+              <div className="field">
+                <Label htmlFor="exec-tx-mode">2. Transaction mode</Label>
+                <Select
+                  value={execTxMode}
+                  onValueChange={(v) => {
+                    if (v) setExecTxMode(v as TicketTransactionMode);
+                  }}
+                >
+                  <SelectTrigger id="exec-tx-mode">
+                    <SelectValue>
+                      {(v: TicketTransactionMode | null) =>
+                        v === "autocommit"
+                          ? "Autocommit per statement (required for CONCURRENTLY)"
+                          : "Single atomic transaction (BEGIN … COMMIT)"
+                      }
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="single_tx">Single atomic transaction (all succeed or full rollback)</SelectItem>
+                    <SelectItem value="autocommit">Autocommit per statement (for CREATE INDEX CONCURRENTLY)</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
+              {/* Optional Advanced Timeouts Toggle */}
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setShowAdvancedTimeouts((prev) => !prev)}
+                  className="text-xs font-semibold text-primary hover:underline"
+                >
+                  {showAdvancedTimeouts ? "▾ Hide timeout settings" : "▸ Timeout settings"} (statement{" "}
+                  {execStmtTimeoutSec}s, lock {execLockTimeoutSec}s)
+                </button>
+
+                {showAdvancedTimeouts && (
+                  <div className="mt-2.5 grid grid-cols-2 gap-3">
+                    <div className="field">
+                      <Label htmlFor="exec-stmt-timeout">Statement timeout (s)</Label>
+                      <Input
+                        id="exec-stmt-timeout"
+                        type="number"
+                        min={5}
+                        max={3600}
+                        value={execStmtTimeoutSec}
+                        onChange={(e) => setExecStmtTimeoutSec(e.target.value)}
+                        className="font-mono"
+                      />
+                    </div>
+                    <div className="field">
+                      <Label htmlFor="exec-lock-timeout">Lock wait timeout (s)</Label>
+                      <Input
+                        id="exec-lock-timeout"
+                        type="number"
+                        min={1}
+                        max={300}
+                        value={execLockTimeoutSec}
+                        onChange={(e) => setExecLockTimeoutSec(e.target.value)}
+                        className="font-mono"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Blocking error if user switched CONCURRENTLY ticket back to single_tx */}
+              {execModalErrors.length > 0 && (
+                <div className="rounded-md border border-[#e3b2b9] bg-[#fcf0f1] p-3 text-xs text-[#812231]">
+                  <p className="font-semibold">{execModalErrors[0]!.title}</p>
+                  <p className="mt-0.5">{execModalErrors[0]!.detail}</p>
+                </div>
+              )}
+
+              {/* Explicit Warning Confirmation Gate */}
+              {execModalWarnings.length > 0 && execModalErrors.length === 0 && (
+                <div className="rounded-md border border-[#d9c99e] bg-[#fdf9ec] p-3.5 text-xs text-[#6e5314]">
+                  <p className="font-semibold">
+                    {execModalWarnings.length} SQL Review {execModalWarnings.length === 1 ? "warning" : "warnings"}{" "}
+                    require confirmation:
+                  </p>
+                  <ul className="mt-1.5 list-disc space-y-1 pl-4">
+                    {execModalWarnings.map((w, i) => (
+                      <li key={i}>{w.title}</li>
+                    ))}
+                  </ul>
+                  <Label htmlFor="exec-confirm-warnings" className="mt-3 cursor-pointer font-semibold text-[#6e5314]">
+                    <Checkbox
+                      id="exec-confirm-warnings"
+                      checked={execRiskConfirmed}
+                      onCheckedChange={(c) => setExecRiskConfirmed(Boolean(c))}
+                    />
+                    I have reviewed the warning(s) and confirm execution on {server.name} /{" "}
+                    {selectedTicket.databaseName}
+                  </Label>
+                </div>
+              )}
+
+              {execError && (
+                <p
+                  className="rounded-r border-l-[3px] border-destructive bg-[#fcf0f1] px-3 py-2 text-xs text-[#812231]"
+                  role="alert"
+                >
+                  {execError}
+                </p>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2">
+                <DialogClose render={<Button type="button" variant="ghost" />}>Cancel</DialogClose>
+                <Button type="submit" disabled={actionBusy || execModalErrors.length > 0}>
+                  {actionBusy
+                    ? "Starting…"
+                    : execTiming === "scheduled"
+                      ? "Confirm & schedule"
+                      : "Confirm & execute now"}
+                </Button>
+              </div>
+            </form>
+          </DialogContent>
+        </Dialog>
       </section>
     );
   }
@@ -1404,7 +1679,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
             Change tickets
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Audited DDL migrations &amp; DML data changes with SQL policy review and transactional rollout tracking on{" "}
+            Audited DDL migrations &amp; DML data changes with SQL policy review and two-step execution control on{" "}
             <strong>{server.name}</strong>.
           </p>
         </div>
@@ -1447,17 +1722,21 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
           }}
         >
           <SelectTrigger className="h-8 w-44 bg-card" aria-label="Filter by status">
-            <SelectValue>{(v: string | null) => (!v || v === "all" ? "All statuses" : `Status: ${v}`)}</SelectValue>
+            <SelectValue>
+              {(v: string | null) =>
+                !v || v === "all" ? "All statuses" : v === "draft" ? "Status: Ready to execute" : `Status: ${v}`
+              }
+            </SelectValue>
           </SelectTrigger>
           <SelectContent>
             <SelectItem value="all">All statuses</SelectItem>
+            <SelectItem value="draft">Ready to execute</SelectItem>
             <SelectItem value="succeeded">Succeeded</SelectItem>
             <SelectItem value="running">Running</SelectItem>
             <SelectItem value="queued">Queued / Scheduled</SelectItem>
             <SelectItem value="failed">Failed</SelectItem>
             <SelectItem value="needs_reconciliation">Needs check</SelectItem>
             <SelectItem value="cancelled">Cancelled</SelectItem>
-            <SelectItem value="draft">Draft</SelectItem>
           </SelectContent>
         </Select>
 
@@ -1493,7 +1772,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
           <div className="px-5 py-8 text-center text-xs text-muted-foreground">
             <p className="font-semibold text-foreground">No matching change tickets</p>
             <p className="mt-1">
-              Create a new DDL or DML ticket, or carry a write statement from the SQL Workbench to execute and audit it
+              Create a new DDL or DML ticket, or carry a write statement from the SQL Workbench to review and execute it
               here.
             </p>
           </div>
@@ -1510,7 +1789,9 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                       <span className="font-mono text-xs text-muted-foreground">#{t.number}</span>
                       <Badge variant="mono">{t.kind}</Badge>
                       <span className="font-semibold text-sm">{t.title}</span>
-                      {t.config?.transactionMode === "autocommit" && <Badge variant="neutral">Autocommit</Badge>}
+                      {t.status !== "draft" && t.config?.transactionMode === "autocommit" && (
+                        <Badge variant="neutral">Autocommit</Badge>
+                      )}
                     </div>
                     <p className="mt-1 text-xs text-muted-foreground">
                       Database: <span className="font-mono">{t.databaseName}</span> · Role:{" "}
@@ -1531,33 +1812,5 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
         )}
       </div>
     </section>
-  );
-}
-
-function PipelineStep({
-  step,
-  state,
-  detail,
-}: {
-  step: string;
-  state: "done" | "active" | "pending" | "failed" | "skipped";
-  detail: string;
-}) {
-  const badgeMap = {
-    done: <Badge variant="ok">Done</Badge>,
-    active: <Badge variant="default">Active</Badge>,
-    pending: <Badge variant="warn">Pending</Badge>,
-    failed: <Badge variant="error">Attention</Badge>,
-    skipped: <Badge variant="neutral">Skipped</Badge>,
-  }[state];
-
-  return (
-    <div className="rounded-lg border border-border bg-card px-3.5 py-3 text-xs">
-      <div className="flex items-center justify-between gap-1.5">
-        <span className="font-semibold">{step}</span>
-        {badgeMap}
-      </div>
-      <p className="mt-1.5 text-[11px] text-muted-foreground truncate">{detail}</p>
-    </div>
   );
 }

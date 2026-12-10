@@ -419,10 +419,15 @@ export function TicketStatusBadge({ status }: { status: string }) {
     case "failed":
       return <Badge variant="error">Failed</Badge>;
     case "running":
+      return <Badge variant="default">Running</Badge>;
     case "queued":
-      return <Badge variant="default">{status}</Badge>;
+      return <Badge variant="default">Queued</Badge>;
     case "needs_reconciliation":
       return <Badge variant="warn">Needs check</Badge>;
+    case "draft":
+      return <Badge variant="neutral">Ready to execute</Badge>;
+    case "cancelled":
+      return <Badge variant="neutral">Cancelled</Badge>;
     default:
       return <Badge variant="neutral">{status}</Badge>;
   }

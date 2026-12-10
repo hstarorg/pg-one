@@ -14,6 +14,7 @@ export type TicketExecutionTiming = "immediate" | "scheduled" | "manual";
 export type TicketTransactionMode = "single_tx" | "autocommit";
 
 export interface TicketConfig {
+  defaultSchema?: string;
   timing: TicketExecutionTiming;
   scheduledAt?: string;
   transactionMode: TicketTransactionMode;
@@ -55,6 +56,8 @@ export interface TicketTargetSnapshot {
   databaseId: string;
   databaseOid: number;
   databaseName: string;
+  defaultSchema?: string;
+  adminRole?: string;
   executionRole: string;
 }
 
@@ -116,6 +119,7 @@ export interface JobItem {
 
 export interface CreateTicketPayload {
   databaseId: string;
+  executionRole?: string;
   kind: "DDL" | "DML";
   title: string;
   reason: string;
@@ -129,6 +133,7 @@ export interface CreateTicketPayload {
 
 export interface UpdateDraftTicketPayload {
   databaseId: string;
+  executionRole?: string;
   kind: "DDL" | "DML";
   title: string;
   reason: string;
@@ -205,7 +210,7 @@ export async function updateServerTicketDraft(
 export async function executeServerTicket(
   serverId: string,
   ticketId: string,
-  payload?: { revision?: number; confirmWarnings?: boolean },
+  payload?: { revision?: number; confirmWarnings?: boolean; config?: TicketConfig },
   idempotencyKey?: string,
 ) {
   return request<TicketItem>(

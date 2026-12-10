@@ -233,6 +233,8 @@ export interface SqlWorkbenchDraft {
 
 export interface TicketDraftSeed {
   databaseId?: string;
+  defaultSchema?: string;
+  executionRole?: string;
   kind?: "DDL" | "DML";
   title?: string;
   reason?: string;

@@ -51,8 +51,11 @@ func NewTestServerWithDBPath(t *testing.T, dbPath, publicOrigin string, assets f
 
 	auth := biz.NewAuth(data.NewAuthStore(db))
 	serverStore := data.NewServerStore(db)
+	dbRefStore := data.NewDatabaseRefStore(db)
+	historyStore := data.NewQueryHistoryStore(db)
 	servers := biz.NewServers(serverStore, postgres.NewProber(), box)
-	catalog := biz.NewCatalog(serverStore, data.NewDatabaseRefStore(db), postgres.NewCatalog(), box)
+	catalog := biz.NewCatalog(serverStore, dbRefStore, historyStore, postgres.NewCatalog(), box)
+	queries := biz.NewQueries(serverStore, dbRefStore, historyStore, postgres.NewQueryRunner(), box)
 	ts := httptest.NewUnstartedServer(nil)
 	start := ts.Start
 	if useTLS {
@@ -63,9 +66,9 @@ func NewTestServerWithDBPath(t *testing.T, dbPath, publicOrigin string, assets f
 	if origin == "" {
 		start()
 		origin = ts.URL
-		ts.Config.Handler = httpapi.New(auth, servers, catalog, db.PingContext, assets, origin)
+		ts.Config.Handler = httpapi.New(auth, servers, catalog, queries, db.PingContext, assets, origin)
 	} else {
-		ts.Config.Handler = httpapi.New(auth, servers, catalog, db.PingContext, assets, "")
+		ts.Config.Handler = httpapi.New(auth, servers, catalog, queries, db.PingContext, assets, "")
 		start()
 	}
 	t.Cleanup(ts.Close)

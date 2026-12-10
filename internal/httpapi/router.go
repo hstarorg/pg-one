@@ -18,6 +18,7 @@ func New(
 	auth *biz.Auth,
 	servers *biz.Servers,
 	catalog *biz.Catalog,
+	queries *biz.Queries,
 	ping func(context.Context) error,
 	assets fs.FS,
 	publicOrigin string,
@@ -41,6 +42,7 @@ func New(
 	routes.MountAuth(api, auth, strings.HasPrefix(publicOrigin, "https://"), protect)
 	routes.MountServers(api, servers, protect)
 	routes.MountCatalog(api, catalog, protect)
+	routes.MountQueries(api, queries, protect)
 	if assets != nil {
 		e.GET("/*", staticHandler(assets))
 		e.HEAD("/*", staticHandler(assets))

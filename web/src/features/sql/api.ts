@@ -1,0 +1,82 @@
+import { request } from "@/shared/api/client";
+
+export interface QueryColumn {
+  name: string;
+  typeOid: number;
+}
+
+export interface QueryErrorDetail {
+  code: string;
+  message: string;
+  detail?: string;
+  hint?: string;
+  position?: number;
+}
+
+export interface RunQueryResponse {
+  queryId: string;
+  status: "succeeded" | "rejected" | "failed" | "cancelled";
+  columns?: QueryColumn[];
+  rows?: unknown[][];
+  durationMs: number;
+  returnedRows: number;
+  truncated: boolean;
+  truncatedReason?: "row_limit" | "byte_limit";
+  executedRole?: string;
+  error?: QueryErrorDetail;
+}
+
+export interface QueryHistoryItem {
+  id: string;
+  databaseId: string;
+  databaseName: string;
+  kind: "sql" | "preview";
+  sqlText: string;
+  status: "succeeded" | "rejected" | "failed" | "cancelled";
+  durationMs: number;
+  returnedRows: number;
+  truncated: boolean;
+  errorCode?: string;
+  errorMessage?: string;
+  createdAt: string;
+}
+
+export function runReadOnlyQuery(
+  serverId: string,
+  databaseId: string,
+  input: { queryId: string; sql: string },
+  signal?: AbortSignal,
+) {
+  return request<RunQueryResponse>(
+    `/servers/${encodeURIComponent(serverId)}/databases/${encodeURIComponent(databaseId)}/queries`,
+    {
+      method: "POST",
+      data: input,
+      signal,
+    },
+  );
+}
+
+export function cancelRunningQuery(serverId: string, databaseId: string, queryId: string) {
+  return request<{ cancelled: boolean }>(
+    `/servers/${encodeURIComponent(serverId)}/databases/${encodeURIComponent(databaseId)}/queries/${encodeURIComponent(queryId)}/cancel`,
+    {
+      method: "POST",
+      data: {},
+    },
+  );
+}
+
+export async function listServerQueryHistory(
+  serverId: string,
+  options?: { databaseId?: string; limit?: number },
+  signal?: AbortSignal,
+) {
+  const params = new URLSearchParams();
+  if (options?.databaseId) params.set("databaseId", options.databaseId);
+  if (options?.limit) params.set("limit", String(options.limit));
+  const qs = params.toString();
+  const path = `/servers/${encodeURIComponent(serverId)}/query-history${qs ? `?${qs}` : ""}`;
+  const res = await request<{ items: QueryHistoryItem[] }>(path, { signal });
+  return res.items ?? [];
+}

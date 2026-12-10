@@ -2,6 +2,7 @@ package biz
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -86,6 +87,7 @@ type PreviewRelationRequest struct {
 type Catalog struct {
 	servers *data.ServerStore
 	dbRefs  *data.DatabaseRefStore
+	history *data.QueryHistoryStore
 	pg      PostgresCatalog
 	box     *secretbox.Box
 }
@@ -93,12 +95,14 @@ type Catalog struct {
 func NewCatalog(
 	servers *data.ServerStore,
 	dbRefs *data.DatabaseRefStore,
+	history *data.QueryHistoryStore,
 	pg PostgresCatalog,
 	box *secretbox.Box,
 ) *Catalog {
 	return &Catalog{
 		servers: servers,
 		dbRefs:  dbRefs,
+		history: history,
 		pg:      pg,
 		box:     box,
 	}
@@ -367,6 +371,31 @@ func (c *Catalog) PreviewRelation(
 			return postgres.PreviewResult{}, &FieldError{Field: "sortColumn", Message: err.Error()}
 		}
 		return postgres.PreviewResult{}, wrapPgError(err)
+	}
+	if c.history != nil {
+		now := time.Now().UTC()
+		snap, _ := json.Marshal(map[string]any{
+			"serverId":     srv.ID,
+			"databaseId":   dbRef.ID,
+			"databaseName": dbRef.Name,
+			"relationOid":  relationOID,
+			"role":         res.ExecutedRole,
+		})
+		_, _ = c.history.Record(context.Background(), data.QueryHistoryRecord{
+			ServerID:       srv.ID,
+			DatabaseID:     dbRef.ID,
+			DatabaseName:   dbRef.Name,
+			AdminID:        1,
+			Kind:           "preview",
+			SQLText:        strings.ReplaceAll(res.GeneratedSQL, "\n", " "),
+			TargetSnapshot: string(snap),
+			Status:         "succeeded",
+			DurationMs:     res.DurationMs,
+			ReturnedRows:   len(res.Rows),
+			Truncated:      res.HasMore,
+			CreatedAt:      now,
+			FinishedAt:     now,
+		})
 	}
 	return res, nil
 }

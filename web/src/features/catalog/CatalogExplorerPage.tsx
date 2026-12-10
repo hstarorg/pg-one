@@ -38,7 +38,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { setSqlDraft, setTicketSeed, recordQueryHistory } = useMockWorkspace();
+  const { setSqlDraft, setTicketSeed } = useMockWorkspace();
   const base = serverPath(server.id);
 
   // Tree visibility & filter controls
@@ -378,16 +378,6 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
   function openRelationInSqlWorkbench(db: CatalogDatabase, rel: CatalogRelationDetail) {
     const sqlText = buildGeneratedSelect(rel);
     setSqlDraft({ databaseId: db.id, sqlText });
-    recordQueryHistory(server, {
-      databaseId: db.id,
-      databaseName: db.name,
-      kind: "preview",
-      sqlText: sqlText.replace(/\s+/g, " "),
-      status: "succeeded",
-      durationMs: previewQuery.data?.durationMs ?? 5,
-      returnedRows: previewQuery.data?.rows.length ?? 0,
-      truncated: false,
-    });
     navigate(`${base}/sql`);
   }
 

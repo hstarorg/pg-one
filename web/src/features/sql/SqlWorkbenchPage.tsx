@@ -1,20 +1,33 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router";
+import { errorMessage } from "@/shared/api/client";
 import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
+import { Dialog, DialogClose, DialogContent, DialogTitle } from "@/shared/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/select";
 import { Textarea } from "@/shared/ui/textarea";
-import { serverPath, type MockServer } from "../servers/mockServers";
+import { listDatabaseRelations, listServerDatabases } from "../catalog/api";
+import { serverPath, type ManagedServer } from "../servers/api";
 import { useMockWorkspace } from "../workspace/mockWorkspace";
+import {
+  cancelRunningQuery,
+  listServerQueryHistory,
+  runReadOnlyQuery,
+  type QueryColumn,
+  type QueryErrorDetail,
+} from "./api";
 
 interface SqlTabResult {
-  status: "ok" | "rejected" | "error";
-  columns?: string[];
+  status: "succeeded" | "rejected" | "failed" | "cancelled";
+  columns?: QueryColumn[];
   rows?: unknown[][];
   durationMs: number;
   truncated?: boolean;
-  message?: string;
-  rejectedDmlSql?: string;
+  truncatedReason?: "row_limit" | "byte_limit";
+  executedRole?: string;
+  error?: QueryErrorDetail;
+  rejectedSql?: string;
 }
 
 interface SqlTab {
@@ -28,12 +41,27 @@ interface SqlTab {
   result?: SqlTabResult;
 }
 
-export function SqlWorkbenchPage({ server }: { server: MockServer }) {
+function quoteIdent(ident: string) {
+  return /^[a-z_][a-z0-9_]*$/.test(ident) ? ident : `"${ident.replace(/"/g, '""')}"`;
+}
+
+export function SqlWorkbenchPage({ server }: { server: ManagedServer }) {
   const navigate = useNavigate();
-  const { getWorkspace, sqlDraft, setSqlDraft, setTicketSeed, recordQueryHistory } = useMockWorkspace();
-  const ws = getWorkspace(server);
+  const queryClient = useQueryClient();
+  const { sqlDraft, setSqlDraft, setTicketSeed } = useMockWorkspace();
   const base = serverPath(server.id);
-  const userDbs = ws.databases.filter((d) => !d.isTemplate);
+
+  // 1. Live Databases for target selection
+  const dbsQuery = useQuery({
+    queryKey: ["catalog", server.id, "databases"] as const,
+    queryFn: ({ signal }) => listServerDatabases(server.id, signal),
+    staleTime: 10_000,
+  });
+
+  const userDbs = useMemo(
+    () => (dbsQuery.data?.databases ?? []).filter((d) => !d.isTemplate && d.connectable),
+    [dbsQuery.data?.databases],
+  );
   const defaultDb = userDbs[0];
 
   const [tabs, setTabs] = useState<SqlTab[]>(() => [
@@ -42,43 +70,118 @@ export function SqlWorkbenchPage({ server }: { server: MockServer }) {
       title: "Query 1",
       serverId: server.id,
       serverName: server.name,
-      databaseId: defaultDb.id,
-      databaseName: defaultDb.name,
-      sql: `SELECT id, email, full_name, plan, created_at\n  FROM public.customers\n ORDER BY id ASC\n LIMIT 50;`,
+      databaseId: "",
+      databaseName: server.maintenanceDatabase || "postgres",
+      sql: "SELECT current_database(), current_user, current_setting('transaction_read_only') AS read_only, now();",
     },
   ]);
   const [activeTabId, setActiveTabId] = useState("tab_1");
-  const [running, setRunning] = useState(false);
+  const [runningQueryInfo, setRunningQueryInfo] = useState<{
+    tabId: string;
+    serverId: string;
+    databaseId: string;
+    queryId: string;
+    abort: AbortController;
+  } | null>(null);
+  const [historyDbFilter, setHistoryDbFilter] = useState<string>("__all__");
+  const [expandedCell, setExpandedCell] = useState<{ title: string; content: string } | null>(null);
+  const [copiedNotice, setCopiedNotice] = useState("");
+
+  const editorRef = useRef<HTMLTextAreaElement | null>(null);
   const consumedDraftRef = useRef<object | null>(null);
+
+  const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0]!;
+  const resolvedDatabase =
+    userDbs.find((d) => d.id === activeTab.databaseId) ??
+    userDbs.find((d) => d.name === activeTab.databaseName) ??
+    defaultDb;
+  const effectiveDatabaseId = activeTab.databaseId || resolvedDatabase?.id || "";
+  const effectiveDatabaseName = resolvedDatabase?.name ?? activeTab.databaseName;
+
+  // Populate initial tab's databaseId once live databases finish loading
+  useEffect(() => {
+    if (!defaultDb) return;
+    setTabs((prev) => {
+      let changed = false;
+      const next = prev.map((tab) => {
+        if (tab.serverId === server.id && (!tab.databaseId || !userDbs.some((d) => d.id === tab.databaseId))) {
+          const byMaint = userDbs.find((d) => d.name === tab.databaseName) ?? defaultDb;
+          changed = true;
+          return { ...tab, databaseId: byMaint.id, databaseName: byMaint.name };
+        }
+        return tab;
+      });
+      return changed ? next : prev;
+    });
+  }, [defaultDb, server.id, userDbs]);
 
   // Consume incoming draft from "Open in SQL workbench"
   useEffect(() => {
-    if (sqlDraft && consumedDraftRef.current !== sqlDraft) {
-      consumedDraftRef.current = sqlDraft;
-      const targetDb = userDbs.find((d) => d.id === sqlDraft.databaseId) ?? defaultDb;
-      const newId = `tab_${crypto.randomUUID()}`;
-      setTabs((prev) => [
-        ...prev,
-        {
-          id: newId,
-          title: `Preview · ${targetDb.name}`,
-          serverId: server.id,
-          serverName: server.name,
-          databaseId: targetDb.id,
-          databaseName: targetDb.name,
-          sql: sqlDraft.sqlText,
-        },
-      ]);
-      setActiveTabId(newId);
-      setSqlDraft(null);
-    }
-  }, [sqlDraft, setSqlDraft, server.id, server.name, userDbs, defaultDb]);
+    if (!sqlDraft || consumedDraftRef.current === sqlDraft) return;
+    if (dbsQuery.isLoading) return; // wait so databaseId resolves accurately
 
-  const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
+    consumedDraftRef.current = sqlDraft;
+    const targetDb = userDbs.find((d) => d.id === sqlDraft.databaseId) ?? defaultDb;
+    const newId = makeClientId("tab");
+    setTabs((prev) => [
+      ...prev,
+      {
+        id: newId,
+        title: `Preview · ${targetDb?.name ?? server.maintenanceDatabase}`,
+        serverId: server.id,
+        serverName: server.name,
+        databaseId: targetDb?.id ?? sqlDraft.databaseId ?? "",
+        databaseName: targetDb?.name ?? server.maintenanceDatabase,
+        sql: sqlDraft.sqlText,
+      },
+    ]);
+    setActiveTabId(newId);
+    setSqlDraft(null);
+  }, [sqlDraft, setSqlDraft, server.id, server.name, server.maintenanceDatabase, userDbs, defaultDb, dbsQuery.isLoading]);
+
+  // 2. Live Relations in active tab's target database for Schema Quick Reference
+  const relationsQuery = useQuery({
+    queryKey: ["catalog", activeTab.serverId, "db", effectiveDatabaseId, "relations"] as const,
+    queryFn: ({ signal }) => listDatabaseRelations(activeTab.serverId, effectiveDatabaseId, signal),
+    enabled: Boolean(effectiveDatabaseId),
+    staleTime: 10_000,
+  });
+
+  const dbRelations = useMemo(
+    () =>
+      (relationsQuery.data ?? []).filter(
+        (r) => r.schema !== "pg_catalog" && r.schema !== "information_schema",
+      ),
+    [relationsQuery.data],
+  );
+
+  // 3. Live Persisted Query History (30-day retention in SQLite)
+  const historyQueryKey = ["queries", server.id, "history", historyDbFilter] as const;
+  const historyQuery = useQuery({
+    queryKey: historyQueryKey,
+    queryFn: ({ signal }) =>
+      listServerQueryHistory(
+        server.id,
+        {
+          databaseId: historyDbFilter === "__all__" ? undefined : historyDbFilter,
+          limit: 25,
+        },
+        signal,
+      ),
+    staleTime: 5_000,
+  });
+
+  function makeClientId(prefix: string): string {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return `${prefix}_${crypto.randomUUID()}`;
+    }
+    const rand = Math.random().toString(16).slice(2) + Date.now().toString(16);
+    return `${prefix}_${rand}`;
+  }
 
   function addTab() {
     const idx = tabs.length + 1;
-    const id = `tab_${crypto.randomUUID()}`;
+    const id = makeClientId("tab");
     setTabs((prev) => [
       ...prev,
       {
@@ -86,8 +189,8 @@ export function SqlWorkbenchPage({ server }: { server: MockServer }) {
         title: `Query ${idx}`,
         serverId: server.id,
         serverName: server.name,
-        databaseId: defaultDb.id,
-        databaseName: defaultDb.name,
+        databaseId: defaultDb?.id ?? "",
+        databaseName: defaultDb?.name ?? server.maintenanceDatabase,
         sql: "SELECT current_database(), current_user, now();",
       },
     ]);
@@ -99,134 +202,153 @@ export function SqlWorkbenchPage({ server }: { server: MockServer }) {
     const next = tabs.filter((t) => t.id !== id);
     setTabs(next);
     if (activeTabId === id) {
-      setActiveTabId(next[next.length - 1].id);
+      setActiveTabId(next[next.length - 1]!.id);
     }
   }
 
-  function updateActiveTab(patch: Partial<SqlTab>) {
-    setTabs((prev) => prev.map((t) => (t.id === activeTab.id ? { ...t, ...patch } : t)));
+  function updateTabById(tabId: string, patch: Partial<SqlTab>) {
+    setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, ...patch } : t)));
   }
 
-  function executeQuery() {
-    const raw = activeTab.sql.trim();
-    if (!raw) return;
+  function updateActiveTab(patch: Partial<SqlTab>) {
+    updateTabById(activeTab.id, patch);
+  }
 
-    setRunning(true);
-    window.setTimeout(() => {
-      const stripped = raw.replace(/--.*$/gm, "").trim();
-      const firstToken = stripped.split(/\s+/)[0]?.toUpperCase() ?? "";
+  function getSelectedOrFullSql(): string {
+    const el = editorRef.current;
+    if (el && el.selectionStart !== el.selectionEnd) {
+      const selected = activeTab.sql.slice(el.selectionStart, el.selectionEnd).trim();
+      if (selected) return selected;
+    }
+    return activeTab.sql.trim();
+  }
 
-      // Reject write / locking / transaction control statements in read-only workbench
-      const isWriteOrTx =
-        /^(INSERT|UPDATE|DELETE|ALTER|CREATE|DROP|TRUNCATE|GRANT|REVOKE|BEGIN|COMMIT|ROLLBACK|SET|VACUUM)\b/i.test(
-          stripped
-        ) || /\bFOR\s+(UPDATE|SHARE)\b/i.test(stripped);
+  async function executeQuery() {
+    const sqlToRun = getSelectedOrFullSql();
+    const tabId = activeTab.id;
+    const targetServerId = activeTab.serverId;
+    let targetDbId = effectiveDatabaseId;
 
-      if (isWriteOrTx || (firstToken !== "SELECT" && firstToken !== "WITH")) {
-        const msg =
-          "Rejected by read-only AST guard: SQL workbench executes single read-only SELECT / WITH … SELECT statements inside a READ ONLY transaction. Move DDL/DML changes into an audited ticket.";
-        updateActiveTab({
-          result: {
-            status: "rejected",
-            durationMs: 1,
-            message: msg,
-            rejectedDmlSql: raw,
-          },
-        });
-        recordQueryHistory(server, {
-          databaseId: activeTab.databaseId,
-          databaseName: activeTab.databaseName,
-          kind: "sql",
-          sqlText: raw,
-          status: "rejected",
-          durationMs: 1,
-          returnedRows: 0,
-          truncated: false,
-          errorMessage: msg,
-        });
-        setRunning(false);
-        return;
-      }
-
-      // Match against mock relations in the selected database
-      const dbRels = ws.relations.filter((r) => r.databaseId === activeTab.databaseId);
-      const matchedRel =
-        dbRels.find((r) => new RegExp(`\\b${r.name}\\b`, "i").test(stripped)) ??
-        (/current_database/i.test(stripped) ? null : dbRels[0]);
-
-      if (!matchedRel) {
-        const cols = ["current_database", "current_user", "transaction_read_only", "now"];
-        const rows = [
-          [
-            activeTab.databaseName,
-            server.queryUsername || server.adminUsername,
-            "on",
-            new Date().toISOString(),
-          ],
-        ];
-        updateActiveTab({
-          result: { status: "ok", columns: cols, rows, durationMs: 6, truncated: false },
-        });
-        recordQueryHistory(server, {
-          databaseId: activeTab.databaseId,
-          databaseName: activeTab.databaseName,
-          kind: "sql",
-          sqlText: raw,
-          status: "succeeded",
-          durationMs: 6,
-          returnedRows: 1,
-          truncated: false,
-        });
-        setRunning(false);
-        return;
-      }
-
-      const cols = matchedRel.columns.map((c) => c.name);
-      let sourceRows = [...matchedRel.rows];
-
-      // Simple WHERE literal filter support for realistic previewing
-      const whereEq = stripped.match(/WHERE\s+([a-z0-9_"]+)\s*=\s*'([^']*)'/i);
-      if (whereEq) {
-        const colName = whereEq[1].replace(/"/g, "");
-        const expected = whereEq[2].toLowerCase();
-        sourceRows = sourceRows.filter((r) => String(r[colName] ?? "").toLowerCase() === expected);
-      }
-
-      const limitMatch = stripped.match(/LIMIT\s+(\d+)/i);
-      const limit = limitMatch ? Math.min(1000, Number(limitMatch[1])) : 1000;
-      const truncated = sourceRows.length > limit;
-      const sliced = sourceRows.slice(0, limit);
-      const matrix = sliced.map((r) =>
-        cols.map((c) => (typeof r[c] === "object" && r[c] !== null ? JSON.stringify(r[c]) : r[c]))
-      );
-
-      const durationMs = 9 + (raw.length % 19);
-      updateActiveTab({
+    if (!sqlToRun) {
+      updateTabById(tabId, {
         result: {
-          status: "ok",
-          columns: cols,
-          rows: matrix,
-          durationMs,
-          truncated,
+          status: "failed",
+          durationMs: 0,
+          error: { code: "empty_query", message: "Enter a read-only SELECT query to run." },
         },
       });
-      recordQueryHistory(server, {
-        databaseId: activeTab.databaseId,
-        databaseName: activeTab.databaseName,
-        kind: "sql",
-        sqlText: raw,
-        status: "succeeded",
-        durationMs,
-        returnedRows: matrix.length,
-        truncated,
+      return;
+    }
+
+    if (!targetDbId) {
+      try {
+        const fresh = await queryClient.fetchQuery({
+          queryKey: ["catalog", targetServerId, "databases"] as const,
+          queryFn: ({ signal }) => listServerDatabases(targetServerId, signal),
+        });
+        const candidate =
+          fresh.databases.find((d) => d.name === activeTab.databaseName && d.connectable) ??
+          fresh.databases.find((d) => !d.isTemplate && d.connectable);
+        if (candidate) {
+          targetDbId = candidate.id;
+          updateTabById(tabId, { databaseId: candidate.id, databaseName: candidate.name });
+        }
+      } catch (cause) {
+        updateTabById(tabId, {
+          result: {
+            status: "failed",
+            durationMs: 0,
+            error: { code: "database_load_failed", message: errorMessage(cause) },
+          },
+        });
+        return;
+      }
+    }
+
+    if (!targetDbId) {
+      updateTabById(tabId, {
+        result: {
+          status: "failed",
+          durationMs: 0,
+          error: { code: "no_database", message: "No connectable PostgreSQL database is selected." },
+        },
       });
-      setRunning(false);
-    }, 180);
+      return;
+    }
+
+    const queryId = makeClientId("qry");
+    const abort = new AbortController();
+
+    setRunningQueryInfo({ tabId, serverId: targetServerId, databaseId: targetDbId, queryId, abort });
+
+    try {
+      const res = await runReadOnlyQuery(
+        targetServerId,
+        targetDbId,
+        { queryId, sql: sqlToRun },
+        abort.signal,
+      );
+
+      updateTabById(tabId, {
+        result: {
+          status: res.status,
+          columns: res.columns,
+          rows: res.rows,
+          durationMs: res.durationMs,
+          truncated: res.truncated,
+          truncatedReason: res.truncatedReason,
+          executedRole: res.executedRole,
+          error: res.error,
+          rejectedSql: res.status === "rejected" ? sqlToRun : undefined,
+        },
+      });
+    } catch (cause) {
+      if (abort.signal.aborted) {
+        updateTabById(tabId, {
+          result: {
+            status: "cancelled",
+            durationMs: 0,
+            error: { code: "57014", message: "Query cancelled by user." },
+          },
+        });
+      } else {
+        updateTabById(tabId, {
+          result: {
+            status: "failed",
+            durationMs: 0,
+            error: { code: "request_error", message: errorMessage(cause) },
+          },
+        });
+      }
+    } finally {
+      setRunningQueryInfo((cur) => (cur?.queryId === queryId ? null : cur));
+      await queryClient.invalidateQueries({ queryKey: ["queries", targetServerId, "history"] });
+    }
+  }
+
+  async function handleCancelRunning() {
+    if (!runningQueryInfo) return;
+    const { serverId: sId, databaseId: dId, queryId, abort } = runningQueryInfo;
+    try {
+      await cancelRunningQuery(sId, dId, queryId);
+    } catch {
+      // Fallback to aborting client fetch if server already finished
+      abort.abort();
+    }
+  }
+
+  function handleEditorKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      e.preventDefault();
+      if (!runningQueryInfo) {
+        void executeQuery();
+      }
+    }
   }
 
   function convertToTicket(sqlText: string) {
     const upper = sqlText.trim().toUpperCase();
-    const isDdl = /^(CREATE|ALTER|DROP|TRUNCATE)\b/.test(upper);
+    const isDdl = /^(CREATE|ALTER|DROP|TRUNCATE|COMMENT|RENAME)\b/.test(upper);
     setTicketSeed({
       databaseId: activeTab.databaseId,
       kind: isDdl ? "DDL" : "DML",
@@ -236,7 +358,20 @@ export function SqlWorkbenchPage({ server }: { server: MockServer }) {
     navigate(`${base}/tickets/new`);
   }
 
-  const dbRelations = ws.relations.filter((r) => r.databaseId === activeTab.databaseId);
+  function copyCellText(raw: unknown) {
+    const text =
+      raw === null || raw === undefined
+        ? "NULL"
+        : typeof raw === "object"
+          ? JSON.stringify(raw, null, 2)
+          : String(raw);
+    void navigator.clipboard?.writeText(text);
+    setCopiedNotice("Copied cell");
+    window.setTimeout(() => setCopiedNotice(""), 1500);
+  }
+
+  const isRunningActiveTab = runningQueryInfo?.tabId === activeTab.id;
+  const isAnyRunning = runningQueryInfo !== null;
 
   return (
     <section className="w-full min-w-0" aria-labelledby="sql-heading">
@@ -263,7 +398,17 @@ export function SqlWorkbenchPage({ server }: { server: MockServer }) {
         </div>
       </div>
 
-      <div className="grid items-start gap-5 lg:grid-cols-[1fr_290px]">
+      {!server.queryConnectionEnabled && (
+        <div className="mb-5 rounded-md border border-[#d9c99e] bg-[#fdf9ec] px-4 py-3 text-xs text-[#6e5314]">
+          SQL workbench requires a dedicated low-privilege read-only query role. Configure one in{" "}
+          <Link to={`${base}/settings`} className="font-semibold underline">
+            Server Settings
+          </Link>{" "}
+          to execute ad-hoc <code className="font-mono">SELECT</code> queries safely.
+        </div>
+      )}
+
+      <div className="grid items-start gap-5 lg:grid-cols-[1fr_310px]">
         {/* Editor & Results Pane */}
         <div className="min-w-0 rounded-lg border border-border bg-card">
           {/* Multi-tab bar */}
@@ -283,6 +428,7 @@ export function SqlWorkbenchPage({ server }: { server: MockServer }) {
                     <button type="button" onClick={() => setActiveTabId(tab.id)} className="flex items-center gap-1.5">
                       <span>{tab.title}</span>
                       <span className="rounded bg-muted px-1 font-mono text-[10px] text-muted-foreground">
+                        {tab.serverId !== server.id ? `${tab.serverName}/` : ""}
                         {tab.databaseName}
                       </span>
                     </button>
@@ -308,33 +454,39 @@ export function SqlWorkbenchPage({ server }: { server: MockServer }) {
             <div className="flex items-center gap-2 text-xs">
               <span className="text-muted-foreground">Target:</span>
               <Badge variant="mono">{activeTab.serverName}</Badge>
-              <Select
-                value={activeTab.databaseId}
-                onValueChange={(val) => {
-                  const found = userDbs.find((d) => d.id === val);
-                  if (found) updateActiveTab({ databaseId: found.id, databaseName: found.name });
-                }}
-              >
-                <SelectTrigger className="h-7 w-36 bg-card font-mono text-xs" aria-label="Target database">
-                  <SelectValue>{() => activeTab.databaseName}</SelectValue>
-                </SelectTrigger>
-                <SelectContent>
-                  {userDbs.map((d) => (
-                    <SelectItem key={d.id} value={d.id}>
-                      <span className="font-mono">{d.name}</span>
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              {activeTab.serverId === server.id && userDbs.length > 0 ? (
+                <Select
+                  value={effectiveDatabaseId}
+                  onValueChange={(val) => {
+                    const found = userDbs.find((d) => d.id === val);
+                    if (found) updateActiveTab({ databaseId: found.id, databaseName: found.name });
+                  }}
+                >
+                  <SelectTrigger className="h-7 w-40 bg-card font-mono text-xs" aria-label="Target database">
+                    <SelectValue>{() => effectiveDatabaseName}</SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    {userDbs.map((d) => (
+                      <SelectItem key={d.id} value={d.id}>
+                        <span className="font-mono">{d.name}</span>
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              ) : (
+                <Badge variant="mono">{effectiveDatabaseName}</Badge>
+              )}
             </div>
           </div>
 
           {/* SQL Editor */}
           <div className="p-4">
             <Textarea
+              ref={editorRef}
               value={activeTab.sql}
               onChange={(e) => updateActiveTab({ sql: e.target.value })}
-              rows={7}
+              onKeyDown={handleEditorKeyDown}
+              rows={8}
               className="font-mono text-xs leading-relaxed"
               aria-label="SQL query editor"
               placeholder="SELECT * FROM public.customers LIMIT 50;"
@@ -342,9 +494,24 @@ export function SqlWorkbenchPage({ server }: { server: MockServer }) {
 
             <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
-                <Button type="button" onClick={executeQuery} disabled={running} className="min-h-9 px-4">
-                  {running ? "Running SELECT…" : "Run read-only query"}
+                <Button
+                  type="button"
+                  onClick={() => void executeQuery()}
+                  disabled={isAnyRunning}
+                  className="min-h-9 px-4"
+                >
+                  {isRunningActiveTab ? "Running SELECT…" : "Run read-only query"}
                 </Button>
+                {isRunningActiveTab && (
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    className="min-h-9"
+                    onClick={() => void handleCancelRunning()}
+                  >
+                    Cancel query
+                  </Button>
+                )}
                 <Button
                   type="button"
                   variant="outline"
@@ -355,8 +522,8 @@ export function SqlWorkbenchPage({ server }: { server: MockServer }) {
                 </Button>
               </div>
               <span className="text-xs text-muted-foreground">
-                Single read-only <code className="font-mono">SELECT</code> / <code className="font-mono">WITH</code>{" "}
-                statement per execution
+                Shortcut: <kbd className="rounded border border-border bg-muted px-1 font-mono text-[10px]">⌘/Ctrl+Enter</kbd>{" "}
+                · Runs selection when highlighted
               </span>
             </div>
           </div>
@@ -375,25 +542,64 @@ export function SqlWorkbenchPage({ server }: { server: MockServer }) {
                   <Button
                     type="button"
                     size="xs"
-                    onClick={() => convertToTicket(activeTab.result?.rejectedDmlSql ?? activeTab.sql)}
+                    onClick={() => convertToTicket(activeTab.result?.rejectedSql ?? activeTab.sql)}
                   >
                     Carry into new Ticket
                   </Button>
                 </div>
-                <p className="mt-1.5 leading-relaxed">{activeTab.result.message}</p>
+                <p className="mt-1.5 leading-relaxed">{activeTab.result.error?.message}</p>
+              </div>
+            ) : activeTab.result.status === "cancelled" ? (
+              <div className="rounded-md border border-[#d9c99e] bg-[#fdf9ec] p-3.5 text-xs text-[#6e5314]">
+                <p className="font-semibold">Query cancelled ({activeTab.result.durationMs} ms)</p>
+                <p className="mt-1">{activeTab.result.error?.message ?? "Execution stopped by user cancellation."}</p>
+              </div>
+            ) : activeTab.result.status === "failed" ? (
+              <div
+                className="rounded-r-md border-l-[3px] border-destructive bg-[#fcf0f1] p-3.5 text-xs text-[#812231]"
+                role="alert"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="font-semibold">Query execution failed</p>
+                  {activeTab.result.error?.code && (
+                    <Badge variant="mono">SQLSTATE {activeTab.result.error.code}</Badge>
+                  )}
+                  {Boolean(activeTab.result.error?.position) && (
+                    <Badge variant="mono">char {activeTab.result.error?.position}</Badge>
+                  )}
+                </div>
+                <p className="mt-1.5 font-mono leading-relaxed wrap-anywhere">
+                  {activeTab.result.error?.message}
+                </p>
+                {activeTab.result.error?.detail && (
+                  <p className="mt-1 font-mono text-[11px] opacity-90">{activeTab.result.error.detail}</p>
+                )}
+                {activeTab.result.error?.hint && (
+                  <p className="mt-1 text-[11px]">Hint: {activeTab.result.error.hint}</p>
+                )}
               </div>
             ) : (
               <div className="grid gap-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <Badge variant="ok">{activeTab.result.rows?.length ?? 0} row(s)</Badge>
                     <span className="font-mono text-muted-foreground">{activeTab.result.durationMs} ms</span>
                     <span className="text-muted-foreground">
                       source: <span className="font-mono">{activeTab.serverName}/{activeTab.databaseName}</span>
                     </span>
+                    {activeTab.result.executedRole && (
+                      <span className="text-muted-foreground">
+                        role: <span className="font-mono">{activeTab.result.executedRole}</span>
+                      </span>
+                    )}
+                    {copiedNotice && <span className="font-medium text-[#1b6539]">{copiedNotice}</span>}
                   </div>
                   {activeTab.result.truncated && (
-                    <Badge variant="warn">Truncated at 1,000-row safety limit</Badge>
+                    <Badge variant="warn">
+                      {activeTab.result.truncatedReason === "byte_limit"
+                        ? "Truncated at 10 MiB safety limit"
+                        : "Truncated at 1,000-row safety limit"}
+                    </Badge>
                   )}
                 </div>
 
@@ -401,29 +607,46 @@ export function SqlWorkbenchPage({ server }: { server: MockServer }) {
                   <table className="w-full border-collapse text-left font-mono text-xs">
                     <thead>
                       <tr className="border-b border-border bg-[#fbfbf9] text-muted-foreground">
-                        {activeTab.result.columns?.map((col, idx) => (
-                          <th key={`${col}-${idx}`} className="px-3 py-2 font-semibold text-foreground">
-                            {col}
+                        {(activeTab.result.columns ?? []).map((col, idx) => (
+                          <th key={`${col.name}-${idx}`} className="px-3 py-2 font-semibold text-foreground">
+                            {col.name}
                           </th>
                         ))}
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-border">
-                      {activeTab.result.rows?.map((r, rIdx) => (
-                        <tr key={rIdx} className="hover:bg-accent/30">
-                          {r.map((cell, cIdx) => (
-                            <td key={cIdx} className="px-3 py-2 whitespace-nowrap">
-                              {cell === null || cell === undefined ? (
-                                <span className="italic text-muted-foreground">NULL</span>
-                              ) : cell === "" ? (
-                                <span className="text-muted-foreground">&quot;&quot;</span>
-                              ) : (
-                                String(cell)
-                              )}
-                            </td>
-                          ))}
+                      {(activeTab.result.rows ?? []).length === 0 ? (
+                        <tr>
+                          <td
+                            colSpan={Math.max(1, activeTab.result.columns?.length ?? 1)}
+                            className="px-4 py-6 text-center font-sans text-muted-foreground"
+                          >
+                            Query succeeded and returned 0 rows.
+                          </td>
                         </tr>
-                      ))}
+                      ) : (
+                        (activeTab.result.rows ?? []).map((r, rIdx) => (
+                          <tr key={rIdx} className="hover:bg-accent/30">
+                            {r.map((cell, cIdx) => {
+                              const colName = activeTab.result?.columns?.[cIdx]?.name ?? `col_${cIdx + 1}`;
+                              return (
+                                <td
+                                  key={cIdx}
+                                  className="max-w-[260px] px-3 py-2 align-top"
+                                  onDoubleClick={() => copyCellText(cell)}
+                                  title="Double-click to copy cell value"
+                                >
+                                  <ResultCell
+                                    column={colName}
+                                    value={cell}
+                                    onExpand={(title, content) => setExpandedCell({ title, content })}
+                                  />
+                                </td>
+                              );
+                            })}
+                          </tr>
+                        ))
+                      )}
                     </tbody>
                   </table>
                 </div>
@@ -432,57 +655,178 @@ export function SqlWorkbenchPage({ server }: { server: MockServer }) {
           </div>
         </div>
 
-        {/* Right Sidebar: Schema Quick Reference & Query History */}
+        {/* Right Sidebar: Schema Quick Reference & Persisted Query History */}
         <aside className="grid gap-4">
           <section className="rounded-lg border border-border bg-card p-4">
             <h2 className="text-xs font-semibold text-muted-foreground">
               Schema objects in <span className="font-mono text-foreground">{activeTab.databaseName}</span>
             </h2>
-            <ul className="mt-2.5 grid gap-1.5 text-xs">
-              {dbRelations.map((rel) => (
-                <li key={rel.oid} className="flex items-center justify-between gap-2">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      updateActiveTab({
-                        sql: `SELECT *\n  FROM ${rel.schema}.${rel.name}\n LIMIT 50;`,
-                      })
-                    }
-                    className="truncate font-mono text-primary hover:underline"
-                  >
-                    {rel.schema}.{rel.name}
-                  </button>
-                  <span className="font-mono text-[10px] text-muted-foreground">{rel.columns.length} cols</span>
-                </li>
-              ))}
-            </ul>
+            {relationsQuery.isLoading ? (
+              <p className="mt-2.5 text-xs text-muted-foreground">Loading tables &amp; views…</p>
+            ) : dbRelations.length === 0 ? (
+              <p className="mt-2.5 text-xs text-muted-foreground">No user tables or views in this database yet.</p>
+            ) : (
+              <ul className="mt-2.5 max-h-56 grid gap-1.5 overflow-y-auto text-xs">
+                {dbRelations.map((rel) => (
+                  <li key={rel.oid} className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateActiveTab({
+                          sql: `SELECT *\n  FROM ${quoteIdent(rel.schema)}.${quoteIdent(rel.name)}\n LIMIT 50;`,
+                        })
+                      }
+                      className="truncate font-mono text-primary hover:underline"
+                    >
+                      {rel.schema}.{rel.name}
+                    </button>
+                    <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{rel.columnCount} cols</span>
+                  </li>
+                ))}
+              </ul>
+            )}
           </section>
 
           <section className="rounded-lg border border-border bg-card p-4">
-            <h2 className="text-xs font-semibold text-muted-foreground">Recent query history (30d retention)</h2>
-            <ul className="mt-2.5 divide-y divide-border text-xs">
-              {ws.queryHistory.slice(0, 6).map((item) => (
-                <li key={item.id} className="py-2.5 first:pt-0 last:pb-0">
-                  <div className="flex items-center justify-between gap-1.5">
-                    <Badge variant={item.status === "succeeded" ? "ok" : "error"}>{item.status}</Badge>
-                    <span className="font-mono text-[10px] text-muted-foreground">
-                      {item.databaseName} · {item.durationMs}ms
-                    </span>
-                  </div>
-                  <p className="mt-1 line-clamp-2 font-mono text-[11px] text-foreground">{item.sqlText}</p>
-                  <button
-                    type="button"
-                    onClick={() => updateActiveTab({ sql: item.sqlText })}
-                    className="mt-1 text-[11px] font-semibold text-primary hover:underline"
-                  >
-                    Load into editor
-                  </button>
-                </li>
-              ))}
-            </ul>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-xs font-semibold text-muted-foreground">Query history (30d)</h2>
+              <Select
+                value={historyDbFilter}
+                onValueChange={(v) => {
+                  if (v) setHistoryDbFilter(v);
+                }}
+              >
+                <SelectTrigger className="h-6 w-28 bg-card font-mono text-[11px]" aria-label="Filter history by database">
+                  <SelectValue>
+                    {(val: string | null) => {
+                      if (!val || val === "__all__") return "All DBs";
+                      return userDbs.find((d) => d.id === val)?.name ?? "DB";
+                    }}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__all__">All DBs</SelectItem>
+                  {userDbs.map((d) => (
+                    <SelectItem key={d.id} value={d.id}>
+                      <span className="font-mono">{d.name}</span>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            {historyQuery.isLoading ? (
+              <p className="mt-2.5 text-xs text-muted-foreground">Loading query history…</p>
+            ) : (historyQuery.data ?? []).length === 0 ? (
+              <p className="mt-2.5 text-xs text-muted-foreground">No queries recorded on this server yet.</p>
+            ) : (
+              <ul className="mt-2.5 max-h-80 divide-y divide-border overflow-y-auto text-xs">
+                {(historyQuery.data ?? []).map((item) => (
+                  <li key={item.id} className="py-2.5 first:pt-0 last:pb-0">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex items-center gap-1.5">
+                        <Badge
+                          variant={
+                            item.status === "succeeded"
+                              ? "ok"
+                              : item.status === "cancelled"
+                                ? "warn"
+                                : "error"
+                          }
+                        >
+                          {item.status}
+                        </Badge>
+                        {item.kind === "preview" && <Badge variant="mono">preview</Badge>}
+                      </div>
+                      <span className="font-mono text-[10px] text-muted-foreground">
+                        {item.databaseName} · {item.durationMs}ms
+                      </span>
+                    </div>
+                    <p className="mt-1 line-clamp-2 font-mono text-[11px] text-foreground">{item.sqlText}</p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const matchedDb = userDbs.find((d) => d.id === item.databaseId);
+                        updateActiveTab({
+                          sql: item.sqlText,
+                          ...(matchedDb ? { databaseId: matchedDb.id, databaseName: matchedDb.name } : {}),
+                        });
+                      }}
+                      className="mt-1 text-[11px] font-semibold text-primary hover:underline"
+                    >
+                      Load into editor
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
           </section>
         </aside>
       </div>
+
+      {/* Cell Inspector Dialog */}
+      <Dialog open={expandedCell !== null} onOpenChange={(open) => !open && setExpandedCell(null)}>
+        <DialogContent size="lg">
+          <DialogTitle className="font-mono text-base">{expandedCell?.title}</DialogTitle>
+          <pre className="max-h-80 overflow-auto rounded-md border border-border bg-[#fbfbf9] p-3.5 font-mono text-xs leading-relaxed">
+            {expandedCell?.content}
+          </pre>
+          <div className="flex justify-end gap-2">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => expandedCell && copyCellText(expandedCell.content)}
+            >
+              Copy
+            </Button>
+            <DialogClose render={<Button type="button" variant="outline" size="sm" />}>Close</DialogClose>
+          </div>
+        </DialogContent>
+      </Dialog>
     </section>
   );
+}
+
+function ResultCell({
+  column,
+  value,
+  onExpand,
+}: {
+  column: string;
+  value: unknown;
+  onExpand: (title: string, content: string) => void;
+}) {
+  if (value === null || value === undefined) {
+    return <span className="italic text-muted-foreground">NULL</span>;
+  }
+  if (value === "") {
+    return <span className="text-muted-foreground">&quot;&quot;</span>;
+  }
+  if (typeof value === "object") {
+    const pretty = JSON.stringify(value, null, 2);
+    const compact = JSON.stringify(value);
+    return (
+      <button
+        type="button"
+        onClick={() => onExpand(`Column "${column}" (JSON / Array)`, pretty)}
+        className="max-w-full truncate rounded bg-accent/60 px-1.5 py-0.2 text-left text-primary hover:bg-accent"
+      >
+        {compact}
+      </button>
+    );
+  }
+  const text = String(value);
+  if (text.length > 48) {
+    return (
+      <button
+        type="button"
+        onClick={() => onExpand(`Column "${column}"`, text)}
+        className="max-w-full truncate text-left underline decoration-dotted underline-offset-2"
+      >
+        {text.slice(0, 48)}…
+      </button>
+    );
+  }
+  return <span className="whitespace-nowrap">{text}</span>;
 }

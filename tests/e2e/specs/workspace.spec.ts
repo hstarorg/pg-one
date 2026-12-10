@@ -76,15 +76,17 @@ test("register real PostgreSQL server, update settings, browse object tree, quer
   await page.getByRole("tab", { name: "Data preview" }).click();
   await expect(page.getByText("lin.mei@acme.io")).toBeVisible();
 
-  // 4. Carry preview query into read-only SQL workbench, then block DML and carry into Ticket
+  // 4. Carry preview query into live read-only SQL workbench, verify query history, block DML, and carry into Ticket
   await page.getByRole("button", { name: "Open in SQL workbench" }).click();
   await expect(page).toHaveURL(/\/sql$/);
   await page.getByRole("button", { name: "Run read-only query" }).click();
   await expect(page.getByText("lin.mei@acme.io")).toBeVisible();
+  await expect(page.getByText(`role: ${queryUser}`)).toBeVisible();
 
   await page.getByLabel("SQL query editor").fill("UPDATE public.orders SET status = 'paid' WHERE id = 90043;");
   await page.getByRole("button", { name: "Run read-only query" }).click();
   await expect(page.getByText(/blocked in read-only workbench/)).toBeVisible();
+  await expect(page.getByText("rejected", { exact: true }).first()).toBeVisible();
 
   await page.getByRole("button", { name: "Carry into new Ticket" }).click();
   await expect(page).toHaveURL(/\/tickets\/new$/);

@@ -45,7 +45,8 @@ func TestAdministratorLifecycle(t *testing.T) {
 	if state := session(send("GET", "/api/v1/session", "", nil, 200)); state.Initialized {
 		t.Fatal("new installation is marked as initialized")
 	}
-	setup := `{"username":"admin","password":"initial-test-password"}`
+	send("POST", "/api/v1/setup", `{"username":"admin","password":"short77"}`, nil, http.StatusBadRequest)
+	setup := `{"username":"admin","password":"pass8chr"}`
 	foreignSetup := httptest.NewRequest("POST", "/api/v1/setup", strings.NewReader(setup))
 	foreignSetup.Header.Set("Content-Type", "application/json")
 	foreignSetup.Header.Set("Origin", "https://another.example")
@@ -67,8 +68,8 @@ func TestAdministratorLifecycle(t *testing.T) {
 		}
 		return cookies[0]
 	}
-	cookie := login("initial-test-password")
-	secondCookie := login("initial-test-password")
+	cookie := login("pass8chr")
+	secondCookie := login("pass8chr")
 	reloaded := session(send("GET", "/api/v1/session", "", cookie, 200))
 	if !reloaded.Authenticated || reloaded.Username != "admin" {
 		t.Fatal("session was not restored on page reload")
@@ -93,13 +94,13 @@ func TestAdministratorLifecycle(t *testing.T) {
 	}
 
 	send("PUT", "/api/v1/account/password",
-		`{"currentPassword":"initial-test-password","newPassword":"changed-test-password"}`, cookie, 204)
+		`{"currentPassword":"pass8chr","newPassword":"new8pass"}`, cookie, 204)
 	for _, oldCookie := range []*http.Cookie{cookie, secondCookie} {
 		if state := session(send("GET", "/api/v1/session", "", oldCookie, 200)); state.Authenticated || !state.Initialized {
 			t.Fatal("password change did not revoke an existing session")
 		}
 	}
-	cookie = login("changed-test-password")
+	cookie = login("new8pass")
 	send("DELETE", "/api/v1/session", "", cookie, 204)
 	if state := session(send("GET", "/api/v1/session", "", cookie, 200)); state.Authenticated {
 		t.Fatal("logout did not revoke the session")

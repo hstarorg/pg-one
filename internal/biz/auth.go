@@ -181,8 +181,8 @@ type FieldError struct {
 func (e *FieldError) Error() string { return e.Message }
 
 func validatePassword(password string) error {
-	if utf8.RuneCountInString(password) < 12 || len(password) > 1024 {
-		return &FieldError{Field: "password", Message: "Use at least 12 characters and at most 1,024 bytes."}
+	if utf8.RuneCountInString(password) < 8 || len(password) > 1024 {
+		return &FieldError{Field: "password", Message: "Use at least 8 characters and at most 1,024 bytes."}
 	}
 	return nil
 }

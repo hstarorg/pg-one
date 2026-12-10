@@ -59,16 +59,23 @@ func TestSqlWorkbenchQueriesCancelAndHistoryIntegration(t *testing.T) {
 
 	queriesPath := fmt.Sprintf("/api/v1/servers/%s/databases/%s/queries", srv.ID, maintDBID)
 
-	// Without query role configured, valid SELECT returns 409 query_role_required
+	// Without dedicated query role configured, valid SELECT runs seamlessly via AdminConn inside a strict READ ONLY transaction!
 	resp, body = ts.RequestJSON(http.MethodPost, queriesPath, map[string]any{
-		"queryId": "qry_no_role",
-		"sql":     "SELECT 1;",
+		"queryId": "qry_admin_readonly_fallback",
+		"sql":     "SELECT current_user::text, current_setting('transaction_read_only') AS ro;",
 	}, cookie)
-	if resp.StatusCode != http.StatusConflict {
-		t.Fatalf("expected 409 query_role_required, got %d: %s", resp.StatusCode, string(body))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 admin READ ONLY fallback, got %d: %s", resp.StatusCode, string(body))
+	}
+	var adminFallbackRes biz.QueryResponse
+	if err := json.Unmarshal(body, &adminFallbackRes); err != nil {
+		t.Fatal(err)
+	}
+	if adminFallbackRes.Status != "succeeded" || adminFallbackRes.ExecutedRole != pg.AdminUser || len(adminFallbackRes.Rows) != 1 || adminFallbackRes.Rows[0][1] != "on" {
+		t.Fatalf("unexpected admin READ ONLY fallback result: %+v", adminFallbackRes)
 	}
 
-	// Enable dedicated read-only query role via PATCH /servers/:id
+	// Enable dedicated read-only query role via PATCH /servers/:id and verify subsequent queries switch to QueryUser
 	resp, body = ts.RequestJSON(http.MethodPatch, "/api/v1/servers/"+srv.ID, map[string]any{
 		"queryConnectionEnabled": true,
 		"queryUsername":          pg.QueryUser,
@@ -76,6 +83,35 @@ func TestSqlWorkbenchQueriesCancelAndHistoryIntegration(t *testing.T) {
 	}, cookie)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("enable query role = %d: %s", resp.StatusCode, string(body))
+	}
+
+	// Verify explicit mode="admin_ro" vs mode="query_role" when BOTH admin and dedicated query role are configured!
+	resp, body = ts.RequestJSON(http.MethodPost, queriesPath, map[string]any{
+		"queryId": "qry_mode_admin_ro",
+		"mode":    "admin_ro",
+		"sql":     "SELECT current_user::text, current_setting('transaction_read_only');",
+	}, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("mode=admin_ro status = %d: %s", resp.StatusCode, string(body))
+	}
+	var modeAdminRes biz.QueryResponse
+	_ = json.Unmarshal(body, &modeAdminRes)
+	if modeAdminRes.ExecutedRole != pg.AdminUser || modeAdminRes.Rows[0][1] != "on" {
+		t.Fatalf("mode=admin_ro expected role=%s ro=on, got %+v", pg.AdminUser, modeAdminRes)
+	}
+
+	resp, body = ts.RequestJSON(http.MethodPost, queriesPath, map[string]any{
+		"queryId": "qry_mode_query_role",
+		"mode":    "query_role",
+		"sql":     "SELECT current_user::text, current_setting('transaction_read_only');",
+	}, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("mode=query_role status = %d: %s", resp.StatusCode, string(body))
+	}
+	var modeQueryRes biz.QueryResponse
+	_ = json.Unmarshal(body, &modeQueryRes)
+	if modeQueryRes.ExecutedRole != pg.QueryUser || modeQueryRes.Rows[0][1] != "on" {
+		t.Fatalf("mode=query_role expected role=%s ro=on, got %+v", pg.QueryUser, modeQueryRes)
 	}
 
 	// 2. Credential-bearing SQL is refused with 400 and NEVER persisted into query_history

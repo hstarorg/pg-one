@@ -353,15 +353,21 @@ export function ServerSettingsPage({
             </div>
           </div>
 
-          <div className="grid gap-3">
+          <div className="grid gap-2">
             <Label htmlFor="set-query-toggle" className="cursor-pointer">
               <Checkbox
                 id="set-query-toggle"
                 checked={queryEnabled}
                 onCheckedChange={(c) => setQueryEnabled(Boolean(c))}
               />
-              Use separate read-only query connection role
+              Use separate read-only query connection role (optional)
             </Label>
+            {!queryEnabled && (
+              <p className="pl-6 text-xs text-muted-foreground">
+                When unchecked, SQL workbench and table previews use <code className="font-mono">{adminUsername || server.adminUsername}</code>{" "}
+                inside a strict <code className="font-mono">SET TRANSACTION READ ONLY</code> session.
+              </p>
+            )}
 
             {queryEnabled && (
               <div className="grid gap-3 sm:grid-cols-2">

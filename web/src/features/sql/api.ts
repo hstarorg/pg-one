@@ -41,10 +41,12 @@ export interface QueryHistoryItem {
   createdAt: string;
 }
 
+export type QuerySessionMode = "admin_ro" | "query_role";
+
 export function runReadOnlyQuery(
   serverId: string,
   databaseId: string,
-  input: { queryId: string; sql: string },
+  input: { queryId: string; sql: string; mode?: QuerySessionMode },
   signal?: AbortSignal,
 ) {
   return request<RunQueryResponse>(

@@ -144,13 +144,13 @@ export function ServerHomePage({
           }
         />
         <HealthCard
-          title="Read-only query pool"
-          badge={server.queryConnectionEnabled && server.queryUsername ? "Isolated" : "Admin fallback"}
-          variant={server.queryConnectionEnabled && server.queryUsername ? "ok" : "warn"}
+          title="Read-only query mode"
+          badge={server.queryConnectionEnabled && server.queryUsername ? "Dedicated role" : "READ ONLY tx"}
+          variant="ok"
           detail={
             server.queryConnectionEnabled && server.queryUsername
               ? `SQL & previews isolated as "${server.queryUsername}"`
-              : "Configure a dedicated query role in Settings"
+              : `Enforces READ ONLY tx via "${server.adminUsername}"`
           }
         />
         <HealthCard
@@ -344,9 +344,11 @@ export function ServerHomePage({
                 <dd className="mt-0.5 font-mono font-medium">{server.adminUsername}</dd>
               </div>
               <div>
-                <dt className="text-muted-foreground">Query role</dt>
+                <dt className="text-muted-foreground">Query session</dt>
                 <dd className="mt-0.5 font-mono font-medium">
-                  {server.queryConnectionEnabled && server.queryUsername ? server.queryUsername : "Not configured"}
+                  {server.queryConnectionEnabled && server.queryUsername
+                    ? server.queryUsername
+                    : `${server.adminUsername} (READ ONLY)`}
                 </dd>
               </div>
               {probe?.systemIdentifier && (

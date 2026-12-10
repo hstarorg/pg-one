@@ -27,6 +27,7 @@ type PostgresQueryRunner interface {
 type RunQueryRequest struct {
 	QueryID string `json:"queryId,omitempty"`
 	SQL     string `json:"sql"`
+	Mode    string `json:"mode,omitempty"` // "admin_ro" | "query_role" (empty defaults to query_role when configured, else admin_ro; frontend explicitly sends "admin_ro" as recommended default)
 }
 
 type QueryResponse struct {
@@ -122,9 +123,32 @@ func (q *Queries) Execute(
 		}
 	}
 
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode != "" && mode != "admin_ro" && mode != "query_role" {
+		return QueryResponse{}, &FieldError{
+			Field:   "mode",
+			Message: "Query session mode must be either 'admin_ro' or 'query_role'.",
+		}
+	}
+
+	hasDedicatedQueryRole := srv.QueryConn != nil && strings.TrimSpace(srv.QueryConn.Username) != ""
+	useDedicatedQueryRole := false
+	switch mode {
+	case "query_role":
+		if !hasDedicatedQueryRole {
+			return QueryResponse{}, ErrQueryRoleRequired
+		}
+		useDedicatedQueryRole = true
+	case "admin_ro":
+		useDedicatedQueryRole = false
+	default:
+		// Backwards-compatible default when Mode is omitted
+		useDedicatedQueryRole = hasDedicatedQueryRole
+	}
+
 	startedAt := time.Now().UTC()
-	roleName := ""
-	if srv.QueryConn != nil {
+	roleName := srv.AdminConn.Username
+	if useDedicatedQueryRole {
 		roleName = srv.QueryConn.Username
 	}
 	snapshotBytes, _ := json.Marshal(map[string]any{
@@ -170,23 +194,36 @@ func (q *Queries) Execute(
 		}, nil
 	}
 
-	// 2. Enforce dedicated read-only query role on Server
-	if srv.QueryConn == nil || strings.TrimSpace(srv.QueryConn.Username) == "" {
-		return QueryResponse{}, ErrQueryRoleRequired
-	}
-
-	queryPass, err := q.box.Open(srv.QueryConn.CredentialCiphertext, srv.ID+":query")
-	if err != nil {
-		return QueryResponse{}, err
-	}
-	ep := postgres.Endpoint{
-		Host:     srv.Host,
-		Port:     srv.Port,
-		Database: dbRef.Name,
-		TLSMode:  srv.TLSMode,
-		CARef:    srv.CARef,
-		Username: srv.QueryConn.Username,
-		Password: queryPass,
+	// 2. Resolve read-only query endpoint based on selected session mode ("admin_ro" vs "query_role")
+	var ep postgres.Endpoint
+	if useDedicatedQueryRole {
+		queryPass, err := q.box.Open(srv.QueryConn.CredentialCiphertext, srv.ID+":query")
+		if err != nil {
+			return QueryResponse{}, err
+		}
+		ep = postgres.Endpoint{
+			Host:     srv.Host,
+			Port:     srv.Port,
+			Database: dbRef.Name,
+			TLSMode:  srv.TLSMode,
+			CARef:    srv.CARef,
+			Username: srv.QueryConn.Username,
+			Password: queryPass,
+		}
+	} else {
+		adminPass, err := q.box.Open(srv.AdminConn.CredentialCiphertext, srv.ID+":admin")
+		if err != nil {
+			return QueryResponse{}, err
+		}
+		ep = postgres.Endpoint{
+			Host:     srv.Host,
+			Port:     srv.Port,
+			Database: dbRef.Name,
+			TLSMode:  srv.TLSMode,
+			CARef:    srv.CARef,
+			Username: srv.AdminConn.Username,
+			Password: adminPass,
+		}
 	}
 
 	// 3. Register running query for explicit cancellation

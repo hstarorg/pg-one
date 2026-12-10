@@ -9,8 +9,6 @@ test("register real PostgreSQL server, update settings, browse object tree, quer
   const pgDb = process.env.PGONE_TEST_PG_DATABASE ?? "postgres";
   const adminUser = process.env.PGONE_TEST_PG_ADMIN_USER ?? "pgone_admin";
   const adminPass = process.env.PGONE_TEST_PG_ADMIN_PASSWORD ?? "admin-secret-123";
-  const queryUser = process.env.PGONE_TEST_PG_QUERY_USER ?? "pgone_reader";
-  const queryPass = process.env.PGONE_TEST_PG_QUERY_PASSWORD ?? "reader-secret-123";
 
   // Bootstrap administrator
   await page.goto(appURL);
@@ -29,8 +27,6 @@ test("register real PostgreSQL server, update settings, browse object tree, quer
   await page.getByLabel("Maintenance database").fill(pgDb);
   await page.getByLabel("Admin role").fill(adminUser);
   await page.locator("#admin-password").fill(adminPass);
-  await page.getByLabel("Query role").fill(queryUser);
-  await page.locator("#query-password").fill(queryPass);
 
   await page.getByRole("button", { name: "Test connection" }).click();
   await expect(page.getByText("Verified", { exact: true })).toBeVisible();
@@ -93,7 +89,7 @@ test("register real PostgreSQL server, update settings, browse object tree, quer
   await expect(page).toHaveURL(/\/sql$/);
   await page.getByRole("button", { name: "Run read-only query" }).click();
   await expect(page.getByText("lin.mei@acme.io")).toBeVisible();
-  await expect(page.getByText(`role: ${queryUser}`)).toBeVisible();
+  await expect(page.getByText(`role: ${adminUser}`)).toBeVisible();
 
   await page.getByLabel("SQL query editor").fill("UPDATE public.customers SET plan = 'pro' WHERE email = 'lin.mei@acme.io';");
   await page.getByRole("button", { name: "Run read-only query" }).click();

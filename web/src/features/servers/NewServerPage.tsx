@@ -34,7 +34,7 @@ export function NewServerPage({ onCreated }: { onCreated: (server: ManagedServer
   const [adminUsername, setAdminUsername] = useState("pgone_admin");
   const [adminPassword, setAdminPassword] = useState("");
 
-  const [queryConnectionEnabled, setQueryConnectionEnabled] = useState(true);
+  const [queryConnectionEnabled, setQueryConnectionEnabled] = useState(false);
   const [queryUsername, setQueryUsername] = useState("pgone_reader");
   const [queryPassword, setQueryPassword] = useState("");
 
@@ -356,9 +356,10 @@ export function NewServerPage({ onCreated }: { onCreated: (server: ManagedServer
           <fieldset className="grid gap-4 border-0 p-0 m-0">
             <div className="flex items-start justify-between gap-3">
               <div>
-                <legend className="text-base font-semibold">Read-only query connection</legend>
+                <legend className="text-base font-semibold">Separate read-only query role (optional)</legend>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  Isolated low-privilege role used exclusively for the SQL workbench and table data preview.
+                  Optional low-privilege role for SQL workbench and previews. Leave off to use the admin connection in
+                  strict <code className="font-mono">READ ONLY</code> transaction mode.
                 </p>
               </div>
               <Label htmlFor="configure-query-now" className="cursor-pointer">
@@ -367,7 +368,7 @@ export function NewServerPage({ onCreated }: { onCreated: (server: ManagedServer
                   checked={queryConnectionEnabled}
                   onCheckedChange={(checked) => setQueryConnectionEnabled(Boolean(checked))}
                 />
-                Configure now
+                Enable dedicated query role
               </Label>
             </div>
 
@@ -400,8 +401,9 @@ export function NewServerPage({ onCreated }: { onCreated: (server: ManagedServer
               </div>
             ) : (
               <div className="rounded-md border border-border bg-muted/50 px-3.5 py-2.5 text-xs text-muted-foreground">
-                Skipped for now. Catalog metadata will load via the admin connection; SQL workbench and table data
-                preview will stay disabled until a query role is added in Server Settings.
+                Default mode: SQL workbench and table data previews will run via{" "}
+                <code className="font-mono">{adminUsername || "admin"}</code> inside an enforced{" "}
+                <code className="font-mono">SET TRANSACTION READ ONLY</code> transaction with static SQL guard checks.
               </div>
             )}
           </fieldset>

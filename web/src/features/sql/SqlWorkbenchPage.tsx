@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate } from "react-router";
+import { useNavigate } from "react-router";
 import { errorMessage } from "@/shared/api/client";
 import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
@@ -16,6 +16,7 @@ import {
   runReadOnlyQuery,
   type QueryColumn,
   type QueryErrorDetail,
+  type QuerySessionMode,
 } from "./api";
 
 interface SqlTabResult {
@@ -83,6 +84,12 @@ export function SqlWorkbenchPage({ server }: { server: ManagedServer }) {
     queryId: string;
     abort: AbortController;
   } | null>(null);
+  const hasDedicatedQueryRole = Boolean(server.queryConnectionEnabled && server.queryUsername);
+  // Recommended default: Admin + SET TRANSACTION READ ONLY (works across all isolated DBs/schemas without extra CONNECT/SELECT grants)
+  const [sessionMode, setSessionMode] = useState<QuerySessionMode>("admin_ro");
+  const effectiveSessionMode: QuerySessionMode =
+    sessionMode === "query_role" && hasDedicatedQueryRole ? "query_role" : "admin_ro";
+
   const [historyDbFilter, setHistoryDbFilter] = useState<string>("__all__");
   const [expandedCell, setExpandedCell] = useState<{ title: string; content: string } | null>(null);
   const [copiedNotice, setCopiedNotice] = useState("");
@@ -285,7 +292,7 @@ export function SqlWorkbenchPage({ server }: { server: ManagedServer }) {
       const res = await runReadOnlyQuery(
         targetServerId,
         targetDbId,
-        { queryId, sql: sqlToRun },
+        { queryId, sql: sqlToRun, mode: effectiveSessionMode },
         abort.signal,
       );
 
@@ -387,26 +394,39 @@ export function SqlWorkbenchPage({ server }: { server: ManagedServer }) {
         </div>
 
         <div className="flex items-center gap-2 text-xs">
-          <span className="text-muted-foreground">Query role:</span>
-          {server.queryConnectionEnabled && server.queryUsername ? (
-            <Badge variant="ok">{server.queryUsername}</Badge>
+          <span className="text-muted-foreground">Query session:</span>
+          {hasDedicatedQueryRole ? (
+            <Select
+              value={effectiveSessionMode}
+              onValueChange={(v) => {
+                if (v) setSessionMode(v as QuerySessionMode);
+              }}
+            >
+              <SelectTrigger className="h-8 w-72 bg-card font-mono text-xs" aria-label="Query session mode">
+                <SelectValue>
+                  {(v: QuerySessionMode | null) =>
+                    v === "query_role"
+                      ? `${server.queryUsername} · Dedicated query role`
+                      : `${server.adminUsername} · READ ONLY tx (Recommended)`
+                  }
+                </SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="admin_ro">
+                  <span className="font-mono font-semibold">{server.adminUsername}</span>
+                  <span className="ml-2 text-xs text-muted-foreground">READ ONLY tx (Recommended)</span>
+                </SelectItem>
+                <SelectItem value="query_role">
+                  <span className="font-mono font-semibold">{server.queryUsername}</span>
+                  <span className="ml-2 text-xs text-muted-foreground">Dedicated query role</span>
+                </SelectItem>
+              </SelectContent>
+            </Select>
           ) : (
-            <Badge variant="warn">
-              <Link to={`${base}/settings`}>Unconfigured (configure in Settings)</Link>
-            </Badge>
+            <Badge variant="ok">{server.adminUsername} · READ ONLY tx</Badge>
           )}
         </div>
       </div>
-
-      {!server.queryConnectionEnabled && (
-        <div className="mb-5 rounded-md border border-[#d9c99e] bg-[#fdf9ec] px-4 py-3 text-xs text-[#6e5314]">
-          SQL workbench requires a dedicated low-privilege read-only query role. Configure one in{" "}
-          <Link to={`${base}/settings`} className="font-semibold underline">
-            Server Settings
-          </Link>{" "}
-          to execute ad-hoc <code className="font-mono">SELECT</code> queries safely.
-        </div>
-      )}
 
       <div className="grid items-start gap-5 lg:grid-cols-[1fr_310px]">
         {/* Editor & Results Pane */}

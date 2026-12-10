@@ -10,7 +10,9 @@ import (
 
 	"github.com/hstarorg/pg-one/internal/biz"
 	"github.com/hstarorg/pg-one/internal/data"
+	"github.com/hstarorg/pg-one/internal/data/postgres"
 	"github.com/hstarorg/pg-one/internal/httpapi"
+	"github.com/hstarorg/pg-one/internal/infra/secretbox"
 	"github.com/hstarorg/pg-one/web"
 )
 
@@ -21,8 +23,14 @@ func run(ctx context.Context, cfg config) error {
 	}
 	defer db.Close()
 
+	box, err := secretbox.New(cfg.secretKey)
+	if err != nil {
+		return err
+	}
+
 	auth := biz.NewAuth(data.NewAuthStore(db))
-	api := httpapi.New(auth, db.PingContext, web.Assets(), cfg.publicOrigin)
+	servers := biz.NewServers(data.NewServerStore(db), postgres.NewProber(), box)
+	api := httpapi.New(auth, servers, db.PingContext, web.Assets(), cfg.publicOrigin)
 	server := &http.Server{
 		Handler: api, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
 		WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,

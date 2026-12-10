@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { useNavigate } from "react-router";
+import { errorMessage } from "@/shared/api/client";
 import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
 import { Checkbox } from "@/shared/ui/checkbox";
@@ -9,20 +10,21 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import {
   TLS_MODES,
   formatServerAddress,
-  type MockServer,
-  type ServerDetails,
+  retireServerConnection,
+  updateServerConfig,
+  type ManagedServer,
   type TlsMode,
-} from "../servers/mockServers";
+} from "../servers/api";
 import { useMockWorkspace } from "../workspace/mockWorkspace";
 
 export function ServerSettingsPage({
   server,
-  onUpdate,
-  onRetire,
+  onUpdated,
+  onRetired,
 }: {
-  server: MockServer;
-  onUpdate: (id: string, patch: Partial<ServerDetails>) => void;
-  onRetire: (id: string) => void;
+  server: ManagedServer;
+  onUpdated: (server: ManagedServer) => void;
+  onRetired: (id: string) => void;
 }) {
   const navigate = useNavigate();
   const { getWorkspace, recordAudit } = useMockWorkspace();
@@ -30,50 +32,77 @@ export function ServerSettingsPage({
 
   const [displayName, setDisplayName] = useState(server.name);
   const [tlsMode, setTlsMode] = useState<TlsMode>(server.tlsMode);
+  const [caCertRef, setCaCertRef] = useState(server.caCertRef ?? "");
   const [adminUsername, setAdminUsername] = useState(server.adminUsername);
   const [newAdminPassword, setNewAdminPassword] = useState("");
   const [queryEnabled, setQueryEnabled] = useState(server.queryConnectionEnabled);
   const [queryUsername, setQueryUsername] = useState(server.queryUsername ?? "pgone_reader");
   const [newQueryPassword, setNewQueryPassword] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [retiring, setRetiring] = useState(false);
   const [savedNotice, setSavedNotice] = useState("");
+  const [errorNotice, setErrorNotice] = useState("");
   const [confirmRetire, setConfirmRetire] = useState(false);
 
-  function handleSave(e: FormEvent) {
+  const needsCa = tlsMode === "verify-ca" || tlsMode === "verify-full";
+
+  async function handleSave(e: FormEvent) {
     e.preventDefault();
     if (!displayName.trim()) return;
+    setErrorNotice("");
+    setSavedNotice("");
+    setSaving(true);
 
-    onUpdate(server.id, {
-      name: displayName.trim(),
-      tlsMode,
-      adminUsername: adminUsername.trim() || server.adminUsername,
-      queryConnectionEnabled: queryEnabled,
-      queryUsername: queryEnabled ? queryUsername.trim() : undefined,
-      hasQueryPassword: queryEnabled ? true : undefined,
-    });
+    try {
+      const updated = await updateServerConfig(server.id, {
+        name: displayName.trim(),
+        tlsMode,
+        caCertRef: needsCa ? caCertRef.trim() : "",
+        adminUsername: adminUsername.trim() || server.adminUsername,
+        adminPassword: newAdminPassword || undefined,
+        queryConnectionEnabled: queryEnabled,
+        queryUsername: queryEnabled ? queryUsername.trim() : undefined,
+        queryPassword: queryEnabled && newQueryPassword ? newQueryPassword : undefined,
+      });
 
-    const rotatedParts = [
-      newAdminPassword ? `admin (${adminUsername})` : null,
-      queryEnabled && newQueryPassword ? `query (${queryUsername})` : null,
-    ].filter(Boolean);
+      onUpdated(updated);
 
-    recordAudit(
-      server,
-      "server.settings.updated",
-      displayName.trim(),
-      rotatedParts.length > 0
-        ? `Updated settings and rotated credentials for ${rotatedParts.join(" & ")} (old pools closed)`
-        : `Updated display name / TLS / query pool settings`
-    );
+      const rotatedParts = [
+        newAdminPassword ? `admin (${updated.adminUsername})` : null,
+        queryEnabled && newQueryPassword ? `query (${updated.queryUsername})` : null,
+      ].filter(Boolean);
 
-    setNewAdminPassword("");
-    setNewQueryPassword("");
-    setSavedNotice("Settings saved and connection pool revision incremented.");
-    window.setTimeout(() => setSavedNotice(""), 3000);
+      recordAudit(
+        updated,
+        "server.settings.updated",
+        updated.name,
+        rotatedParts.length > 0
+          ? `Updated settings and rotated credentials for ${rotatedParts.join(" & ")} (old pools closed)`
+          : `Updated display name / TLS / query pool settings`
+      );
+
+      setNewAdminPassword("");
+      setNewQueryPassword("");
+      setSavedNotice("Settings saved and connection pool revision incremented.");
+      window.setTimeout(() => setSavedNotice(""), 3000);
+    } catch (cause) {
+      setErrorNotice(errorMessage(cause));
+    } finally {
+      setSaving(false);
+    }
   }
 
-  function handleRetire() {
-    onRetire(server.id);
-    navigate("/servers", { replace: true });
+  async function handleRetire() {
+    setErrorNotice("");
+    setRetiring(true);
+    try {
+      await retireServerConnection(server.id);
+      onRetired(server.id);
+      navigate("/servers", { replace: true });
+    } catch (cause) {
+      setErrorNotice(errorMessage(cause));
+      setRetiring(false);
+    }
   }
 
   return (
@@ -91,6 +120,15 @@ export function ServerSettingsPage({
       {savedNotice && (
         <div className="mb-5 rounded-md border border-[#a9d5ba] bg-[#edf8f1] px-4 py-3 text-xs font-medium text-[#1b6539]">
           {savedNotice}
+        </div>
+      )}
+
+      {errorNotice && (
+        <div
+          className="mb-5 rounded-r-md border-l-[3px] border-destructive bg-[#fcf0f1] px-4 py-3 text-xs text-[#812231]"
+          role="alert"
+        >
+          {errorNotice}
         </div>
       )}
 
@@ -130,6 +168,19 @@ export function ServerSettingsPage({
               </SelectContent>
             </Select>
           </div>
+
+          {needsCa && (
+            <div className="field">
+              <Label htmlFor="set-ca-ref">Root CA certificate reference</Label>
+              <Input
+                id="set-ca-ref"
+                value={caCertRef}
+                onChange={(e) => setCaCertRef(e.target.value)}
+                placeholder="/etc/pg-one/certs/root-ca.pem"
+                className="font-mono"
+              />
+            </div>
+          )}
 
           <hr className="border-0 border-t border-border" />
 
@@ -191,8 +242,8 @@ export function ServerSettingsPage({
           </div>
 
           <div className="flex justify-end border-t border-border pt-4">
-            <Button type="submit" className="min-h-10 px-5">
-              Save &amp; rotate pools
+            <Button type="submit" className="min-h-10 px-5" disabled={saving}>
+              {saving ? "Saving…" : "Save & rotate pools"}
             </Button>
           </div>
         </form>
@@ -241,10 +292,10 @@ export function ServerSettingsPage({
                 type="button"
                 variant="destructive"
                 size="sm"
-                disabled={!confirmRetire}
-                onClick={handleRetire}
+                disabled={!confirmRetire || retiring}
+                onClick={() => void handleRetire()}
               >
-                Retire server
+                {retiring ? "Retiring…" : "Retire server"}
               </Button>
             </div>
           </section>

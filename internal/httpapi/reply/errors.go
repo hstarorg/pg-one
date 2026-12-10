@@ -26,6 +26,7 @@ type errorBody struct {
 	Message     string            `json:"message"`
 	RequestID   string            `json:"requestId,omitempty"`
 	FieldErrors map[string]string `json:"fieldErrors,omitempty"`
+	Probe       any               `json:"probe,omitempty"`
 }
 
 func HandleError(c *echo.Context, err error) {
@@ -37,6 +38,7 @@ func HandleError(c *echo.Context, err error) {
 	body := errorBody{RequestID: c.Response().Header().Get("X-Request-ID")}
 	var apiErr *Error
 	var fieldErr *biz.FieldError
+	var probeErr *biz.ProbeFailureError
 
 	switch {
 	case errors.As(err, &apiErr):
@@ -44,6 +46,11 @@ func HandleError(c *echo.Context, err error) {
 	case errors.As(err, &fieldErr):
 		status, body.Code, body.Message = http.StatusBadRequest, "invalid_field", fieldErr.Message
 		body.FieldErrors = map[string]string{fieldErr.Field: fieldErr.Message}
+	case errors.As(err, &probeErr):
+		status, body.Code, body.Message = http.StatusUnprocessableEntity, "connection_failed", probeErr.Error()
+		body.Probe = probeErr.Probe
+	case errors.Is(err, biz.ErrServerNotFound):
+		status, body.Code, body.Message = http.StatusNotFound, "server_not_found", "The requested PostgreSQL server does not exist or has been retired."
 	case errors.Is(err, biz.ErrInitialized):
 		status, body.Code, body.Message = http.StatusConflict, "already_initialized", "The administrator account has already been set up."
 	case errors.Is(err, biz.ErrCredentials):

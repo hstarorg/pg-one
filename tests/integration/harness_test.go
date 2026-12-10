@@ -12,7 +12,9 @@ import (
 
 	"github.com/hstarorg/pg-one/internal/biz"
 	"github.com/hstarorg/pg-one/internal/data"
+	"github.com/hstarorg/pg-one/internal/data/postgres"
 	"github.com/hstarorg/pg-one/internal/httpapi"
+	"github.com/hstarorg/pg-one/internal/infra/secretbox"
 )
 
 type TestServer struct {
@@ -38,7 +40,17 @@ func NewTestServerWithDBPath(t *testing.T, dbPath, publicOrigin string, assets f
 	}
 	t.Cleanup(func() { _ = db.Close() })
 
+	key, err := secretbox.ParseOrLoadKey("", filepath.Dir(dbPath))
+	if err != nil {
+		t.Fatalf("load secret key: %v", err)
+	}
+	box, err := secretbox.New(key)
+	if err != nil {
+		t.Fatalf("new secretbox: %v", err)
+	}
+
 	auth := biz.NewAuth(data.NewAuthStore(db))
+	servers := biz.NewServers(data.NewServerStore(db), postgres.NewProber(), box)
 	ts := httptest.NewUnstartedServer(nil)
 	start := ts.Start
 	if useTLS {
@@ -49,9 +61,9 @@ func NewTestServerWithDBPath(t *testing.T, dbPath, publicOrigin string, assets f
 	if origin == "" {
 		start()
 		origin = ts.URL
-		ts.Config.Handler = httpapi.New(auth, db.PingContext, assets, origin)
+		ts.Config.Handler = httpapi.New(auth, servers, db.PingContext, assets, origin)
 	} else {
-		ts.Config.Handler = httpapi.New(auth, db.PingContext, assets, "")
+		ts.Config.Handler = httpapi.New(auth, servers, db.PingContext, assets, "")
 		start()
 	}
 	t.Cleanup(ts.Close)

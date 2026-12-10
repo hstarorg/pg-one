@@ -6,12 +6,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/hstarorg/pg-one/internal/infra/secretbox"
 )
 
 type config struct {
 	addr         string
 	databasePath string
 	publicOrigin string
+	secretKey    []byte
 }
 
 func readConfig() (config, error) {
@@ -31,8 +34,14 @@ func readConfig() (config, error) {
 			return config{}, errors.New("PGONE_PUBLIC_ORIGIN must be an HTTP or HTTPS origin")
 		}
 	}
+	secretKey, err := secretbox.ParseOrLoadKey(os.Getenv("PGONE_SECRET_KEY"), dataDir)
+	if err != nil {
+		return config{}, err
+	}
 	return config{
-		addr: addr, databasePath: filepath.Join(dataDir, "pg-one.sqlite"),
+		addr:         addr,
+		databasePath: filepath.Join(dataDir, "pg-one.sqlite"),
 		publicOrigin: publicOrigin,
+		secretKey:    secretKey,
 	}, nil
 }

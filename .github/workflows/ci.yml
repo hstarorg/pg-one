@@ -18,6 +18,20 @@ jobs:
     name: Backend Integration Tests & Coverage
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: pgone_admin
+          POSTGRES_PASSWORD: admin-secret-123
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U pgone_admin -d postgres"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -34,6 +48,14 @@ jobs:
           go build ./cmd/pg-one
 
       - name: Run unit & integration tests with coverage
+        env:
+          PGONE_TEST_PG_HOST: 127.0.0.1
+          PGONE_TEST_PG_PORT: "5432"
+          PGONE_TEST_PG_DATABASE: postgres
+          PGONE_TEST_PG_ADMIN_USER: pgone_admin
+          PGONE_TEST_PG_ADMIN_PASSWORD: admin-secret-123
+          PGONE_TEST_PG_QUERY_USER: pgone_reader
+          PGONE_TEST_PG_QUERY_PASSWORD: reader-secret-123
         run: |
           COV_DIR="${{ runner.temp }}/backend-coverage"
           mkdir -p "$COV_DIR"
@@ -76,6 +98,20 @@ jobs:
     name: Frontend Build & Full-Stack E2E
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: pgone_admin
+          POSTGRES_PASSWORD: admin-secret-123
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U pgone_admin -d postgres"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -109,9 +145,21 @@ jobs:
       - name: Install Playwright Chromium
         run: pnpm --dir tests/e2e exec playwright install --with-deps chromium
 
+      - name: Provision PostgreSQL read-only query role for E2E
+        run: |
+          PGPASSWORD=admin-secret-123 psql -h 127.0.0.1 -p 5432 -U pgone_admin -d postgres -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE pgone_reader LOGIN PASSWORD 'reader-secret-123';"
+
       - name: Run full-stack Playwright E2E tests
         env:
           PGONE_SKIP_WEB_BUILD: "1"
+          PGONE_TEST_PG_HOST: 127.0.0.1
+          PGONE_TEST_PG_PORT: "5432"
+          PGONE_TEST_PG_DATABASE: postgres
+          PGONE_TEST_PG_ADMIN_USER: pgone_admin
+          PGONE_TEST_PG_ADMIN_PASSWORD: admin-secret-123
+          PGONE_TEST_PG_QUERY_USER: pgone_reader
+          PGONE_TEST_PG_QUERY_PASSWORD: reader-secret-123
         run: make test-e2e
 
       - name: Upload Playwright failure artifacts

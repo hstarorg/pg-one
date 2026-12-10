@@ -1,9 +1,17 @@
 import { expect, test } from "../fixtures";
 
-test("register server, browse object tree, query SQL workbench, and rollout change ticket", async ({
+test("register real PostgreSQL server, update settings, browse object tree, query SQL workbench, rollout change ticket, and retire", async ({
   page,
   appURL,
 }) => {
+  const pgHost = process.env.PGONE_TEST_PG_HOST ?? "127.0.0.1";
+  const pgPort = process.env.PGONE_TEST_PG_PORT ?? "5432";
+  const pgDb = process.env.PGONE_TEST_PG_DATABASE ?? "postgres";
+  const adminUser = process.env.PGONE_TEST_PG_ADMIN_USER ?? "pgone_admin";
+  const adminPass = process.env.PGONE_TEST_PG_ADMIN_PASSWORD ?? "admin-secret-123";
+  const queryUser = process.env.PGONE_TEST_PG_QUERY_USER ?? "pgone_reader";
+  const queryPass = process.env.PGONE_TEST_PG_QUERY_PASSWORD ?? "reader-secret-123";
+
   // Bootstrap administrator
   await page.goto(appURL);
   await page.getByLabel("Username").fill("admin");
@@ -11,22 +19,42 @@ test("register server, browse object tree, query SQL workbench, and rollout chan
   await page.getByRole("button", { name: "Create account" }).click();
   await expect(page).toHaveURL(/\/servers$/);
 
-  // 1. Register a PostgreSQL server with connection verification
+  // 1. Register a real PostgreSQL server with live connection verification
   await page.getByRole("button", { name: "Add first server" }).click();
   await expect(page).toHaveURL(/\/servers\/new$/);
 
   await page.getByLabel("Display name").fill("Primary Cluster");
-  await page.getByLabel("Host").fill("pg-primary.internal");
-  await page.locator("#admin-password").fill("admin-secret");
-  await page.locator("#query-password").fill("reader-secret");
+  await page.getByLabel("Host").fill(pgHost);
+  await page.getByLabel("Port").fill(pgPort);
+  await page.getByLabel("Maintenance database").fill(pgDb);
+  await page.getByLabel("Admin role").fill(adminUser);
+  await page.locator("#admin-password").fill(adminPass);
+  await page.getByLabel("Query role").fill(queryUser);
+  await page.locator("#query-password").fill(queryPass);
+
   await page.getByRole("button", { name: "Test connection" }).click();
   await expect(page.getByText("Verified", { exact: true })).toBeVisible();
+  await expect(page.getByText(/PostgreSQL \d+/)).toBeVisible();
 
   await page.getByRole("button", { name: "Register server" }).click();
-  await expect(page).toHaveURL(/\/servers\/[0-9-]+$/);
+  await expect(page).toHaveURL(/\/servers\/srv_[0-9a-f]+$/);
   await expect(page.getByRole("heading", { name: "Primary Cluster" })).toBeVisible();
 
-  // 2. Multi-level Databases object tree -> Table structure & data preview
+  // Re-test stored encrypted connection on Overview page
+  await page.getByRole("button", { name: "Re-test connection" }).click();
+  await expect(page.getByText("Connected", { exact: true })).toBeVisible();
+
+  // 2. Update server display name via Server Settings API and verify persistence after reload
+  await page.getByRole("link", { name: "Settings", exact: true }).click();
+  await expect(page).toHaveURL(/\/settings$/);
+  await page.getByLabel("Display name").fill("Primary Production PG");
+  await page.getByRole("button", { name: "Save & rotate pools" }).click();
+  await expect(page.getByText(/Settings saved/)).toBeVisible();
+
+  await page.reload();
+  await expect(page.getByLabel("Display name")).toHaveValue("Primary Production PG");
+
+  // 3. Multi-level Databases object tree -> Table structure & data preview
   await page.getByRole("link", { name: "Databases", exact: true }).click();
   await expect(page).toHaveURL(/\/databases$/);
   await page.locator('[role="tree"]').getByRole("link", { name: /customers/ }).click();
@@ -35,7 +63,7 @@ test("register server, browse object tree, query SQL workbench, and rollout chan
   await page.getByRole("tab", { name: "Data preview" }).click();
   await expect(page.getByText("lin.mei@acme.io")).toBeVisible();
 
-  // 3. Carry preview query into read-only SQL workbench, then block DML and carry into Ticket
+  // 4. Carry preview query into read-only SQL workbench, then block DML and carry into Ticket
   await page.getByRole("button", { name: "Open in SQL workbench" }).click();
   await expect(page).toHaveURL(/\/sql$/);
   await page.getByRole("button", { name: "Run read-only query" }).click();
@@ -53,4 +81,11 @@ test("register server, browse object tree, query SQL workbench, and rollout chan
   await page.getByRole("button", { name: "Create & rollout now" }).click();
   await expect(page).toHaveURL(/\/tickets\/tkt_104$/);
   await expect(page.getByText("Committed")).toBeVisible();
+
+  // 5. Retire server connection and return to empty state
+  await page.getByRole("link", { name: "Settings", exact: true }).click();
+  await page.getByRole("checkbox", { name: "Confirm no active jobs are running" }).click();
+  await page.getByRole("button", { name: "Retire server" }).click();
+  await expect(page).toHaveURL(/\/servers$/);
+  await expect(page.getByRole("heading", { name: "No PostgreSQL servers registered yet" })).toBeVisible();
 });

@@ -1,8 +1,8 @@
 import { Link } from "react-router";
 import { Button } from "@/shared/ui/button";
-import { formatServerAddress, serverPath, type MockServer } from "./mockServers";
+import { formatServerAddress, serverPath, type ManagedServer } from "./api";
 
-export function ServersPage({ servers, currentServerId }: { servers: MockServer[]; currentServerId?: string }) {
+export function ServersPage({ servers, currentServerId }: { servers: ManagedServer[]; currentServerId?: string }) {
   return (
     <section className="mx-auto w-full max-w-5xl" aria-labelledby="servers-heading">
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3">

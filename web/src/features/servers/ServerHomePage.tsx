@@ -1,21 +1,33 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router";
+import { errorMessage } from "@/shared/api/client";
 import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
 import { useMockWorkspace } from "../workspace/mockWorkspace";
 import {
   formatServerAddress,
   serverPath,
-  simulateConnectionProbe,
-  type MockServer,
+  testServerConnection,
+  type ManagedServer,
   type ProbeDiagnostic,
-} from "./mockServers";
+} from "./api";
 
-export function ServerHomePage({ server }: { server: MockServer }) {
+export function ServerHomePage({
+  server,
+  onServerUpdated,
+}: {
+  server: ManagedServer;
+  onServerUpdated?: (server: ManagedServer) => void;
+}) {
   const { getWorkspace } = useMockWorkspace();
   const ws = getWorkspace(server);
   const [liveProbe, setLiveProbe] = useState<ProbeDiagnostic | undefined>(server.probe);
   const [reprobing, setReprobing] = useState(false);
+  const [probeError, setProbeError] = useState("");
+
+  useEffect(() => {
+    setLiveProbe(server.probe);
+  }, [server.id, server.probe]);
 
   const probe = liveProbe ?? server.probe;
   const base = serverPath(server.id);
@@ -25,24 +37,28 @@ export function ServerHomePage({ server }: { server: MockServer }) {
   const recentTickets = ws.tickets.slice(0, 3);
   const failedTickets = ws.tickets.filter((t) => t.status === "failed");
 
-  function handleReprobe() {
+  async function handleReprobe() {
     setReprobing(true);
-    window.setTimeout(() => {
-      const updated = simulateConnectionProbe({
+    setProbeError("");
+    try {
+      const updated = await testServerConnection({
+        serverId: server.id,
         host: server.host,
         port: server.port,
         maintenanceDatabase: server.maintenanceDatabase,
         tlsMode: server.tlsMode,
         caCertRef: server.caCertRef,
         adminUsername: server.adminUsername,
-        adminPassword: "saved-encrypted-credential",
         queryConnectionEnabled: server.queryConnectionEnabled,
         queryUsername: server.queryUsername,
-        queryPassword: server.queryConnectionEnabled ? "saved-encrypted-credential" : undefined,
       });
       setLiveProbe(updated);
+      onServerUpdated?.({ ...server, probe: updated });
+    } catch (cause) {
+      setProbeError(errorMessage(cause));
+    } finally {
       setReprobing(false);
-    }, 220);
+    }
   }
 
   return (
@@ -54,7 +70,9 @@ export function ServerHomePage({ server }: { server: MockServer }) {
             <h1 id="server-heading" className="text-3xl font-bold tracking-tight wrap-anywhere">
               {server.name}
             </h1>
-            <Badge variant="ok">Connected</Badge>
+            <Badge variant={probe?.overall === "error" ? "error" : "ok"}>
+              {probe?.overall === "error" ? "Degraded" : "Connected"}
+            </Badge>
             {probe?.pgVersion && <Badge variant="mono">{probe.pgVersion}</Badge>}
           </div>
           <p className="mt-1.5 font-mono text-sm text-muted-foreground wrap-anywhere">
@@ -64,7 +82,13 @@ export function ServerHomePage({ server }: { server: MockServer }) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button type="button" variant="outline" className="min-h-9" onClick={handleReprobe} disabled={reprobing}>
+          <Button
+            type="button"
+            variant="outline"
+            className="min-h-9"
+            onClick={() => void handleReprobe()}
+            disabled={reprobing}
+          >
             {reprobing ? "Probing…" : "Re-test connection"}
           </Button>
           <Button render={<Link to={`${base}/sql`} />} variant="outline" className="min-h-9">
@@ -76,12 +100,21 @@ export function ServerHomePage({ server }: { server: MockServer }) {
         </div>
       </div>
 
+      {(probeError || (probe?.overall === "error" && probe.errorMessage)) && (
+        <div
+          className="mb-5 rounded-r-md border-l-[3px] border-destructive bg-[#fcf0f1] px-4 py-3 text-xs text-[#812231]"
+          role="alert"
+        >
+          {probeError || probe?.errorMessage}
+        </div>
+      )}
+
       {/* Independent Health Strip: Connection / Query Isolation / WAL & Backup Repo */}
       <div className="mb-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <HealthCard
           title="Database connection"
-          badge="Healthy"
-          variant="ok"
+          badge={probe?.overall === "error" ? "Check required" : "Healthy"}
+          variant={probe?.overall === "error" ? "warn" : "ok"}
           detail={
             probe
               ? `${probe.latencyMs} ms round-trip · admin="${server.adminUsername}"`

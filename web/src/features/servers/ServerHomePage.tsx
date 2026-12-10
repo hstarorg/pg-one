@@ -5,6 +5,7 @@ import { errorMessage } from "@/shared/api/client";
 import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
 import { listServerDatabases } from "../catalog/api";
+import { listServerTickets } from "../tickets/api";
 import { useMockWorkspace } from "../workspace/mockWorkspace";
 import {
   formatServerAddress,
@@ -45,10 +46,18 @@ export function ServerHomePage({
     queryFn: ({ signal }) => listServerAuditEvents(server.id, 6, signal),
     staleTime: 5_000,
   });
+  const ticketsQuery = useQuery({
+    queryKey: ["tickets", server.id, "recent"] as const,
+    queryFn: ({ signal }) => listServerTickets(server.id, { limit: 10 }, signal),
+    staleTime: 5_000,
+  });
   const userDatabases = (dbsQuery.data?.databases ?? []).filter((d) => !d.isTemplate);
   const latestBackup = ws.backupSets[0];
-  const recentTickets = ws.tickets.slice(0, 3);
-  const failedTickets = ws.tickets.filter((t) => t.status === "failed");
+  const allRecentTickets = ticketsQuery.data ?? [];
+  const recentTickets = allRecentTickets.slice(0, 4);
+  const failedTickets = allRecentTickets.filter(
+    (t) => t.status === "failed" || t.status === "needs_reconciliation",
+  );
 
   async function handleReprobe() {
     setReprobing(true);
@@ -107,7 +116,7 @@ export function ServerHomePage({
           <Button render={<Link to={`${base}/sql`} />} variant="outline" className="min-h-9">
             Open SQL workbench
           </Button>
-          <Button render={<Link to={`${base}/tickets`} />} className="min-h-9">
+          <Button render={<Link to={`${base}/tickets/new`} />} className="min-h-9">
             New change ticket
           </Button>
         </div>
@@ -223,30 +232,41 @@ export function ServerHomePage({
               </Button>
             </div>
             <ul className="divide-y divide-border">
-              {recentTickets.map((ticket) => (
-                <li key={ticket.id}>
-                  <Link
-                    to={`${base}/tickets/${ticket.id}`}
-                    className="flex items-start justify-between gap-3 px-5 py-3.5 hover:bg-accent/60"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono text-xs text-muted-foreground">#{ticket.number}</span>
-                        <Badge variant="mono">{ticket.kind}</Badge>
-                        <span className="font-medium text-sm truncate">{ticket.title}</span>
-                      </div>
-                      <p className="mt-1 text-xs text-muted-foreground">
-                        db: <span className="font-mono">{ticket.databaseName}</span> · role:{" "}
-                        <span className="font-mono">{ticket.executionRole}</span>
-                      </p>
-                      {ticket.status === "failed" && ticket.errorMessage && (
-                        <p className="mt-1 font-mono text-[11px] text-destructive truncate">{ticket.errorMessage}</p>
-                      )}
-                    </div>
-                    <TicketStatusBadge status={ticket.status} />
-                  </Link>
+              {ticketsQuery.isLoading ? (
+                <li className="px-5 py-4 text-xs text-muted-foreground">Loading change tickets…</li>
+              ) : recentTickets.length === 0 ? (
+                <li className="px-5 py-4 text-xs text-muted-foreground">
+                  No DDL/DML change tickets executed on this server yet.
                 </li>
-              ))}
+              ) : (
+                recentTickets.map((ticket) => (
+                  <li key={ticket.id}>
+                    <Link
+                      to={`${base}/tickets/${ticket.id}`}
+                      className="flex items-start justify-between gap-3 px-5 py-3.5 hover:bg-accent/60"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-xs text-muted-foreground">#{ticket.number}</span>
+                          <Badge variant="mono">{ticket.kind}</Badge>
+                          <span className="font-medium text-sm truncate">{ticket.title}</span>
+                        </div>
+                        <p className="mt-1 text-xs text-muted-foreground">
+                          db: <span className="font-mono">{ticket.databaseName}</span> · role:{" "}
+                          <span className="font-mono">{ticket.executionRole}</span>
+                        </p>
+                        {(ticket.status === "failed" || ticket.status === "needs_reconciliation") &&
+                          ticket.errorMessage && (
+                            <p className="mt-1 font-mono text-[11px] text-destructive truncate">
+                              {ticket.errorMessage}
+                            </p>
+                          )}
+                      </div>
+                      <TicketStatusBadge status={ticket.status} />
+                    </Link>
+                  </li>
+                ))
+              )}
             </ul>
           </section>
         </div>

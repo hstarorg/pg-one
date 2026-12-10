@@ -121,6 +121,47 @@ func (s *AuditStore) ListByServer(ctx context.Context, serverID string, limit in
 	return out, rows.Err()
 }
 
+func (s *AuditStore) ListByJob(ctx context.Context, serverID, jobID string) ([]AuditEventRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT
+			id, COALESCE(server_id, ''), COALESCE(database_id, ''), COALESCE(job_id, ''),
+			actor_type, actor_name, action, outcome,
+			target, COALESCE(target_snapshot, ''), detail, created_at
+		FROM audit_events
+		WHERE server_id = ? AND job_id = ?
+		ORDER BY created_at ASC, id ASC
+	`, serverID, jobID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]AuditEventRecord, 0)
+	for rows.Next() {
+		var rec AuditEventRecord
+		var createdMs int64
+		if err := rows.Scan(
+			&rec.ID,
+			&rec.ServerID,
+			&rec.DatabaseID,
+			&rec.JobID,
+			&rec.ActorType,
+			&rec.ActorName,
+			&rec.Action,
+			&rec.Outcome,
+			&rec.Target,
+			&rec.TargetSnapshot,
+			&rec.Detail,
+			&createdMs,
+		); err != nil {
+			return nil, err
+		}
+		rec.CreatedAt = time.UnixMilli(createdMs).UTC()
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
 func newAuditEventID() (string, error) {
 	buf := make([]byte, 8)
 	if _, err := rand.Read(buf); err != nil {

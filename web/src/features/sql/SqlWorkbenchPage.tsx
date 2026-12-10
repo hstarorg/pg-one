@@ -348,11 +348,11 @@ export function SqlWorkbenchPage({ server }: { server: ManagedServer }) {
 
   function convertToTicket(sqlText: string) {
     const upper = sqlText.trim().toUpperCase();
-    const isDdl = /^(CREATE|ALTER|DROP|TRUNCATE|COMMENT|RENAME)\b/.test(upper);
+    const isDdl = /^(CREATE|ALTER|DROP|TRUNCATE|COMMENT|RENAME|REINDEX)\b/.test(upper);
     setTicketSeed({
-      databaseId: activeTab.databaseId,
+      databaseId: effectiveDatabaseId,
       kind: isDdl ? "DDL" : "DML",
-      title: `${isDdl ? "Schema change" : "Data update"} on ${activeTab.databaseName}`,
+      title: `${isDdl ? "Schema change" : "Data update"} on ${effectiveDatabaseName}`,
       sqlText,
     });
     navigate(`${base}/tickets/new`);

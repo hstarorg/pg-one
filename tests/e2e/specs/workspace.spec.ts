@@ -95,7 +95,7 @@ test("register real PostgreSQL server, update settings, browse object tree, quer
   await expect(page.getByText("lin.mei@acme.io")).toBeVisible();
   await expect(page.getByText(`role: ${queryUser}`)).toBeVisible();
 
-  await page.getByLabel("SQL query editor").fill("UPDATE public.orders SET status = 'paid' WHERE id = 90043;");
+  await page.getByLabel("SQL query editor").fill("UPDATE public.customers SET plan = 'pro' WHERE email = 'lin.mei@acme.io';");
   await page.getByRole("button", { name: "Run read-only query" }).click();
   await expect(page.getByText(/blocked in read-only workbench/)).toBeVisible();
   await expect(page.getByText("rejected", { exact: true }).first()).toBeVisible();
@@ -104,10 +104,12 @@ test("register real PostgreSQL server, update settings, browse object tree, quer
   await expect(page).toHaveURL(/\/tickets\/new$/);
   await expect(page.getByText("All policy checks passed")).toBeVisible();
 
-  await page.getByLabel("Change reason / issue reference").fill("Wire payment settled");
+  await page.getByLabel("Change reason / issue reference").fill("Upgrade customer plan to pro");
   await page.getByRole("button", { name: "Create & rollout now" }).click();
-  await expect(page).toHaveURL(/\/tickets\/tkt_104$/);
-  await expect(page.getByText("Committed")).toBeVisible();
+  await expect(page).toHaveURL(/\/tickets\/tkt_[0-9a-f]+$/);
+  await expect(page.getByText("Succeeded", { exact: true })).toBeVisible();
+  await expect(page.getByText("Committed", { exact: true })).toBeVisible();
+  await expect(page.getByText("1 row(s)")).toBeVisible();
 
   // 5. Roles & Grants: create LOGIN role with SCRAM-SHA-256, apply app_ro template, and inspect live ACLs + search_path
   await page.getByRole("link", { name: "Roles & Grants", exact: true }).click();

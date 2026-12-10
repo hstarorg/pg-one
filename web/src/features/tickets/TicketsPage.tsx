@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "react-router";
+import { errorMessage } from "@/shared/api/client";
 import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
 import { Checkbox } from "@/shared/ui/checkbox";
@@ -8,24 +10,48 @@ import { Label } from "@/shared/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/shared/ui/tabs";
 import { Textarea } from "@/shared/ui/textarea";
+import { listDatabaseRelations, listServerDatabases, type CatalogRelationSummary } from "../catalog/api";
 import { TicketStatusBadge } from "../servers/ServerHomePage";
-import { serverPath, type MockServer } from "../servers/mockServers";
+import { serverPath, type ManagedServer } from "../servers/api";
+import { useMockWorkspace } from "../workspace/mockWorkspace";
 import {
-  useMockWorkspace,
-  type MockRelation,
+  cancelServerJob,
+  createServerTicket,
+  executeServerTicket,
+  getServerTicket,
+  listServerTickets,
+  reconcileServerJob,
+  updateServerTicketDraft,
   type SqlReviewFinding,
   type TicketExecutionTiming,
+  type TicketItem,
   type TicketTransactionMode,
-} from "../workspace/mockWorkspace";
+} from "./api";
 
-function runSqlReviewEngine(
+function makeIdempotencyKey(prefix = "tkt_req") {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${prefix}_${crypto.randomUUID()}`;
+  }
+  const arr = new Uint32Array(4);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(arr);
+    return `${prefix}_${Array.from(arr, (n) => n.toString(16).padStart(8, "0")).join("")}`;
+  }
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+// Client-side instant SQL policy preview matching backend internal/infra/sqlguard/ticket.go
+function runClientSqlReview(
   sqlText: string,
   kind: "DDL" | "DML",
   txMode: TicketTransactionMode,
-  knownRelations: MockRelation[]
+  knownRelations: CatalogRelationSummary[],
 ): SqlReviewFinding[] {
   const findings: SqlReviewFinding[] = [];
-  const cleaned = sqlText.replace(/--.*$/gm, "").trim();
+  const cleaned = sqlText
+    .replace(/--.*$/gm, "")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .trim();
   if (!cleaned) return findings;
 
   const statements = cleaned
@@ -33,8 +59,17 @@ function runSqlReviewEngine(
     .map((s) => s.trim())
     .filter(Boolean);
 
-  // Rule 1: Explicit transaction control forbidden
-  if (/\b(BEGIN|COMMIT|ROLLBACK|START\s+TRANSACTION)\b/i.test(cleaned)) {
+  if (/\bPASSWORD\s+'[^']*'/i.test(sqlText)) {
+    findings.push({
+      ruleId: "pg.security.credential-in-sql",
+      level: "error",
+      title: "Credential-bearing SQL is blocked in tickets",
+      detail:
+        "Use Roles & Grants to create roles or rotate passwords via SCRAM-SHA-256 so plaintext secrets never enter ticket history.",
+    });
+  }
+
+  if (/^(?:[\s;]*)(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|START\s+TRANSACTION)\b/im.test(cleaned) || /\b(BEGIN|COMMIT|ROLLBACK|SAVEPOINT)\s*;/i.test(cleaned + ";")) {
     findings.push({
       ruleId: "pg.statement.no-explicit-tx",
       level: "error",
@@ -44,32 +79,38 @@ function runSqlReviewEngine(
     });
   }
 
-  // Rule 2: Cluster-level CREATE/DROP DATABASE belongs to admin actions
-  if (/\b(CREATE|DROP)\s+DATABASE\b/i.test(cleaned)) {
+  if (/\b(CREATE|DROP|ALTER)\s+DATABASE\b/i.test(cleaned)) {
     findings.push({
       ruleId: "pg.cluster.no-database-ddl",
       level: "error",
       title: "Cluster database lifecycle statement blocked",
-      detail: "Use Databases → Create database for cluster-level operations.",
+      detail: "Use Databases -> Create database for cluster-level operations.",
     });
   }
 
-  // Rule 3: CONCURRENTLY inside Single Transaction mode fails in PostgreSQL
+  if (/^\s*VACUUM\b/im.test(cleaned)) {
+    findings.push({
+      ruleId: "pg.statement.non-transactional",
+      level: "error",
+      title: "VACUUM is not supported in change tickets",
+      detail: "Tickets are scoped to DDL schema migrations and DML data changes.",
+    });
+  }
+
   if (/\bCONCURRENTLY\b/i.test(cleaned) && txMode === "single_tx") {
     findings.push({
       ruleId: "pg.ddl.concurrently-requires-autocommit",
       level: "error",
       title: "CONCURRENTLY cannot run inside a transaction block",
       detail:
-        'PostgreSQL rejects CREATE/DROP INDEX CONCURRENTLY inside BEGIN…COMMIT. Switch Transaction Mode on the right panel to "Autocommit per statement".',
+        'PostgreSQL rejects CREATE/DROP/REINDEX CONCURRENTLY inside BEGIN…COMMIT. Switch Transaction Mode on the right panel to "Autocommit per statement".',
     });
   }
 
   statements.forEach((stmt, idx) => {
     const stmtNo = idx + 1;
 
-    // Rule 4: Category mismatch advisory
-    const isDdlStmt = /^(CREATE|ALTER|DROP|TRUNCATE|COMMENT|RENAME)\b/i.test(stmt);
+    const isDdlStmt = /^(CREATE|ALTER|DROP|TRUNCATE|COMMENT|REINDEX)\b/i.test(stmt);
     const isDmlStmt = /^(INSERT|UPDATE|DELETE|MERGE)\b/i.test(stmt);
     if (kind === "DML" && isDdlStmt) {
       findings.push({
@@ -77,7 +118,7 @@ function runSqlReviewEngine(
         level: "warning",
         statementIndex: stmtNo,
         title: `Statement #${stmtNo} looks like DDL inside a DML ticket`,
-        detail: "Consider switching Change Type to Schema Migration (DDL) so schema diff & index rules apply.",
+        detail: "Consider switching Change workflow to Schema Migration (DDL) so schema & index rules apply.",
       });
     } else if (kind === "DDL" && isDmlStmt) {
       findings.push({
@@ -85,11 +126,11 @@ function runSqlReviewEngine(
         level: "warning",
         statementIndex: stmtNo,
         title: `Statement #${stmtNo} modifies row data inside a DDL ticket`,
-        detail: "Mixing DDL and DML in one migration holds table locks longer; split into a separate DML ticket if possible.",
+        detail:
+          "Mixing DDL and DML in one migration holds table locks longer; split into a separate DML ticket if possible.",
       });
     }
 
-    // Rule 5: Unscoped UPDATE / DELETE without WHERE
     if (/^(UPDATE|DELETE)\b/i.test(stmt) && !/\bWHERE\b/i.test(stmt)) {
       findings.push({
         ruleId: "pg.dml.require-where",
@@ -100,8 +141,7 @@ function runSqlReviewEngine(
       });
     }
 
-    // Rule 6: Destructive DROP / TRUNCATE
-    if (/\b(DROP\s+(TABLE|SCHEMA|COLUMN|INDEX|VIEW)|TRUNCATE)\b/i.test(stmt)) {
+    if (/\b(DROP\s+(TABLE|SCHEMA|COLUMN|INDEX|VIEW|SEQUENCE)|TRUNCATE)\b/i.test(stmt)) {
       findings.push({
         ruleId: "pg.ddl.destructive-operation",
         level: "warning",
@@ -111,7 +151,6 @@ function runSqlReviewEngine(
       });
     }
 
-    // Rule 7: Non-concurrent CREATE INDEX on existing table advisory
     if (/^CREATE\s+(?:UNIQUE\s+)?INDEX\b/i.test(stmt) && !/\bCONCURRENTLY\b/i.test(stmt)) {
       findings.push({
         ruleId: "pg.ddl.prefer-index-concurrently",
@@ -122,8 +161,10 @@ function runSqlReviewEngine(
       });
     }
 
-    // Rule 8: ADD COLUMN NOT NULL without DEFAULT check
-    if (/\bALTER\s+TABLE\b[\s\S]*\bADD\s+(?:COLUMN\s+)?[a-z0-9_"]+\s+[a-z0-9_()]+\s+NOT\s+NULL\b/i.test(stmt) && !/\bDEFAULT\b/i.test(stmt)) {
+    if (
+      /\bALTER\s+TABLE\b[\s\S]*\bADD\s+(?:COLUMN\s+)?[a-z0-9_"]+\s+[a-z0-9_()]+\s+NOT\s+NULL\b/i.test(stmt) &&
+      !/\bDEFAULT\b/i.test(stmt)
+    ) {
       findings.push({
         ruleId: "pg.ddl.not-null-without-default",
         level: "warning",
@@ -134,19 +175,18 @@ function runSqlReviewEngine(
     }
   });
 
-  // Rule 9: Check referenced table existence against catalog when recognizable
   const tableRefMatch = cleaned.match(/\b(?:UPDATE|INTO|FROM|TABLE)\s+([a-z0-9_]+)\.([a-z0-9_]+)/i);
   if (tableRefMatch && knownRelations.length > 0 && !/CREATE\s+TABLE/i.test(cleaned)) {
     const [, sch, rel] = tableRefMatch;
     const exists = knownRelations.some(
-      (r) => r.schema.toLowerCase() === sch.toLowerCase() && r.name.toLowerCase() === rel.toLowerCase()
+      (r) => r.schema.toLowerCase() === sch!.toLowerCase() && r.name.toLowerCase() === rel!.toLowerCase(),
     );
     if (!exists) {
       findings.push({
         ruleId: "pg.catalog.relation-not-found",
-        level: "warning",
-        title: `Relation "${sch}.${rel}" not found in current catalog cache`,
-        detail: "Execution may fail with SQLSTATE 42P01 unless created by an earlier statement in this ticket.",
+        level: "info",
+        title: `Relation "${sch}.${rel}" not found in cached object list`,
+        detail: "Verify schema and table spelling (or ensure an earlier statement in this ticket creates it).",
       });
     }
   }
@@ -156,7 +196,9 @@ function runSqlReviewEngine(
 
 function suggestRollbackSql(sqlText: string): string {
   const cleaned = sqlText.replace(/--.*$/gm, "").trim();
-  const createIdx = cleaned.match(/CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?([a-z0-9_."]+)/i);
+  const createIdx = cleaned.match(
+    /CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?([a-z0-9_."]+)/i,
+  );
   if (createIdx) {
     return `DROP INDEX IF EXISTS ${createIdx[1]};`;
   }
@@ -173,58 +215,110 @@ function suggestRollbackSql(sqlText: string): string {
     const [, tbl, , wherePart] = updateMatch;
     return `-- Restore previous column values on ${tbl}\nUPDATE ${tbl}\n   SET /* column = previous_value */\n${wherePart ? ` WHERE ${wherePart.replace(/;$/, "")};` : ";"}`;
   }
-  return "-- Enter compensating DDL/DML to revert this change if needed";
+  return "";
 }
 
-export function TicketsPage({ server, createMode = false }: { server: MockServer; createMode?: boolean }) {
+export function TicketsPage({ server, createMode = false }: { server: ManagedServer; createMode?: boolean }) {
   const { ticketId } = useParams();
   const navigate = useNavigate();
-  const {
-    getWorkspace,
-    submitTicket,
-    executeQueuedTicket,
-    cancelQueuedTicket,
-    ticketSeed,
-    setTicketSeed,
-  } = useMockWorkspace();
-  const ws = getWorkspace(server);
+  const queryClient = useQueryClient();
+  const { ticketSeed, setTicketSeed } = useMockWorkspace();
   const base = serverPath(server.id);
-  const userDbs = ws.databases.filter((d) => !d.isTemplate);
 
+  // 1. Live Databases for Target Picker & List Filtering
+  const dbsQuery = useQuery({
+    queryKey: ["catalog", server.id, "databases"] as const,
+    queryFn: ({ signal }) => listServerDatabases(server.id, signal),
+    staleTime: 10_000,
+  });
+  const userDbs = useMemo(
+    () => (dbsQuery.data?.databases ?? []).filter((d) => !d.isTemplate && d.connectable),
+    [dbsQuery.data?.databases],
+  );
+
+  // List filters
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [kindFilter, setKindFilter] = useState<string>("all");
+  const [dbFilter, setDbFilter] = useState<string>("all");
+  const [searchQuery, setSearchQuery] = useState<string>("");
 
-  // Bytebase-style Ticket Creation State
-  const [targetDbId, setTargetDbId] = useState(userDbs[0]?.id ?? "");
+  // 2. Ticket List Query (polls automatically if any ticket is queued or running)
+  const ticketsListQuery = useQuery({
+    queryKey: ["tickets", server.id, "list", { statusFilter, kindFilter, dbFilter, searchQuery }] as const,
+    queryFn: ({ signal }) =>
+      listServerTickets(
+        server.id,
+        { status: statusFilter, kind: kindFilter, databaseId: dbFilter, q: searchQuery },
+        signal,
+      ),
+    enabled: !createMode && !ticketId,
+    refetchInterval: (query) => {
+      const list = query.state.data ?? [];
+      return list.some((t) => t.status === "queued" || t.status === "running") ? 1000 : false;
+    },
+  });
+
+  // 3. Selected Ticket Detail Query (polls automatically while queued or running, stops at terminal state)
+  const ticketDetailQuery = useQuery({
+    queryKey: ["tickets", server.id, "detail", ticketId] as const,
+    queryFn: ({ signal }) => getServerTicket(server.id, ticketId!, signal),
+    enabled: Boolean(ticketId && !createMode),
+    refetchInterval: (query) => {
+      const st = query.state.data?.status;
+      return st === "queued" || st === "running" ? 800 : false;
+    },
+  });
+
+  // Creation / Draft Editing Form State
+  const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
+  const [editingDraftRevision, setEditingDraftRevision] = useState<number>(1);
+  const [targetDbId, setTargetDbId] = useState("");
   const [kind, setKind] = useState<"DDL" | "DML">("DML");
   const [title, setTitle] = useState("");
   const [reason, setReason] = useState("");
-  const [sqlText, setSqlText] = useState("UPDATE public.customers\n   SET plan = 'pro'\n WHERE id = 1004;");
-  const [rollbackSql, setRollbackSql] = useState(
-    "UPDATE public.customers\n   SET plan = 'starter'\n WHERE id = 1004;"
-  );
+  const [sqlText, setSqlText] = useState("");
+  const [rollbackSql, setRollbackSql] = useState("");
   const [sqlTab, setSqlTab] = useState("forward");
   const [parentTicketNumber, setParentTicketNumber] = useState<number | undefined>(undefined);
 
-  // Bytebase Rollout & Safety Configuration
+  // Execution & Safety Configuration
   const [timing, setTiming] = useState<TicketExecutionTiming>("immediate");
-  const [scheduledAt, setScheduledAt] = useState("2026-12-10T02:30");
+  const [scheduledAt, setScheduledAt] = useState("");
   const [transactionMode, setTransactionMode] = useState<TicketTransactionMode>("single_tx");
   const [statementTimeoutSec, setStatementTimeoutSec] = useState("300");
   const [lockTimeoutSec, setLockTimeoutSec] = useState("5");
-  const [enablePriorBackup, setEnablePriorBackup] = useState(true);
 
   const [reviewChecked, setReviewChecked] = useState(false);
   const [riskConfirmed, setRiskConfirmed] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState("");
 
+  // Stable Idempotency-Key per form state (regenerated whenever target/SQL/title changes so intentional edits submit fresh, while double-clicks reuse the exact same key)
+  const idempotencyKeyRef = useRef<string>(makeIdempotencyKey("tkt"));
+  useEffect(() => {
+    idempotencyKeyRef.current = makeIdempotencyKey("tkt");
+  }, [targetDbId, kind, title, reason, sqlText, timing, scheduledAt, transactionMode]);
+
+  // Action states on Ticket Detail view
+  const [actionBusy, setActionBusy] = useState(false);
+  const [actionError, setActionError] = useState("");
+  const [reconcileOutcome, setReconcileOutcome] = useState<"succeeded" | "failed">("succeeded");
+  const [reconcileNote, setReconcileNote] = useState("");
+
+  // Default targetDbId when live databases finish loading
+  useEffect(() => {
+    if (!targetDbId && userDbs.length > 0) {
+      const maint = userDbs.find((d) => d.name === server.maintenanceDatabase) ?? userDbs[0]!;
+      setTargetDbId(maint.id);
+    }
+  }, [server.maintenanceDatabase, targetDbId, userDbs]);
+
+  // Consume incoming seed from SQL Workbench ("Carry into new Ticket") or "Clone into draft" / "1-click rollback"
   useEffect(() => {
     if (ticketSeed) {
+      setEditingDraftId(null);
       if (ticketSeed.databaseId) setTargetDbId(ticketSeed.databaseId);
-      if (ticketSeed.kind) {
-        setKind(ticketSeed.kind);
-        setEnablePriorBackup(ticketSeed.kind === "DML");
-      }
+      if (ticketSeed.kind) setKind(ticketSeed.kind);
       if (ticketSeed.title) setTitle(ticketSeed.title);
       if (ticketSeed.reason) setReason(ticketSeed.reason);
       if (ticketSeed.sqlText) {
@@ -234,19 +328,24 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
       if (ticketSeed.parentTicketNumber) setParentTicketNumber(ticketSeed.parentTicketNumber);
       if (ticketSeed.config?.transactionMode) setTransactionMode(ticketSeed.config.transactionMode);
       if (ticketSeed.config?.timing) setTiming(ticketSeed.config.timing);
+      if (ticketSeed.config?.statementTimeoutSec) setStatementTimeoutSec(String(ticketSeed.config.statementTimeoutSec));
+      if (ticketSeed.config?.lockTimeoutSec) setLockTimeoutSec(String(ticketSeed.config.lockTimeoutSec));
       setTicketSeed(null);
     }
   }, [ticketSeed, setTicketSeed]);
 
   const targetDb = userDbs.find((d) => d.id === targetDbId) ?? userDbs[0];
-  const dbRelations = useMemo(
-    () => ws.relations.filter((r) => r.databaseId === targetDb?.id),
-    [ws.relations, targetDb?.id]
-  );
+
+  const relationsQuery = useQuery({
+    queryKey: ["catalog", server.id, "db", targetDb?.id, "relations"] as const,
+    queryFn: ({ signal }) => listDatabaseRelations(server.id, targetDb!.id, signal),
+    enabled: Boolean((createMode || editingDraftId) && targetDb?.id),
+    staleTime: 15_000,
+  });
 
   const findings = useMemo(
-    () => runSqlReviewEngine(sqlText, kind, transactionMode, dbRelations),
-    [sqlText, kind, transactionMode, dbRelations]
+    () => runClientSqlReview(sqlText, kind, transactionMode, relationsQuery.data ?? []),
+    [sqlText, kind, transactionMode, relationsQuery.data],
   );
   const blockingErrors = findings.filter((f) => f.level === "error");
   const warnings = findings.filter((f) => f.level === "warning");
@@ -259,21 +358,58 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
         .split(";")
         .map((s) => s.trim())
         .filter(Boolean).length,
-    [sqlText]
+    [sqlText],
   );
 
-  const selectedTicket = ticketId ? ws.tickets.find((t) => t.id === ticketId) : undefined;
+  // Refresh catalog & audit caches once a viewed ticket reaches succeeded
+  const selectedTicket = ticketDetailQuery.data;
+  useEffect(() => {
+    if (selectedTicket?.status === "succeeded") {
+      void queryClient.invalidateQueries({ queryKey: ["catalog", server.id] });
+      void queryClient.invalidateQueries({ queryKey: ["servers", server.id, "audit-events"] });
+      void queryClient.invalidateQueries({ queryKey: ["tickets", server.id, "recent"] });
+    }
+  }, [queryClient, selectedTicket?.status, server.id]);
 
-  function applyKindPreset(nextKind: "DDL" | "DML") {
-    setKind(nextKind);
-    setEnablePriorBackup(nextKind === "DML");
+  async function refreshAllTickets(detailId?: string) {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["tickets", server.id] }),
+      queryClient.invalidateQueries({ queryKey: ["servers", server.id, "audit-events"] }),
+      queryClient.invalidateQueries({ queryKey: ["catalog", server.id] }),
+    ]);
+    if (detailId) {
+      await queryClient.invalidateQueries({ queryKey: ["tickets", server.id, "detail", detailId] });
+    }
   }
 
-  function handleSubmit(e: FormEvent, asDraft = false) {
+  function loadDraftIntoEditor(draft: TicketItem) {
+    setEditingDraftId(draft.id);
+    setEditingDraftRevision(draft.revision);
+    setTargetDbId(draft.databaseId);
+    setKind(draft.kind);
+    setTitle(draft.title);
+    setReason(draft.reason);
+    setSqlText(draft.sqlText);
+    setRollbackSql(draft.rollbackSql ?? "");
+    setTiming(draft.config.timing);
+    setScheduledAt(draft.config.scheduledAt ?? "");
+    setTransactionMode(draft.config.transactionMode);
+    setStatementTimeoutSec(String(draft.config.statementTimeoutSec || 300));
+    setLockTimeoutSec(String(draft.config.lockTimeoutSec || 5));
+    setRiskConfirmed(Boolean(draft.config.skipSqlReviewWarnings));
+    setFormError("");
+  }
+
+  async function handleSubmit(e: FormEvent, asDraft = false) {
     e.preventDefault();
+    if (submitting) return;
     setFormError("");
     setReviewChecked(true);
 
+    if (!targetDb) {
+      setFormError("Select a target PostgreSQL database.");
+      return;
+    }
     if (!title.trim()) {
       setFormError("Enter a concise ticket title.");
       return;
@@ -288,7 +424,7 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
     }
     if (!asDraft && blockingErrors.length > 0) {
       setFormError(
-        `SQL Review blocked submission (${blockingErrors.length} error): ${blockingErrors[0].title}. Fix the policy error before creating rollout.`
+        `SQL Review blocked submission (${blockingErrors.length} error): ${blockingErrors[0]!.title}. Fix the policy error before creating rollout.`,
       );
       return;
     }
@@ -301,37 +437,128 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
       return;
     }
 
-    const created = submitTicket(server, {
-      databaseId: targetDb.id,
-      kind,
-      title: title.trim(),
-      reason: reason.trim(),
-      sqlText: sqlText.trim(),
-      rollbackSql,
-      reviewFindings: findings,
-      parentTicketNumber,
-      config: {
-        timing,
-        scheduledAt: timing === "scheduled" ? scheduledAt : undefined,
-        transactionMode,
-        statementTimeoutSec: Math.max(5, Number(statementTimeoutSec) || 300),
-        lockTimeoutSec: Math.max(1, Number(lockTimeoutSec) || 5),
-        enablePriorBackup: kind === "DML" ? enablePriorBackup : false,
-        skipSqlReviewWarnings: warnings.length > 0 && riskConfirmed,
-      },
-      asDraft,
-    });
-    setRiskConfirmed(false);
-    setParentTicketNumber(undefined);
-    navigate(`${base}/tickets/${created.id}`);
+    const configPayload = {
+      timing,
+      scheduledAt: timing === "scheduled" ? scheduledAt : undefined,
+      transactionMode,
+      statementTimeoutSec: Math.max(5, Number(statementTimeoutSec) || 300),
+      lockTimeoutSec: Math.max(1, Number(lockTimeoutSec) || 5),
+      skipSqlReviewWarnings: warnings.length > 0 && riskConfirmed,
+    };
+
+    setSubmitting(true);
+    try {
+      let targetTicket: TicketItem;
+      if (editingDraftId) {
+        const updatedDraft = await updateServerTicketDraft(server.id, editingDraftId, {
+          databaseId: targetDb.id,
+          kind,
+          title: title.trim(),
+          reason: reason.trim(),
+          sqlText: sqlText.trim(),
+          rollbackSql: rollbackSql.trim() || undefined,
+          config: configPayload,
+          revision: editingDraftRevision,
+        });
+        if (asDraft) {
+          targetTicket = updatedDraft;
+        } else {
+          targetTicket = await executeServerTicket(
+            server.id,
+            updatedDraft.id,
+            { revision: updatedDraft.revision, confirmWarnings: warnings.length > 0 && riskConfirmed },
+            idempotencyKeyRef.current,
+          );
+        }
+        setEditingDraftId(null);
+      } else {
+        targetTicket = await createServerTicket(
+          server.id,
+          {
+            databaseId: targetDb.id,
+            kind,
+            title: title.trim(),
+            reason: reason.trim(),
+            sqlText: sqlText.trim(),
+            rollbackSql: rollbackSql.trim() || undefined,
+            parentTicketNumber,
+            config: configPayload,
+            asDraft,
+            confirmWarnings: warnings.length > 0 && riskConfirmed,
+          },
+          asDraft ? undefined : idempotencyKeyRef.current,
+        );
+      }
+
+      setRiskConfirmed(false);
+      setParentTicketNumber(undefined);
+      await refreshAllTickets(targetTicket.id);
+      navigate(`${base}/tickets/${targetTicket.id}`);
+    } catch (cause) {
+      setFormError(errorMessage(cause));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleTriggerQueuedOrDraft(ticket: TicketItem) {
+    setActionError("");
+    setActionBusy(true);
+    try {
+      await executeServerTicket(
+        server.id,
+        ticket.id,
+        { revision: ticket.revision, confirmWarnings: true },
+        makeIdempotencyKey("exec"),
+      );
+      await refreshAllTickets(ticket.id);
+    } catch (cause) {
+      setActionError(errorMessage(cause));
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function handleCancelTicketJob(ticket: TicketItem) {
+    if (!ticket.jobId) return;
+    setActionError("");
+    setActionBusy(true);
+    try {
+      await cancelServerJob(server.id, ticket.jobId);
+      await refreshAllTickets(ticket.id);
+    } catch (cause) {
+      setActionError(errorMessage(cause));
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function handleReconcile(e: FormEvent, ticket: TicketItem) {
+    e.preventDefault();
+    if (!ticket.jobId || !reconcileNote.trim()) return;
+    setActionError("");
+    setActionBusy(true);
+    try {
+      await reconcileServerJob(server.id, ticket.jobId, {
+        outcome: reconcileOutcome,
+        note: reconcileNote.trim(),
+      });
+      setReconcileNote("");
+      await refreshAllTickets(ticket.id);
+    } catch (cause) {
+      setActionError(errorMessage(cause));
+    } finally {
+      setActionBusy(false);
+    }
   }
 
   // ============================================================================
-  // VIEW A: Bytebase-inspired Ticket Creation & Configuration Screen
+  // VIEW A: Ticket Creation & Draft Editing Screen
   // ============================================================================
-  if (createMode) {
-    const primaryCtaLabel =
-      timing === "immediate"
+  if (createMode || editingDraftId) {
+    const primaryCtaLabel = submitting
+      ? "Submitting…"
+      : timing === "immediate"
         ? "Create & rollout now"
         : timing === "scheduled"
           ? "Create & schedule rollout"
@@ -342,33 +569,40 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
         <div className="mb-5 flex flex-wrap items-end justify-between gap-4">
           <div>
             <div className="mb-1.5 flex items-center gap-2 text-sm text-muted-foreground">
-              <Link to={`${base}/tickets`} className="text-link">
+              <Link
+                to={editingDraftId ? `${base}/tickets/${editingDraftId}` : `${base}/tickets`}
+                onClick={() => setEditingDraftId(null)}
+                className="text-link"
+              >
                 Tickets
               </Link>
               <span>/</span>
-              <span>Create change ticket</span>
+              <span>{editingDraftId ? "Edit draft ticket" : "Create change ticket"}</span>
               {parentTicketNumber && <Badge variant="warn">Rollback for #{parentTicketNumber}</Badge>}
             </div>
             <h1 id="new-ticket-heading" className="text-3xl font-bold tracking-tight">
-              Create database change ticket
+              {editingDraftId ? "Edit database change draft" : "Create database change ticket"}
             </h1>
             <p className="mt-1 text-sm text-muted-foreground">
-              Configure target database, SQL statements, automated SQL Review checks, prior data backup, and rollout
+              Configure target database, transactional DDL/DML statements, automated SQL policy review, and rollout
               strategy.
             </p>
           </div>
         </div>
 
-        <form onSubmit={(e) => handleSubmit(e, false)} className="grid items-start gap-6 lg:grid-cols-[1.45fr_1fr]">
+        <form
+          onSubmit={(e) => void handleSubmit(e, false)}
+          className="grid items-start gap-6 lg:grid-cols-[1.45fr_1fr]"
+        >
           {/* LEFT MAIN PANE: Change Type, Metadata, SQL + Rollback Editor, Live SQL Review Report */}
           <div className="grid gap-5 rounded-lg border border-border border-t-[3px] border-t-primary bg-card p-6">
-            {/* Step 1: Change Type Cards (Bytebase Change Workflow selector) */}
+            {/* Step 1: Change Type Cards */}
             <div className="grid gap-2">
               <span className="text-sm font-semibold">Change workflow</span>
               <div className="grid gap-3 sm:grid-cols-2">
                 <button
                   type="button"
-                  onClick={() => applyKindPreset("DML")}
+                  onClick={() => setKind("DML")}
                   className={`rounded-lg border p-3.5 text-left transition-colors ${
                     kind === "DML"
                       ? "border-primary bg-accent/65"
@@ -380,13 +614,13 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
                     <Badge variant={kind === "DML" ? "default" : "mono"}>INSERT / UPDATE / DELETE</Badge>
                   </div>
                   <p className="mt-1 text-xs text-muted-foreground">
-                    Modify business rows with optional pre-change row snapshot (Prior Backup) and 1-click rollback.
+                    Modify business rows inside an audited transaction with affected-row tracking and rollback SQL.
                   </p>
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => applyKindPreset("DDL")}
+                  onClick={() => setKind("DDL")}
                   className={`rounded-lg border p-3.5 text-left transition-colors ${
                     kind === "DDL"
                       ? "border-primary bg-accent/65"
@@ -415,7 +649,7 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
                   placeholder={
                     kind === "DDL"
                       ? "Add index on public.orders(customer_id)"
-                      : "Upgrade customer #1004 to pro plan"
+                      : "Settle wire payment on order #90043"
                   }
                   required
                 />
@@ -491,7 +725,7 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
               </Tabs>
             </div>
 
-            {/* Step 4: Automated SQL Review Panel (Bytebase SQL Review) */}
+            {/* Step 4: Automated SQL Review Panel */}
             <section
               className="rounded-lg border border-border bg-[#fbfbf9] p-4"
               aria-labelledby="sql-review-heading"
@@ -510,20 +744,15 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
                   )}
                   {infos.length > 0 && <Badge variant="neutral">{infos.length} advisory</Badge>}
                 </div>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="xs"
-                  onClick={() => setReviewChecked(true)}
-                >
+                <Button type="button" variant="outline" size="xs" onClick={() => setReviewChecked(true)}>
                   {reviewChecked ? "Re-run SQL Review" : "Run SQL Review"}
                 </Button>
               </div>
 
               {findings.length === 0 ? (
                 <p className="mt-2 text-xs text-muted-foreground">
-                  Checked 9 PostgreSQL rules (transaction safety, lock impact, unscoped DML, catalog existence, NOT NULL
-                  defaults). No issues detected.
+                  Checked PostgreSQL transaction safety, lock impact, unscoped DML, destructive DDL, and NOT NULL
+                  defaults. No policy violations detected.
                 </p>
               ) : (
                 <ul className="mt-3 grid gap-2 text-xs">
@@ -549,13 +778,17 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
               )}
 
               {warnings.length > 0 && blockingErrors.length === 0 && (
-                <Label htmlFor="confirm-sql-warnings" className="mt-3 cursor-pointer text-xs font-semibold text-[#6e5314]">
+                <Label
+                  htmlFor="confirm-sql-warnings"
+                  className="mt-3 cursor-pointer text-xs font-semibold text-[#6e5314]"
+                >
                   <Checkbox
                     id="confirm-sql-warnings"
                     checked={riskConfirmed}
                     onCheckedChange={(c) => setRiskConfirmed(Boolean(c))}
                   />
-                  Override {warnings.length} SQL Review warning(s) and confirm target {server.name} / {targetDb.name}
+                  Override {warnings.length} SQL Review warning(s) and confirm target {server.name} /{" "}
+                  {targetDb?.name ?? "database"}
                 </Label>
               )}
             </section>
@@ -571,30 +804,46 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
 
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
               <div className="flex flex-wrap gap-2.5">
-                <Button type="submit" className="min-h-10 px-5" disabled={blockingErrors.length > 0}>
+                <Button
+                  type="submit"
+                  className="min-h-10 px-5"
+                  disabled={submitting || blockingErrors.length > 0 || !targetDb}
+                >
                   {primaryCtaLabel}
                 </Button>
                 <Button
                   type="button"
                   variant="outline"
                   className="min-h-10"
-                  onClick={(e) => handleSubmit(e as unknown as FormEvent, true)}
+                  disabled={submitting || !targetDb}
+                  onClick={(e) => void handleSubmit(e as unknown as FormEvent, true)}
                 >
                   Save draft
                 </Button>
               </div>
-              <Button render={<Link to={`${base}/tickets`} />} variant="ghost" className="min-h-10">
-                Cancel
-              </Button>
+              {editingDraftId ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  className="min-h-10"
+                  onClick={() => setEditingDraftId(null)}
+                >
+                  Cancel
+                </Button>
+              ) : (
+                <Button render={<Link to={`${base}/tickets`} />} variant="ghost" className="min-h-10">
+                  Cancel
+                </Button>
+              )}
             </div>
           </div>
 
-          {/* RIGHT CONFIGURATION SIDEBAR: Bytebase Rollout & Execution Options */}
+          {/* RIGHT CONFIGURATION SIDEBAR: Rollout & Execution Options */}
           <aside className="grid gap-4 rounded-lg border border-border bg-card p-5 lg:sticky lg:top-[116px]">
             <div className="border-b border-border pb-3">
               <h2 className="font-semibold">Rollout &amp; execution config</h2>
               <p className="mt-0.5 text-xs text-muted-foreground">
-                Single-admin direct workflow (no approval gate) · Target and parameters lock on creation.
+                Single-admin direct workflow (no approval gate) · Target and SQL lock on submission.
               </p>
             </div>
 
@@ -602,19 +851,21 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
             <div className="field">
               <Label htmlFor="cfg-db">Target database</Label>
               <Select
-                value={targetDb.id}
+                value={targetDb?.id ?? ""}
                 onValueChange={(v) => {
                   if (v) setTargetDbId(v);
                 }}
               >
                 <SelectTrigger id="cfg-db">
-                  <SelectValue>{() => `${server.name} / ${targetDb.name}`}</SelectValue>
+                  <SelectValue>
+                    {() => (targetDb ? `${server.name} / ${targetDb.name}` : "Loading databases…")}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   {userDbs.map((d) => (
                     <SelectItem key={d.id} value={d.id}>
                       <span className="font-mono font-semibold">{d.name}</span>
-                      <span className="text-xs text-muted-foreground">{d.sizeLabel}</span>
+                      <span className="ml-2 text-xs text-muted-foreground">{d.sizeLabel}</span>
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -626,7 +877,7 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
 
             <hr className="border-0 border-t border-border" />
 
-            {/* 2. Rollout Timing (Immediate / Scheduled / Manual stage) */}
+            {/* 2. Rollout Timing */}
             <div className="field">
               <Label htmlFor="cfg-timing">Rollout timing</Label>
               <Select
@@ -727,29 +978,6 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
                 />
               </div>
             </div>
-
-            <hr className="border-0 border-t border-border" />
-
-            {/* 5. Bytebase Prior Backup for DML */}
-            <div className="rounded-md border border-border bg-[#fbfbf9] p-3.5 text-xs">
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <p className="font-semibold text-foreground">Prior data backup</p>
-                  <p className="mt-0.5 text-muted-foreground">
-                    {kind === "DML"
-                      ? "Snapshot affected rows into _pgone_backup schema before executing UPDATE / DELETE."
-                      : "Pre-row backup applies to DML data changes. Use Rollback SQL for DDL migrations."}
-                  </p>
-                </div>
-                <Checkbox
-                  id="cfg-prior-backup"
-                  disabled={kind !== "DML"}
-                  checked={kind === "DML" && enablePriorBackup}
-                  onCheckedChange={(c) => setEnablePriorBackup(Boolean(c))}
-                  aria-label="Enable prior data backup"
-                />
-              </div>
-            </div>
           </aside>
         </form>
       </section>
@@ -757,10 +985,34 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
   }
 
   // ============================================================================
-  // VIEW B: Ticket Rollout Detail, Pipeline Stages & 1-Click Rollback
+  // VIEW B: Ticket Detail, Pipeline Stages, Cancellation & Reconciliation
   // ============================================================================
-  if (selectedTicket) {
+  if (ticketId) {
+    if (ticketDetailQuery.isLoading) {
+      return (
+        <section className="mx-auto w-full max-w-6xl py-6 text-sm text-muted-foreground">
+          Loading change ticket…
+        </section>
+      );
+    }
+
+    if (ticketDetailQuery.isError || !selectedTicket) {
+      return (
+        <section className="mx-auto w-full max-w-4xl rounded-lg border border-border bg-card p-6">
+          <h1 className="text-lg font-bold">Ticket not found</h1>
+          <p className="mt-1 text-xs text-muted-foreground">{errorMessage(ticketDetailQuery.error)}</p>
+          <div className="mt-4">
+            <Button render={<Link to={`${base}/tickets`} />} variant="outline" size="sm">
+              Back to Tickets
+            </Button>
+          </div>
+        </section>
+      );
+    }
+
     const cfg = selectedTicket.config;
+    const isRunningOrQueued = selectedTicket.status === "queued" || selectedTicket.status === "running";
+
     return (
       <section className="mx-auto w-full max-w-6xl" aria-labelledby="ticket-detail-heading">
         <div className="mb-5 flex flex-wrap items-start justify-between gap-4">
@@ -785,12 +1037,34 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {selectedTicket.status === "draft" && (
+              <>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => loadDraftIntoEditor(selectedTicket)}
+                >
+                  Edit draft
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={actionBusy}
+                  onClick={() => void handleTriggerQueuedOrDraft(selectedTicket)}
+                >
+                  {actionBusy ? "Submitting…" : "Execute draft now"}
+                </Button>
+              </>
+            )}
+
             {selectedTicket.status === "queued" && (
               <>
                 <Button
                   type="button"
                   size="sm"
-                  onClick={() => executeQueuedTicket(server, selectedTicket.id)}
+                  disabled={actionBusy}
+                  onClick={() => void handleTriggerQueuedOrDraft(selectedTicket)}
                 >
                   Rollout now
                 </Button>
@@ -798,11 +1072,24 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
                   type="button"
                   variant="destructive"
                   size="sm"
-                  onClick={() => cancelQueuedTicket(server, selectedTicket.id)}
+                  disabled={actionBusy}
+                  onClick={() => void handleCancelTicketJob(selectedTicket)}
                 >
                   Cancel rollout
                 </Button>
               </>
+            )}
+
+            {selectedTicket.status === "running" && (
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                disabled={actionBusy}
+                onClick={() => void handleCancelTicketJob(selectedTicket)}
+              >
+                {actionBusy ? "Cancelling…" : "Cancel running job"}
+              </Button>
             )}
 
             {selectedTicket.status === "succeeded" && selectedTicket.rollbackSql && (
@@ -818,7 +1105,13 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
                     reason: `Revert change from ticket #${selectedTicket.number}`,
                     sqlText: selectedTicket.rollbackSql,
                     parentTicketNumber: selectedTicket.number,
-                    config: selectedTicket.config,
+                    config: {
+                      timing: "immediate",
+                      transactionMode: selectedTicket.config.transactionMode,
+                      statementTimeoutSec: selectedTicket.config.statementTimeoutSec,
+                      lockTimeoutSec: selectedTicket.config.lockTimeoutSec,
+                      enablePriorBackup: false,
+                    },
                   });
                   navigate(`${base}/tickets/new`);
                 }}
@@ -839,7 +1132,13 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
                   reason: selectedTicket.reason,
                   sqlText: selectedTicket.sqlText,
                   rollbackSql: selectedTicket.rollbackSql,
-                  config: selectedTicket.config,
+                  config: {
+                    timing: selectedTicket.config.timing,
+                    transactionMode: selectedTicket.config.transactionMode,
+                    statementTimeoutSec: selectedTicket.config.statementTimeoutSec,
+                    lockTimeoutSec: selectedTicket.config.lockTimeoutSec,
+                    enablePriorBackup: false,
+                  },
                 });
                 navigate(`${base}/tickets/new`);
               }}
@@ -849,10 +1148,19 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
           </div>
         </div>
 
-        {/* Bytebase-style Pipeline Stage Strip */}
-        <div className="mb-5 grid gap-2.5 sm:grid-cols-4">
+        {actionError && (
+          <div
+            className="mb-5 rounded-r-md border-l-[3px] border-destructive bg-[#fcf0f1] px-4 py-3 text-xs text-[#812231]"
+            role="alert"
+          >
+            {actionError}
+          </div>
+        )}
+
+        {/* Pipeline Stage Strip */}
+        <div className="mb-5 grid gap-2.5 sm:grid-cols-3">
           <PipelineStep
-            step="1. SQL Review"
+            step="1. SQL Policy Review"
             state="done"
             detail={
               selectedTicket.reviewFindings?.length
@@ -861,49 +1169,88 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
             }
           />
           <PipelineStep
-            step="2. Prior Backup"
-            state={cfg?.enablePriorBackup ? (selectedTicket.priorBackupArtifact ? "done" : "pending") : "skipped"}
-            detail={
-              selectedTicket.priorBackupArtifact
-                ? "Snapshot saved"
-                : cfg?.enablePriorBackup
-                  ? "Runs before DML"
-                  : "Not enabled"
-            }
-          />
-          <PipelineStep
-            step="3. Rollout Execution"
+            step="2. Rollout Execution"
             state={
               selectedTicket.status === "succeeded"
                 ? "done"
-                : selectedTicket.status === "failed"
+                : selectedTicket.status === "failed" || selectedTicket.status === "needs_reconciliation"
                   ? "failed"
-                  : selectedTicket.status === "queued"
+                  : isRunningOrQueued
                     ? "active"
                     : "skipped"
             }
             detail={
-              selectedTicket.status === "queued"
-                ? cfg?.scheduledAt
-                  ? `Scheduled ${cfg.scheduledAt}`
-                  : "Awaiting manual trigger"
-                : `${cfg?.transactionMode === "autocommit" ? "Autocommit" : "Single TX"}`
+              selectedTicket.status === "running"
+                ? "Executing against PostgreSQL…"
+                : selectedTicket.status === "queued"
+                  ? cfg?.scheduledAt
+                    ? `Scheduled ${cfg.scheduledAt}`
+                    : cfg?.timing === "manual"
+                      ? "Awaiting manual trigger"
+                      : "Queued for worker"
+                  : `${cfg?.transactionMode === "autocommit" ? "Autocommit" : "Single TX"}`
             }
           />
           <PipelineStep
-            step="4. Rollback Readiness"
-            state={selectedTicket.rollbackSql || selectedTicket.priorBackupArtifact ? "done" : "skipped"}
-            detail={
-              selectedTicket.rollbackSql
-                ? "Rollback SQL attached"
-                : selectedTicket.priorBackupArtifact
-                  ? "Prior snapshot available"
-                  : "Manual compensation"
-            }
+            step="3. Rollback Readiness"
+            state={selectedTicket.rollbackSql ? "done" : "skipped"}
+            detail={selectedTicket.rollbackSql ? "Rollback SQL attached" : "Compensate via new ticket"}
           />
         </div>
 
         <div className="grid gap-5">
+          {/* Manual Reconciliation Box when outcome is uncertain (PRD 7.2 / Spec 4.2) */}
+          {selectedTicket.status === "needs_reconciliation" && (
+            <section className="rounded-lg border border-[#d9c99e] bg-[#fdf9ec] p-5 text-xs text-[#6e5314]">
+              <h2 className="text-sm font-bold">Manual database outcome verification required</h2>
+              <p className="mt-1 leading-relaxed">
+                Execution was interrupted or the PostgreSQL <code className="font-mono">COMMIT</code> acknowledgement was
+                lost. PGOne <strong>never automatically replays</strong> uncertain write operations. Inspect{" "}
+                <code className="font-mono">{selectedTicket.databaseName}</code> in the SQL Workbench or Catalog first,
+                then record your verification conclusion below.
+              </p>
+              {selectedTicket.errorMessage && (
+                <p className="mt-2 rounded border border-[#e6d9b8] bg-card px-3 py-2 font-mono text-[11px]">
+                  {selectedTicket.errorMessage}
+                </p>
+              )}
+
+              <form onSubmit={(e) => void handleReconcile(e, selectedTicket)} className="mt-4 grid gap-3 sm:grid-cols-[220px_1fr_auto]">
+                <Select
+                  value={reconcileOutcome}
+                  onValueChange={(v) => {
+                    if (v) setReconcileOutcome(v as "succeeded" | "failed");
+                  }}
+                >
+                  <SelectTrigger className="bg-card text-foreground" aria-label="Verified outcome">
+                    <SelectValue>
+                      {(v: string | null) =>
+                        v === "failed" ? "Confirmed NOT committed" : "Confirmed committed"
+                      }
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="succeeded">Confirmed committed in DB</SelectItem>
+                    <SelectItem value="failed">Confirmed rolled back / not applied</SelectItem>
+                  </SelectContent>
+                </Select>
+
+                <Input
+                  value={reconcileNote}
+                  onChange={(e) => setReconcileNote(e.target.value)}
+                  placeholder="Verification note (e.g. Checked orders row #90043 in SQL workbench — status is paid)"
+                  className="bg-card text-foreground"
+                  aria-label="Reconciliation verification note"
+                  required
+                />
+
+                <Button type="submit" disabled={actionBusy || !reconcileNote.trim()}>
+                  {actionBusy ? "Saving…" : "Record verification"}
+                </Button>
+              </form>
+            </section>
+          )}
+
           {/* Target Snapshot & Execution Configuration */}
           <section className="rounded-lg border border-border bg-card p-5">
             <h2 className="mb-3 text-sm font-semibold">Immutable target snapshot &amp; execution policy</h2>
@@ -911,12 +1258,17 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
               <div>
                 <dt className="text-muted-foreground">Target</dt>
                 <dd className="mt-0.5 font-mono font-semibold">
-                  {server.name} / {selectedTicket.databaseName}
+                  {selectedTicket.targetSnapshot?.serverName ?? server.name} / {selectedTicket.databaseName}
+                  {selectedTicket.targetSnapshot?.databaseOid
+                    ? ` (OID ${selectedTicket.targetSnapshot.databaseOid})`
+                    : ""}
                 </dd>
               </div>
               <div>
                 <dt className="text-muted-foreground">Execution role</dt>
-                <dd className="mt-0.5 font-mono">{selectedTicket.executionRole}</dd>
+                <dd className="mt-0.5 font-mono">
+                  {selectedTicket.executionRole} · by {selectedTicket.createdBy}
+                </dd>
               </div>
               <div>
                 <dt className="text-muted-foreground">Transaction &amp; timeouts</dt>
@@ -926,15 +1278,16 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
                 </dd>
               </div>
               <div>
-                <dt className="text-muted-foreground">Duration</dt>
+                <dt className="text-muted-foreground">Duration &amp; Job</dt>
                 <dd className="mt-0.5 font-mono">
                   {selectedTicket.durationMs !== undefined ? `${selectedTicket.durationMs} ms` : "Pending rollout"}
+                  {selectedTicket.jobId ? ` · ${selectedTicket.jobId}` : ""}
                 </dd>
               </div>
-              {selectedTicket.priorBackupArtifact && (
-                <div className="sm:col-span-4 rounded-md border border-[#a9d5ba] bg-[#edf8f1] px-3 py-2 text-[#1b6539]">
-                  <span className="font-semibold">Prior Backup snapshot: </span>
-                  <span className="font-mono">{selectedTicket.priorBackupArtifact}</span>
+              {selectedTicket.reconciliationNote && (
+                <div className="sm:col-span-4 rounded-md border border-border bg-[#fbfbf9] px-3 py-2">
+                  <span className="font-semibold">Manual reconciliation ({selectedTicket.reconciledBy}): </span>
+                  <span>{selectedTicket.reconciliationNote}</span>
                 </div>
               )}
               <div className="sm:col-span-4 border-t border-border pt-3">
@@ -944,9 +1297,19 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
             </dl>
           </section>
 
-          {selectedTicket.errorMessage && (
+          {selectedTicket.status === "failed" && selectedTicket.errorMessage && (
             <div className="rounded-r-md border-l-[3px] border-destructive bg-[#fcf0f1] p-4 text-xs text-[#812231]">
-              <p className="font-semibold">Execution failed</p>
+              <p className="font-semibold">
+                Execution failed{selectedTicket.failedStage ? ` (stage: ${selectedTicket.failedStage})` : ""}
+                {selectedTicket.errorCode ? ` · ${selectedTicket.errorCode}` : ""}
+              </p>
+              <p className="mt-1 font-mono">{selectedTicket.errorMessage}</p>
+            </div>
+          )}
+
+          {selectedTicket.status === "cancelled" && selectedTicket.errorMessage && (
+            <div className="rounded-md border border-border bg-[#fbfbf9] p-4 text-xs text-muted-foreground">
+              <p className="font-semibold text-foreground">Rollout cancelled</p>
               <p className="mt-1 font-mono">{selectedTicket.errorMessage}</p>
             </div>
           )}
@@ -974,22 +1337,50 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
               <h2 className="mb-2.5 text-sm font-semibold">Statement execution log</h2>
               <ul className="divide-y divide-border rounded-md border border-border text-xs">
                 {selectedTicket.statements.map((st) => (
-                  <li key={st.index} className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
-                    <span className="font-mono">
-                      Statement #{st.index} · <strong>{st.tag}</strong>
-                    </span>
-                    <div className="flex items-center gap-2">
-                      {st.affectedRows !== undefined && (
-                        <span className="font-mono text-muted-foreground">{st.affectedRows} row(s)</span>
-                      )}
-                      {st.uncommitted ? (
-                        <Badge variant="warn">Uncommitted (rolled back)</Badge>
-                      ) : st.tag.startsWith("FAILED") ? (
-                        <Badge variant="error">Aborted</Badge>
-                      ) : (
-                        <Badge variant="ok">Committed</Badge>
-                      )}
+                  <li key={st.index} className="px-3.5 py-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono">
+                        Statement #{st.index} · <strong>{st.tag}</strong>
+                      </span>
+                      <div className="flex items-center gap-2">
+                        {st.affectedRows !== undefined && (
+                          <span className="font-mono text-muted-foreground">{st.affectedRows} row(s)</span>
+                        )}
+                        {selectedTicket.status === "needs_reconciliation" ? (
+                          <Badge variant="warn">Outcome uncertain</Badge>
+                        ) : st.uncommitted ? (
+                          <Badge variant="warn">Uncommitted (rolled back)</Badge>
+                        ) : st.tag.startsWith("FAILED") ? (
+                          <Badge variant="error">Aborted</Badge>
+                        ) : (
+                          <Badge variant="ok">Committed</Badge>
+                        )}
+                      </div>
                     </div>
+                    {st.errorMessage && (
+                      <p className="mt-1 font-mono text-[11px] text-destructive">{st.errorMessage}</p>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+
+          {/* Persisted Status & Audit Timeline */}
+          {selectedTicket.timeline && selectedTicket.timeline.length > 0 && (
+            <section className="rounded-lg border border-border bg-card p-5">
+              <h2 className="mb-2.5 text-sm font-semibold">Status &amp; audit timeline</h2>
+              <ul className="divide-y divide-border rounded-md border border-border text-xs">
+                {selectedTicket.timeline.map((evt) => (
+                  <li key={evt.id} className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
+                    <div className="min-w-0">
+                      <span className="font-mono font-semibold">{evt.action}</span>
+                      <span className="ml-2 text-muted-foreground">by {evt.actor}</span>
+                      <p className="mt-0.5 text-muted-foreground">{evt.detail}</p>
+                    </div>
+                    <span className="font-mono text-[11px] text-muted-foreground">
+                      {new Date(evt.createdAt).toLocaleString()}
+                    </span>
                   </li>
                 ))}
               </ul>
@@ -1003,11 +1394,7 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
   // ============================================================================
   // VIEW C: Ticket List
   // ============================================================================
-  const filteredTickets = ws.tickets.filter((t) => {
-    if (statusFilter !== "all" && t.status !== statusFilter) return false;
-    if (kindFilter !== "all" && t.kind !== kindFilter) return false;
-    return true;
-  });
+  const tickets = ticketsListQuery.data ?? [];
 
   return (
     <section className="w-full min-w-0" aria-labelledby="tickets-heading">
@@ -1017,8 +1404,8 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
             Change tickets
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Audited DDL migrations &amp; DML data changes with SQL Review, prior backup snapshots, and rollout policies
-            on <strong>{server.name}</strong>.
+            Audited DDL migrations &amp; DML data changes with SQL policy review and transactional rollout tracking on{" "}
+            <strong>{server.name}</strong>.
           </p>
         </div>
         <Button render={<Link to={`${base}/tickets/new`} />} className="min-h-10 px-4">
@@ -1026,8 +1413,33 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
         </Button>
       </div>
 
-      {/* Filters */}
+      {/* Filters: Database / Status / Workflow / Number or Title Search */}
       <div className="mb-4 flex flex-wrap items-center gap-3 text-xs">
+        <Select
+          value={dbFilter}
+          onValueChange={(v) => {
+            if (v) setDbFilter(v);
+          }}
+        >
+          <SelectTrigger className="h-8 w-44 bg-card" aria-label="Filter by database">
+            <SelectValue>
+              {(v: string | null) => {
+                if (!v || v === "all") return "All databases";
+                const match = userDbs.find((d) => d.id === v);
+                return match ? `DB: ${match.name}` : "Database";
+              }}
+            </SelectValue>
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">All databases</SelectItem>
+            {userDbs.map((d) => (
+              <SelectItem key={d.id} value={d.id}>
+                <span className="font-mono">{d.name}</span>
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+
         <Select
           value={statusFilter}
           onValueChange={(v) => {
@@ -1040,8 +1452,10 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
           <SelectContent>
             <SelectItem value="all">All statuses</SelectItem>
             <SelectItem value="succeeded">Succeeded</SelectItem>
+            <SelectItem value="running">Running</SelectItem>
             <SelectItem value="queued">Queued / Scheduled</SelectItem>
             <SelectItem value="failed">Failed</SelectItem>
+            <SelectItem value="needs_reconciliation">Needs check</SelectItem>
             <SelectItem value="cancelled">Cancelled</SelectItem>
             <SelectItem value="draft">Draft</SelectItem>
           </SelectContent>
@@ -1062,39 +1476,59 @@ export function TicketsPage({ server, createMode = false }: { server: MockServer
             <SelectItem value="DDL">DDL (Schema Migration)</SelectItem>
           </SelectContent>
         </Select>
+
+        <Input
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          placeholder="Search #number, title, or reason…"
+          aria-label="Search tickets"
+          className="h-8 w-60 bg-card text-xs"
+        />
       </div>
 
       <div className="overflow-hidden rounded-lg border border-border bg-card">
-        <ul className="divide-y divide-border">
-          {filteredTickets.map((t) => (
-            <li key={t.id}>
-              <Link
-                to={`${base}/tickets/${t.id}`}
-                className="flex flex-wrap items-center justify-between gap-4 px-5 py-4 hover:bg-accent/50"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono text-xs text-muted-foreground">#{t.number}</span>
-                    <Badge variant="mono">{t.kind}</Badge>
-                    <span className="font-semibold text-sm">{t.title}</span>
-                    {t.priorBackupArtifact && <Badge variant="ok">Prior backup</Badge>}
-                    {t.config?.transactionMode === "autocommit" && <Badge variant="neutral">Autocommit</Badge>}
+        {ticketsListQuery.isLoading ? (
+          <p className="px-5 py-6 text-xs text-muted-foreground">Loading change tickets…</p>
+        ) : tickets.length === 0 ? (
+          <div className="px-5 py-8 text-center text-xs text-muted-foreground">
+            <p className="font-semibold text-foreground">No matching change tickets</p>
+            <p className="mt-1">
+              Create a new DDL or DML ticket, or carry a write statement from the SQL Workbench to execute and audit it
+              here.
+            </p>
+          </div>
+        ) : (
+          <ul className="divide-y divide-border">
+            {tickets.map((t) => (
+              <li key={t.id}>
+                <Link
+                  to={`${base}/tickets/${t.id}`}
+                  className="flex flex-wrap items-center justify-between gap-4 px-5 py-4 hover:bg-accent/50"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-xs text-muted-foreground">#{t.number}</span>
+                      <Badge variant="mono">{t.kind}</Badge>
+                      <span className="font-semibold text-sm">{t.title}</span>
+                      {t.config?.transactionMode === "autocommit" && <Badge variant="neutral">Autocommit</Badge>}
+                    </div>
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      Database: <span className="font-mono">{t.databaseName}</span> · Role:{" "}
+                      <span className="font-mono">{t.executionRole}</span> · Reason: {t.reason} ·{" "}
+                      {new Date(t.createdAt).toLocaleString()}
+                    </p>
                   </div>
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    Database: <span className="font-mono">{t.databaseName}</span> · Reason: {t.reason} ·{" "}
-                    {new Date(t.createdAt).toLocaleString()}
-                  </p>
-                </div>
-                <div className="flex items-center gap-3">
-                  {t.durationMs !== undefined && (
-                    <span className="font-mono text-xs text-muted-foreground">{t.durationMs} ms</span>
-                  )}
-                  <TicketStatusBadge status={t.status} />
-                </div>
-              </Link>
-            </li>
-          ))}
-        </ul>
+                  <div className="flex items-center gap-3">
+                    {t.durationMs !== undefined && (
+                      <span className="font-mono text-xs text-muted-foreground">{t.durationMs} ms</span>
+                    )}
+                    <TicketStatusBadge status={t.status} />
+                  </div>
+                </Link>
+              </li>
+            ))}
+          </ul>
+        )}
       </div>
     </section>
   );
@@ -1111,9 +1545,9 @@ function PipelineStep({
 }) {
   const badgeMap = {
     done: <Badge variant="ok">Done</Badge>,
-    active: <Badge variant="default">Queued</Badge>,
+    active: <Badge variant="default">Active</Badge>,
     pending: <Badge variant="warn">Pending</Badge>,
-    failed: <Badge variant="error">Failed</Badge>,
+    failed: <Badge variant="error">Attention</Badge>,
     skipped: <Badge variant="neutral">Skipped</Badge>,
   }[state];
 

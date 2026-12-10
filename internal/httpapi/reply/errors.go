@@ -62,6 +62,26 @@ func HandleError(c *echo.Context, err error) {
 		status, body.Code, body.Message = http.StatusNotFound, "role_not_found", "The requested PostgreSQL role does not exist on this server."
 	case errors.Is(err, biz.ErrSuperuserImmutable):
 		status, body.Code, body.Message = http.StatusForbidden, "superuser_immutable", "Superuser roles are read-only in PGOne."
+	case errors.Is(err, biz.ErrTicketNotFound):
+		status, body.Code, body.Message = http.StatusNotFound, "ticket_not_found", "The requested change ticket does not exist on this server."
+	case errors.Is(err, biz.ErrJobNotFound):
+		status, body.Code, body.Message = http.StatusNotFound, "job_not_found", "The requested background job does not exist on this server."
+	case errors.Is(err, biz.ErrTicketImmutable):
+		status, body.Code, body.Message = http.StatusConflict, "ticket_immutable", "Submitted tickets are immutable. Clone into a new draft to make further changes."
+	case errors.Is(err, biz.ErrRevisionConflict):
+		status, body.Code, body.Message = http.StatusConflict, "revision_conflict", "This ticket draft was modified in another tab. Reload before saving."
+	case errors.Is(err, biz.ErrIdempotencyConflict):
+		status, body.Code, body.Message = http.StatusConflict, "idempotency_conflict", "Idempotency-Key was already used with a different ticket payload."
+	case errors.Is(err, biz.ErrRiskConfirmRequired):
+		status, body.Code, body.Message = http.StatusUnprocessableEntity, "risk_confirmation_required", "Explicitly confirm the SQL Review warnings before submitting this rollout."
+	case errors.Is(err, biz.ErrSQLPolicyBlocked):
+		status, body.Code, body.Message = http.StatusUnprocessableEntity, "sql_policy_blocked", err.Error()
+	case errors.Is(err, biz.ErrTargetChanged):
+		status, body.Code, body.Message = http.StatusConflict, "target_changed", "The target database or server identity changed since this ticket was created."
+	case errors.Is(err, biz.ErrInvalidJobState):
+		status, body.Code, body.Message = http.StatusConflict, "invalid_job_state", err.Error()
+	case errors.Is(err, biz.ErrActiveJobsRunning):
+		status, body.Code, body.Message = http.StatusConflict, "active_jobs_running", "Wait for or cancel all queued and running jobs on this server before retiring it."
 	case errors.Is(err, biz.ErrQueryRoleRequired):
 		status, body.Code, body.Message = http.StatusConflict, "query_role_required", "Configure a dedicated read-only query role in Server Settings before running SQL workbench queries."
 	case errors.Is(err, biz.ErrInitialized):

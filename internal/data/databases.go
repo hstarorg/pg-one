@@ -223,6 +223,29 @@ func (s *DatabaseRefStore) GetActive(ctx context.Context, serverID, databaseID s
 	return rec, true, nil
 }
 
+func (s *DatabaseRefStore) GetAny(ctx context.Context, serverID, databaseID string) (DatabaseRefRecord, bool, error) {
+	var rec DatabaseRefRecord
+	var seenMs int64
+	var retiredMs sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, server_id, postgres_oid, name, owner_name, last_seen_at, retired_at
+		FROM database_refs
+		WHERE server_id = ? AND id = ?
+	`, serverID, databaseID).Scan(&rec.ID, &rec.ServerID, &rec.PostgresOID, &rec.Name, &rec.OwnerName, &seenMs, &retiredMs)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DatabaseRefRecord{}, false, nil
+	}
+	if err != nil {
+		return DatabaseRefRecord{}, false, err
+	}
+	rec.LastSeenAt = time.UnixMilli(seenMs).UTC()
+	if retiredMs.Valid {
+		t := time.UnixMilli(retiredMs.Int64).UTC()
+		rec.RetiredAt = &t
+	}
+	return rec, true, nil
+}
+
 func newDatabaseRefID() (string, error) {
 	buf := make([]byte, 8)
 	if _, err := rand.Read(buf); err != nil {

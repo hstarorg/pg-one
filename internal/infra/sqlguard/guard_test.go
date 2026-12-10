@@ -98,3 +98,54 @@ func TestContainsSensitiveCredential(t *testing.T) {
 		t.Fatal("expected normal SELECT referencing password_hash column NOT to be flagged")
 	}
 }
+
+func TestSplitAndReviewTicketSQL(t *testing.T) {
+	t.Run("splits multi-statement batch respecting quotes and dollar-quoted strings", func(t *testing.T) {
+		raw := `
+			-- update customer
+			UPDATE public.customers SET note = 'semi;colon' WHERE id = 1;
+			INSERT INTO public.audit_notes (body) VALUES ($tag$line1; line2; COMMIT;$tag$);
+		`
+		res := sqlguard.SplitAndReviewTicketSQL(raw, "DML", "single_tx")
+		if res.HasErrors || res.HasWarnings {
+			t.Fatalf("expected clean DML batch, got findings: %+v", res.Findings)
+		}
+		if len(res.Statements) != 2 {
+			t.Fatalf("len(Statements) = %d, want 2: %+v", len(res.Statements), res.Statements)
+		}
+	})
+
+	t.Run("blocks explicit transaction control and cluster database DDL", func(t *testing.T) {
+		resTx := sqlguard.SplitAndReviewTicketSQL("BEGIN; UPDATE public.orders SET status = 'paid' WHERE id = 1; COMMIT;", "DML", "single_tx")
+		if !resTx.HasErrors {
+			t.Fatalf("expected explicit BEGIN/COMMIT to produce blocking error")
+		}
+		resDb := sqlguard.SplitAndReviewTicketSQL("CREATE DATABASE rogue_db;", "DDL", "single_tx")
+		if !resDb.HasErrors {
+			t.Fatalf("expected CREATE DATABASE to produce blocking error")
+		}
+	})
+
+	t.Run("blocks CONCURRENTLY in single_tx but allows in autocommit", func(t *testing.T) {
+		sql := "CREATE INDEX CONCURRENTLY idx_orders_cust ON public.orders (customer_id);"
+		resSingle := sqlguard.SplitAndReviewTicketSQL(sql, "DDL", "single_tx")
+		if !resSingle.HasErrors {
+			t.Fatalf("expected CONCURRENTLY in single_tx to fail")
+		}
+		resAuto := sqlguard.SplitAndReviewTicketSQL(sql, "DDL", "autocommit")
+		if resAuto.HasErrors {
+			t.Fatalf("expected CONCURRENTLY in autocommit to pass, got: %+v", resAuto.Findings)
+		}
+	})
+
+	t.Run("flags unscoped UPDATE/DELETE and DROP/TRUNCATE as warnings requiring confirmation", func(t *testing.T) {
+		resUnscoped := sqlguard.SplitAndReviewTicketSQL("DELETE FROM public.temp_logs;", "DML", "single_tx")
+		if resUnscoped.HasErrors || !resUnscoped.RequiresConfirm {
+			t.Fatalf("expected unscoped DELETE to require confirmation, got: %+v", resUnscoped)
+		}
+		resDrop := sqlguard.SplitAndReviewTicketSQL("DROP TABLE IF EXISTS public.legacy_items;", "DDL", "single_tx")
+		if resDrop.HasErrors || !resDrop.RequiresConfirm {
+			t.Fatalf("expected DROP TABLE to require confirmation, got: %+v", resDrop)
+		}
+	})
+}

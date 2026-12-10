@@ -1,0 +1,1265 @@
+package biz
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/hstarorg/pg-one/internal/data"
+	"github.com/hstarorg/pg-one/internal/data/postgres"
+	"github.com/hstarorg/pg-one/internal/infra/secretbox"
+	"github.com/hstarorg/pg-one/internal/infra/sqlguard"
+)
+
+var (
+	ErrTicketNotFound      = errors.New("ticket not found")
+	ErrJobNotFound         = errors.New("job not found")
+	ErrTicketImmutable     = errors.New("ticket is already submitted and immutable")
+	ErrRevisionConflict    = errors.New("ticket draft revision conflict")
+	ErrIdempotencyConflict = errors.New("idempotency key conflict")
+	ErrRiskConfirmRequired = errors.New("explicit risk confirmation required for SQL review warnings")
+	ErrSQLPolicyBlocked    = errors.New("ticket SQL blocked by policy review")
+	ErrTargetChanged       = errors.New("ticket target snapshot changed")
+	ErrInvalidJobState     = errors.New("job state does not allow this operation")
+)
+
+type PostgresTicketExecutor interface {
+	Execute(ctx context.Context, ep postgres.Endpoint, plan postgres.TicketExecutionPlan) postgres.TicketExecutionOutcome
+}
+
+type TicketConfig struct {
+	Timing                string `json:"timing"` // "immediate" | "scheduled" | "manual"
+	ScheduledAt           string `json:"scheduledAt,omitempty"`
+	TransactionMode       string `json:"transactionMode"`     // "single_tx" | "autocommit"
+	StatementTimeoutSec   int    `json:"statementTimeoutSec"` // default 300
+	LockTimeoutSec        int    `json:"lockTimeoutSec"`      // default 5
+	SkipSQLReviewWarnings bool   `json:"skipSqlReviewWarnings,omitempty"`
+}
+
+type TicketTargetSnapshot struct {
+	ServerID         string `json:"serverId"`
+	ServerName       string `json:"serverName"`
+	TargetRevision   int64  `json:"targetRevision"`
+	SystemIdentifier string `json:"systemIdentifier,omitempty"`
+	DatabaseID       string `json:"databaseId"`
+	DatabaseOID      int64  `json:"databaseOid"`
+	DatabaseName     string `json:"databaseName"`
+	ExecutionRole    string `json:"executionRole"`
+}
+
+type TicketJobPayload struct {
+	TicketID   string       `json:"ticketId"`
+	TicketNum  int64        `json:"ticketNumber"`
+	Kind       string       `json:"kind"`
+	Statements []string     `json:"statements"`
+	Config     TicketConfig `json:"config"`
+}
+
+type TicketJobResult struct {
+	FailedStage       string                           `json:"failedStage,omitempty"`
+	ConfirmedRollback bool                             `json:"confirmedRollback,omitempty"`
+	ObservedDBOID     int64                            `json:"observedDbOid,omitempty"`
+	Statements        []postgres.TicketStatementResult `json:"statements"`
+}
+
+type JobDTO struct {
+	ID                 string                           `json:"id"`
+	ServerID           string                           `json:"serverId"`
+	DatabaseID         string                           `json:"databaseId,omitempty"`
+	Kind               string                           `json:"kind"`
+	Status             string                           `json:"status"`
+	AvailableAt        string                           `json:"availableAt"`
+	ClaimedAt          string                           `json:"claimedAt,omitempty"`
+	CancelRequestedAt  string                           `json:"cancelRequestedAt,omitempty"`
+	FinishedAt         string                           `json:"finishedAt,omitempty"`
+	DurationMs         *int64                           `json:"durationMs,omitempty"`
+	ErrorCode          string                           `json:"errorCode,omitempty"`
+	ErrorMessage       string                           `json:"errorMessage,omitempty"`
+	FailedStage        string                           `json:"failedStage,omitempty"`
+	ConfirmedRollback  bool                             `json:"confirmedRollback,omitempty"`
+	Statements         []postgres.TicketStatementResult `json:"statements,omitempty"`
+	ReconciledBy       string                           `json:"reconciledBy,omitempty"`
+	ReconciledAt       string                           `json:"reconciledAt,omitempty"`
+	ReconciliationNote string                           `json:"reconciliationNote,omitempty"`
+	CreatedAt          string                           `json:"createdAt"`
+}
+
+type TicketDTO struct {
+	ID                 string                   `json:"id"`
+	Number             int64                    `json:"number"`
+	ServerID           string                   `json:"serverId"`
+	DatabaseID         string                   `json:"databaseId"`
+	DatabaseName       string                   `json:"databaseName"`
+	Kind               string                   `json:"kind"`
+	Status             string                   `json:"status"`
+	Title              string                   `json:"title"`
+	Reason             string                   `json:"reason"`
+	SQLText            string                   `json:"sqlText"`
+	RollbackSQL        string                   `json:"rollbackSql,omitempty"`
+	ParentTicketNumber *int64                   `json:"parentTicketNumber,omitempty"`
+	Config             TicketConfig             `json:"config"`
+	ReviewFindings     []sqlguard.ReviewFinding `json:"reviewFindings"`
+	Revision           int64                    `json:"revision"`
+	SubmittedAt        string                   `json:"submittedAt,omitempty"`
+	JobID              string                   `json:"jobId,omitempty"`
+	TargetSnapshot     *TicketTargetSnapshot    `json:"targetSnapshot,omitempty"`
+	ExecutionRole      string                   `json:"executionRole"`
+	CreatedBy          string                   `json:"createdBy"`
+	CreatedAt          string                   `json:"createdAt"`
+	UpdatedAt          string                   `json:"updatedAt"`
+	DurationMs         *int64                   `json:"durationMs,omitempty"`
+	ErrorCode          string                   `json:"errorCode,omitempty"`
+	ErrorMessage       string                   `json:"errorMessage,omitempty"`
+	FailedStage        string                   `json:"failedStage,omitempty"`
+	Statements         []postgres.TicketStatementResult `json:"statements,omitempty"`
+	ReconciledBy       string                   `json:"reconciledBy,omitempty"`
+	ReconciledAt       string                   `json:"reconciledAt,omitempty"`
+	ReconciliationNote string                   `json:"reconciliationNote,omitempty"`
+	Timeline           []AuditEvent             `json:"timeline,omitempty"`
+}
+
+type ReviewTicketSQLRequest struct {
+	DatabaseID      string `json:"databaseId,omitempty"`
+	Kind            string `json:"kind"`
+	TransactionMode string `json:"transactionMode"`
+	SQLText         string `json:"sqlText"`
+}
+
+type CreateTicketRequest struct {
+	DatabaseID         string       `json:"databaseId"`
+	Kind               string       `json:"kind"`
+	Title              string       `json:"title"`
+	Reason             string       `json:"reason"`
+	SQLText            string       `json:"sqlText"`
+	RollbackSQL        string       `json:"rollbackSql,omitempty"`
+	ParentTicketNumber *int64       `json:"parentTicketNumber,omitempty"`
+	Config             TicketConfig `json:"config"`
+	AsDraft            bool         `json:"asDraft"`
+	ConfirmWarnings    bool         `json:"confirmWarnings"`
+}
+
+type UpdateDraftTicketRequest struct {
+	DatabaseID  string       `json:"databaseId"`
+	Kind        string       `json:"kind"`
+	Title       string       `json:"title"`
+	Reason      string       `json:"reason"`
+	SQLText     string       `json:"sqlText"`
+	RollbackSQL string       `json:"rollbackSql,omitempty"`
+	Config      TicketConfig `json:"config"`
+	Revision    int64        `json:"revision"`
+}
+
+type ExecuteTicketRequest struct {
+	Revision        int64 `json:"revision,omitempty"`
+	ConfirmWarnings bool  `json:"confirmWarnings,omitempty"`
+}
+
+type ReconcileJobRequest struct {
+	Outcome string `json:"outcome"` // "succeeded" | "failed"
+	Note    string `json:"note"`
+}
+
+type Tickets struct {
+	servers  *data.ServerStore
+	dbRefs   *data.DatabaseRefStore
+	store    *data.TicketStore
+	audit    *data.AuditStore
+	pgCat    PostgresCatalog
+	executor PostgresTicketExecutor
+	box      *secretbox.Box
+
+	workerOwner string
+	wakeCh      chan struct{}
+
+	mu         sync.Mutex
+	runningCtx map[string]context.CancelFunc // jobID -> cancelFunc
+}
+
+func NewTickets(
+	servers *data.ServerStore,
+	dbRefs *data.DatabaseRefStore,
+	store *data.TicketStore,
+	audit *data.AuditStore,
+	pgCat PostgresCatalog,
+	executor PostgresTicketExecutor,
+	box *secretbox.Box,
+) *Tickets {
+	ownerID, _ := newWorkerOwnerID()
+	return &Tickets{
+		servers:     servers,
+		dbRefs:      dbRefs,
+		store:       store,
+		audit:       audit,
+		pgCat:       pgCat,
+		executor:    executor,
+		box:         box,
+		workerOwner: ownerID,
+		wakeCh:      make(chan struct{}, 1),
+		runningCtx:  make(map[string]context.CancelFunc),
+	}
+}
+
+// StartWorker recovers any orphaned running jobs from a previous crash into needs_reconciliation
+// (without auto-replaying them) and runs the persistent job queue dispatcher until ctx is cancelled.
+func (t *Tickets) StartWorker(ctx context.Context) {
+	if n, err := t.store.RecoverOrphanedRunningJobs(ctx, t.workerOwner, time.Now().UTC()); err != nil {
+		slog.Error("recover orphaned jobs failed", "error", err)
+	} else if n > 0 {
+		slog.Warn("marked orphaned running jobs as needs_reconciliation", "count", n)
+	}
+
+	go t.workerLoop(ctx)
+}
+
+func (t *Tickets) notifyWorker() {
+	select {
+	case t.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (t *Tickets) ReviewSQL(ctx context.Context, serverID string, req ReviewTicketSQLRequest) (sqlguard.TicketBatchAnalysis, error) {
+	_, found, err := t.servers.GetActive(ctx, strings.TrimSpace(serverID))
+	if err != nil {
+		return sqlguard.TicketBatchAnalysis{}, err
+	}
+	if !found {
+		return sqlguard.TicketBatchAnalysis{}, ErrServerNotFound
+	}
+	kind := normalizeTicketKind(req.Kind)
+	txMode := normalizeTxMode(req.TransactionMode)
+	return sqlguard.SplitAndReviewTicketSQL(req.SQLText, kind, txMode), nil
+}
+
+func (t *Tickets) List(ctx context.Context, serverID string, filter data.TicketFilter) ([]TicketDTO, error) {
+	// Allow listing historical tickets even after a server is retired (spec 3.1 / PRD 7.3)
+	_, found, err := t.servers.GetAny(ctx, strings.TrimSpace(serverID))
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, ErrServerNotFound
+	}
+	records, err := t.store.ListTickets(ctx, strings.TrimSpace(serverID), filter)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]TicketDTO, 0, len(records))
+	for _, rec := range records {
+		out = append(out, toTicketDTO(rec, nil))
+	}
+	return out, nil
+}
+
+func (t *Tickets) Get(ctx context.Context, serverID, ticketID string) (TicketDTO, error) {
+	_, found, err := t.servers.GetAny(ctx, strings.TrimSpace(serverID))
+	if err != nil {
+		return TicketDTO{}, err
+	}
+	if !found {
+		return TicketDTO{}, ErrServerNotFound
+	}
+	rec, found, err := t.store.GetTicket(ctx, strings.TrimSpace(serverID), strings.TrimSpace(ticketID))
+	if err != nil {
+		return TicketDTO{}, err
+	}
+	if !found {
+		return TicketDTO{}, ErrTicketNotFound
+	}
+
+	var timeline []AuditEvent
+	if rec.JobID != "" && t.audit != nil {
+		events, aErr := t.audit.ListByJob(ctx, rec.ServerID, rec.JobID)
+		if aErr == nil {
+			timeline = make([]AuditEvent, 0, len(events))
+			for _, e := range events {
+				timeline = append(timeline, AuditEvent{
+					ID:        e.ID,
+					ActorType: e.ActorType,
+					Actor:     e.ActorName,
+					Action:    e.Action,
+					Outcome:   e.Outcome,
+					Target:    e.Target,
+					Detail:    e.Detail,
+					CreatedAt: e.CreatedAt.UTC().Format(time.RFC3339),
+				})
+			}
+		}
+	}
+	return toTicketDTO(rec, timeline), nil
+}
+
+func (t *Tickets) GetJob(ctx context.Context, serverID, jobID string) (JobDTO, error) {
+	_, found, err := t.servers.GetAny(ctx, strings.TrimSpace(serverID))
+	if err != nil {
+		return JobDTO{}, err
+	}
+	if !found {
+		return JobDTO{}, ErrServerNotFound
+	}
+	job, found, err := t.store.GetJob(ctx, strings.TrimSpace(serverID), strings.TrimSpace(jobID))
+	if err != nil {
+		return JobDTO{}, err
+	}
+	if !found {
+		return JobDTO{}, ErrJobNotFound
+	}
+	return toJobDTO(job), nil
+}
+
+func (t *Tickets) Create(
+	ctx context.Context,
+	actor, serverID, idempotencyKey string,
+	req CreateTicketRequest,
+) (TicketDTO, bool, error) {
+	srv, dbRef, err := t.resolveActiveTarget(ctx, serverID, req.DatabaseID)
+	if err != nil {
+		return TicketDTO{}, false, err
+	}
+
+	kind, title, reason, sqlText, cfg, analysis, err := validateTicketFields(
+		req.Kind, req.Title, req.Reason, req.SQLText, req.Config, req.AsDraft, req.ConfirmWarnings,
+	)
+	if err != nil {
+		return TicketDTO{}, false, err
+	}
+
+	cfgBytes, _ := json.Marshal(cfg)
+	revBytes, _ := json.Marshal(analysis.Findings)
+
+	if req.AsDraft {
+		draft, err := t.store.CreateDraft(ctx, data.TicketRecord{
+			ServerID:           srv.ID,
+			DatabaseID:         dbRef.ID,
+			DatabaseName:       dbRef.Name,
+			Kind:               kind,
+			Title:              title,
+			Reason:             reason,
+			SQLText:            sqlText,
+			RollbackSQL:        strings.TrimSpace(req.RollbackSQL),
+			ParentTicketNumber: req.ParentTicketNumber,
+			ConfigJSON:         string(cfgBytes),
+			ReviewJSON:         string(revBytes),
+			ExecutionRole:      srv.AdminConn.Username,
+			CreatedBy:          actor,
+		})
+		if err != nil {
+			return TicketDTO{}, false, err
+		}
+		return toTicketDTO(draft, nil), false, nil
+	}
+
+	snapshot := TicketTargetSnapshot{
+		ServerID:         srv.ID,
+		ServerName:       srv.Name,
+		TargetRevision:   int64(srv.TargetRevision),
+		SystemIdentifier: srv.SystemIdentifier,
+		DatabaseID:       dbRef.ID,
+		DatabaseOID:      dbRef.PostgresOID,
+		DatabaseName:     dbRef.Name,
+		ExecutionRole:    srv.AdminConn.Username,
+	}
+	snapBytes, _ := json.Marshal(snapshot)
+
+	availAt, err := computeAvailableAt(cfg, time.Now().UTC())
+	if err != nil {
+		return TicketDTO{}, false, err
+	}
+
+	opKey := strings.TrimSpace(idempotencyKey)
+	if opKey == "" {
+		opKey, _ = newWorkerOwnerID()
+	}
+	reqHash := hashTicketRequest(srv.ID, dbRef.ID, kind, title, reason, sqlText, cfg)
+
+	payloadBytes, _ := json.Marshal(TicketJobPayload{
+		Kind:       kind,
+		Statements: analysis.Statements,
+		Config:     cfg,
+	})
+
+	job := data.JobRecord{
+		ServerID:       srv.ID,
+		DatabaseID:     dbRef.ID,
+		Kind:           "ticket",
+		Status:         "queued",
+		ActorType:      "admin",
+		ActorName:      actor,
+		OperationKey:   opKey,
+		RequestHash:    reqHash,
+		Payload:        string(payloadBytes),
+		TargetSnapshot: string(snapBytes),
+		AvailableAt:    availAt,
+	}
+
+	auditEvt := data.AuditEventRecord{
+		ServerID:       srv.ID,
+		DatabaseID:     dbRef.ID,
+		ActorType:      "admin",
+		ActorName:      actor,
+		Action:         "ticket.submitted",
+		Outcome:        "succeeded",
+		Target:         fmt.Sprintf("%s/%s", srv.Name, dbRef.Name),
+		TargetSnapshot: string(snapBytes),
+		Detail:         fmt.Sprintf("Submitted %s ticket %q (%d statement(s), mode=%s, timing=%s)", kind, title, len(analysis.Statements), cfg.TransactionMode, cfg.Timing),
+	}
+
+	created, dedup, err := t.store.CreateAndSubmit(ctx, data.TicketRecord{
+		ServerID:           srv.ID,
+		DatabaseID:         dbRef.ID,
+		DatabaseName:       dbRef.Name,
+		Kind:               kind,
+		Title:              title,
+		Reason:             reason,
+		SQLText:            sqlText,
+		RollbackSQL:        strings.TrimSpace(req.RollbackSQL),
+		ParentTicketNumber: req.ParentTicketNumber,
+		ConfigJSON:         string(cfgBytes),
+		ReviewJSON:         string(revBytes),
+		TargetSnapshot:     string(snapBytes),
+		ExecutionRole:      srv.AdminConn.Username,
+		CreatedBy:          actor,
+	}, job, auditEvt)
+	if errors.Is(err, data.ErrIdempotencyConflict) {
+		return TicketDTO{}, false, ErrIdempotencyConflict
+	}
+	if err != nil {
+		return TicketDTO{}, false, err
+	}
+
+	if cfg.Timing == "immediate" {
+		t.notifyWorker()
+	}
+	dto, err := t.Get(ctx, srv.ID, created.ID)
+	if err != nil {
+		return toTicketDTO(created, nil), dedup, nil
+	}
+	return dto, dedup, nil
+}
+
+func (t *Tickets) UpdateDraft(
+	ctx context.Context,
+	serverID, ticketID string,
+	req UpdateDraftTicketRequest,
+) (TicketDTO, error) {
+	srv, dbRef, err := t.resolveActiveTarget(ctx, serverID, req.DatabaseID)
+	if err != nil {
+		return TicketDTO{}, err
+	}
+	kind, title, reason, sqlText, cfg, analysis, err := validateTicketFields(
+		req.Kind, req.Title, req.Reason, req.SQLText, req.Config, true, true,
+	)
+	if err != nil {
+		return TicketDTO{}, err
+	}
+
+	cfgBytes, _ := json.Marshal(cfg)
+	revBytes, _ := json.Marshal(analysis.Findings)
+
+	updated, err := t.store.UpdateDraft(ctx, data.TicketRecord{
+		ID:            strings.TrimSpace(ticketID),
+		ServerID:      srv.ID,
+		DatabaseID:    dbRef.ID,
+		DatabaseName:  dbRef.Name,
+		Kind:          kind,
+		Title:         title,
+		Reason:        reason,
+		SQLText:       sqlText,
+		RollbackSQL:   strings.TrimSpace(req.RollbackSQL),
+		ConfigJSON:    string(cfgBytes),
+		ReviewJSON:    string(revBytes),
+		ExecutionRole: srv.AdminConn.Username,
+	}, req.Revision)
+	if errors.Is(err, data.ErrTicketAlreadySubmitted) {
+		return TicketDTO{}, ErrTicketImmutable
+	}
+	if errors.Is(err, data.ErrTicketRevisionMismatch) {
+		return TicketDTO{}, ErrRevisionConflict
+	}
+	if err != nil {
+		if strings.Contains(err.Error(), "no rows") {
+			return TicketDTO{}, ErrTicketNotFound
+		}
+		return TicketDTO{}, err
+	}
+	return toTicketDTO(updated, nil), nil
+}
+
+// Execute either submits a saved draft ticket into the job queue OR promotes a staged/scheduled
+// queued ticket to run immediately.
+func (t *Tickets) Execute(
+	ctx context.Context,
+	actor, serverID, ticketID, idempotencyKey string,
+	req ExecuteTicketRequest,
+) (TicketDTO, error) {
+	srv, found, err := t.servers.GetActive(ctx, strings.TrimSpace(serverID))
+	if err != nil {
+		return TicketDTO{}, err
+	}
+	if !found {
+		return TicketDTO{}, ErrServerNotFound
+	}
+
+	existing, found, err := t.store.GetTicket(ctx, srv.ID, strings.TrimSpace(ticketID))
+	if err != nil {
+		return TicketDTO{}, err
+	}
+	if !found {
+		return TicketDTO{}, ErrTicketNotFound
+	}
+
+	// Case A: Already submitted & queued (e.g. manual stage or future scheduled window) -> promote to immediate execution
+	if existing.SubmittedAt != nil {
+		if existing.Job == nil {
+			return TicketDTO{}, ErrInvalidJobState
+		}
+		if existing.Job.Status == "queued" {
+			_, err := t.store.PromoteQueuedJobNow(ctx, srv.ID, existing.Job.ID, time.Now().UTC())
+			if err != nil {
+				return TicketDTO{}, err
+			}
+			t.notifyWorker()
+			return t.Get(ctx, srv.ID, existing.ID)
+		}
+		// If idempotencyKey matches existing job's operationKey, return idempotently
+		if strings.TrimSpace(idempotencyKey) != "" && existing.Job.OperationKey == strings.TrimSpace(idempotencyKey) {
+			return t.Get(ctx, srv.ID, existing.ID)
+		}
+		return TicketDTO{}, ErrTicketImmutable
+	}
+
+	// Case B: Draft ticket -> validate policies, snapshot target, and enqueue job
+	dbRef, found, err := t.dbRefs.GetActive(ctx, srv.ID, existing.DatabaseID)
+	if err != nil {
+		return TicketDTO{}, err
+	}
+	if !found {
+		return TicketDTO{}, ErrDatabaseNotFound
+	}
+
+	var cfg TicketConfig
+	_ = json.Unmarshal([]byte(existing.ConfigJSON), &cfg)
+	confirmWarnings := req.ConfirmWarnings || cfg.SkipSQLReviewWarnings
+
+	kind, title, reason, sqlText, normCfg, analysis, err := validateTicketFields(
+		existing.Kind, existing.Title, existing.Reason, existing.SQLText, cfg, false, confirmWarnings,
+	)
+	if err != nil {
+		return TicketDTO{}, err
+	}
+
+	// Explicit Execute call triggers immediate rollout unless scheduled in the future
+	availAt := time.Now().UTC()
+	if normCfg.Timing == "scheduled" {
+		if sched, sErr := computeAvailableAt(normCfg, availAt); sErr == nil && sched.After(availAt) {
+			availAt = sched
+		}
+	}
+
+	snapshot := TicketTargetSnapshot{
+		ServerID:         srv.ID,
+		ServerName:       srv.Name,
+		TargetRevision:   int64(srv.TargetRevision),
+		SystemIdentifier: srv.SystemIdentifier,
+		DatabaseID:       dbRef.ID,
+		DatabaseOID:      dbRef.PostgresOID,
+		DatabaseName:     dbRef.Name,
+		ExecutionRole:    srv.AdminConn.Username,
+	}
+	snapBytes, _ := json.Marshal(snapshot)
+	cfgBytes, _ := json.Marshal(normCfg)
+	revBytes, _ := json.Marshal(analysis.Findings)
+
+	opKey := strings.TrimSpace(idempotencyKey)
+	if opKey == "" {
+		opKey = "exec_" + existing.ID
+	}
+	reqHash := hashTicketRequest(srv.ID, dbRef.ID, kind, title, reason, sqlText, normCfg)
+
+	payloadBytes, _ := json.Marshal(TicketJobPayload{
+		TicketID:   existing.ID,
+		TicketNum:  existing.Number,
+		Kind:       kind,
+		Statements: analysis.Statements,
+		Config:     normCfg,
+	})
+
+	job := data.JobRecord{
+		ServerID:       srv.ID,
+		DatabaseID:     dbRef.ID,
+		Kind:           "ticket",
+		Status:         "queued",
+		ActorType:      "admin",
+		ActorName:      actor,
+		OperationKey:   opKey,
+		RequestHash:    reqHash,
+		Payload:        string(payloadBytes),
+		TargetSnapshot: string(snapBytes),
+		AvailableAt:    availAt,
+	}
+	auditEvt := data.AuditEventRecord{
+		ServerID:       srv.ID,
+		DatabaseID:     dbRef.ID,
+		ActorType:      "admin",
+		ActorName:      actor,
+		Action:         "ticket.submitted",
+		Outcome:        "succeeded",
+		Target:         fmt.Sprintf("%s/%s", srv.Name, dbRef.Name),
+		TargetSnapshot: string(snapBytes),
+		Detail:         fmt.Sprintf("Submitted draft #%d %q for execution (%d statement(s))", existing.Number, title, len(analysis.Statements)),
+	}
+
+	_, _, err = t.store.SubmitDraft(
+		ctx, srv.ID, existing.ID, req.Revision,
+		string(snapBytes), srv.AdminConn.Username, string(cfgBytes), string(revBytes),
+		job, auditEvt,
+	)
+	if errors.Is(err, data.ErrIdempotencyConflict) {
+		return TicketDTO{}, ErrIdempotencyConflict
+	}
+	if errors.Is(err, data.ErrTicketRevisionMismatch) {
+		return TicketDTO{}, ErrRevisionConflict
+	}
+	if errors.Is(err, data.ErrTicketAlreadySubmitted) {
+		return TicketDTO{}, ErrTicketImmutable
+	}
+	if err != nil {
+		return TicketDTO{}, err
+	}
+
+	t.notifyWorker()
+	return t.Get(ctx, srv.ID, existing.ID)
+}
+
+func (t *Tickets) CancelJob(ctx context.Context, actor, serverID, jobID string) (JobDTO, error) {
+	_, found, err := t.servers.GetAny(ctx, strings.TrimSpace(serverID))
+	if err != nil {
+		return JobDTO{}, err
+	}
+	if !found {
+		return JobDTO{}, ErrServerNotFound
+	}
+
+	job, found, err := t.store.RequestCancelJob(ctx, strings.TrimSpace(serverID), strings.TrimSpace(jobID), actor, time.Now().UTC())
+	if err != nil {
+		return JobDTO{}, err
+	}
+	if !found {
+		return JobDTO{}, ErrJobNotFound
+	}
+
+	// Signal live worker context immediately if job is currently executing in this process
+	t.mu.Lock()
+	cancelFn, running := t.runningCtx[job.ID]
+	t.mu.Unlock()
+	if running && cancelFn != nil {
+		cancelFn()
+	}
+
+	return toJobDTO(job), nil
+}
+
+func (t *Tickets) ReconcileJob(
+	ctx context.Context,
+	actor, serverID, jobID string,
+	req ReconcileJobRequest,
+) (JobDTO, error) {
+	_, found, err := t.servers.GetAny(ctx, strings.TrimSpace(serverID))
+	if err != nil {
+		return JobDTO{}, err
+	}
+	if !found {
+		return JobDTO{}, ErrServerNotFound
+	}
+
+	outcome := strings.TrimSpace(req.Outcome)
+	if outcome != "succeeded" && outcome != "failed" {
+		return JobDTO{}, &FieldError{
+			Field:   "outcome",
+			Message: "Select either 'succeeded' (confirmed committed) or 'failed' (confirmed rolled back).",
+		}
+	}
+	note := strings.TrimSpace(req.Note)
+	if note == "" {
+		return JobDTO{}, &FieldError{
+			Field:   "note",
+			Message: "Enter your verification note explaining what you observed on the target database.",
+		}
+	}
+
+	job, err := t.store.ReconcileJob(ctx, strings.TrimSpace(serverID), strings.TrimSpace(jobID), actor, outcome, note, time.Now().UTC())
+	if err != nil {
+		if strings.Contains(err.Error(), "not needs_reconciliation") {
+			return JobDTO{}, ErrInvalidJobState
+		}
+		if strings.Contains(err.Error(), "no rows") {
+			return JobDTO{}, ErrJobNotFound
+		}
+		return JobDTO{}, err
+	}
+	return toJobDTO(job), nil
+}
+
+// ============================================================================
+// Persistent Background Worker Loop
+// ============================================================================
+
+const (
+	workerPollInterval = 250 * time.Millisecond
+	workerLeaseTTL     = 30 * time.Second
+	workerRenewTick    = 5 * time.Second
+)
+
+func (t *Tickets) workerLoop(ctx context.Context) {
+	ticker := time.NewTicker(workerPollInterval)
+	defer ticker.Stop()
+
+	for {
+		// Drain all runnable jobs across distinct servers
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			job, claimed, err := t.store.ClaimNextRunnable(ctx, t.workerOwner, workerLeaseTTL, time.Now().UTC())
+			if err != nil {
+				slog.Error("claim job failed", "error", err)
+				break
+			}
+			if !claimed {
+				break
+			}
+			// Run each claimed server's job in its own goroutine so independent servers don't block each other,
+			// while ClaimNextRunnable guarantees at most 1 running job per server_id!
+			go t.runClaimedJob(ctx, job)
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.wakeCh:
+		case <-ticker.C:
+		}
+	}
+}
+
+func (t *Tickets) runClaimedJob(appCtx context.Context, job data.JobRecord) {
+	defer t.notifyWorker() // check if another job on this server is waiting right after completion
+
+	execCtx, execCancel := context.WithCancel(appCtx)
+	defer execCancel()
+
+	t.mu.Lock()
+	t.runningCtx[job.ID] = execCancel
+	t.mu.Unlock()
+	defer func() {
+		t.mu.Lock()
+		delete(t.runningCtx, job.ID)
+		t.mu.Unlock()
+	}()
+
+	// Start background lease renewal & external cancellation watcher
+	stopRenew := make(chan struct{})
+	defer close(stopRenew)
+	go func() {
+		renewTicker := time.NewTicker(workerRenewTick)
+		defer renewTicker.Stop()
+		for {
+			select {
+			case <-stopRenew:
+				return
+			case <-appCtx.Done():
+				return
+			case <-renewTicker.C:
+				cancelReq, err := t.store.RenewLease(context.Background(), job.ID, job.LeaseID, workerLeaseTTL, time.Now().UTC())
+				if err != nil {
+					execCancel()
+					return
+				}
+				if cancelReq {
+					execCancel()
+				}
+			}
+		}
+	}()
+
+	var snap TicketTargetSnapshot
+	if err := json.Unmarshal([]byte(job.TargetSnapshot), &snap); err != nil {
+		t.finishClaimedJob(job, "failed", 0, "", "invalid_snapshot", "Corrupted target snapshot JSON.", "ticket.failed")
+		return
+	}
+	var payload TicketJobPayload
+	if err := json.Unmarshal([]byte(job.Payload), &payload); err != nil {
+		t.finishClaimedJob(job, "failed", 0, "", "invalid_payload", "Corrupted ticket job payload JSON.", "ticket.failed")
+		return
+	}
+
+	// Verify active server & target compatibility before dialing PostgreSQL (spec 3.3 & 4.2):
+	// Password rotation is permitted, but server retirement, target_revision change, admin role change,
+	// or database ref retirement/rename invalidates the queued snapshot!
+	srv, found, err := t.servers.GetActive(context.Background(), job.ServerID)
+	if err != nil || !found {
+		t.finishClaimedJob(job, "failed", 0, "", "target_changed", "Target PostgreSQL server was retired or removed before execution.", "ticket.failed")
+		return
+	}
+	if snap.TargetRevision > 0 && int64(srv.TargetRevision) != snap.TargetRevision {
+		t.finishClaimedJob(job, "failed", 0, "", "target_changed", "Server endpoint or target revision changed since ticket submission; clone into a new ticket to re-confirm.", "ticket.failed")
+		return
+	}
+	if snap.ExecutionRole != "" && srv.AdminConn.Username != snap.ExecutionRole {
+		t.finishClaimedJob(job, "failed", 0, "", "target_changed", fmt.Sprintf("Server admin execution role changed from %q to %q since submission.", snap.ExecutionRole, srv.AdminConn.Username), "ticket.failed")
+		return
+	}
+
+	dbRef, found, err := t.dbRefs.GetActive(context.Background(), srv.ID, job.DatabaseID)
+	if err != nil || !found {
+		t.finishClaimedJob(job, "failed", 0, "", "target_changed", fmt.Sprintf("Target database %q is no longer active on this server.", snap.DatabaseName), "ticket.failed")
+		return
+	}
+	if dbRef.PostgresOID != snap.DatabaseOID || dbRef.Name != snap.DatabaseName {
+		t.finishClaimedJob(job, "failed", 0, "", "target_changed", fmt.Sprintf("Target database identity changed (expected %s/OID %d, current %s/OID %d).", snap.DatabaseName, snap.DatabaseOID, dbRef.Name, dbRef.PostgresOID), "ticket.failed")
+		return
+	}
+
+	// Check if cancel was already requested right as we claimed the job
+	if curJob, ok, _ := t.store.GetJob(context.Background(), job.ServerID, job.ID); ok && curJob.CancelRequestedAt != nil {
+		t.finishClaimedJob(job, "cancelled", 0, "", "57014", "Cancelled before PostgreSQL connection opened.", "ticket.cancelled")
+		return
+	}
+
+	adminSecret, err := t.box.Open(srv.AdminConn.CredentialCiphertext, srv.ID+":admin")
+	if err != nil {
+		t.finishClaimedJob(job, "failed", 0, "", "credential_error", "Failed to decrypt server admin credential.", "ticket.failed")
+		return
+	}
+
+	ep := postgres.Endpoint{
+		Host:     srv.Host,
+		Port:     srv.Port,
+		Database: dbRef.Name,
+		Username: srv.AdminConn.Username,
+		Password: adminSecret,
+		TLSMode:  srv.TLSMode,
+		CARef:    srv.CARef,
+	}
+
+	outcome := t.executor.Execute(execCtx, ep, postgres.TicketExecutionPlan{
+		ExpectedDatabaseOID: snap.DatabaseOID,
+		ExpectedSystemID:    snap.SystemIdentifier,
+		TransactionMode:     payload.Config.TransactionMode,
+		StatementTimeoutSec: payload.Config.StatementTimeoutSec,
+		LockTimeoutSec:      payload.Config.LockTimeoutSec,
+		Statements:          payload.Statements,
+	})
+
+	resBytes, _ := json.Marshal(TicketJobResult{
+		FailedStage:       outcome.FailedStage,
+		ConfirmedRollback: outcome.ConfirmedRollback,
+		ObservedDBOID:     outcome.ObservedDBOID,
+		Statements:        outcome.Statements,
+	})
+
+	switch outcome.Outcome {
+	case "succeeded":
+		t.finishClaimedJob(
+			job, "succeeded", outcome.DurationMs, string(resBytes), "", "",
+			"ticket.succeeded",
+		)
+	case "cancelled":
+		t.finishClaimedJob(
+			job, "cancelled", outcome.DurationMs, string(resBytes), outcome.ErrorCode, outcome.ErrorMessage,
+			"ticket.cancelled",
+		)
+	case "needs_reconciliation":
+		t.finishClaimedJob(
+			job, "needs_reconciliation", outcome.DurationMs, string(resBytes), outcome.ErrorCode, outcome.ErrorMessage,
+			"ticket.needs_reconciliation",
+		)
+	case "target_changed":
+		t.finishClaimedJob(
+			job, "failed", outcome.DurationMs, string(resBytes), "target_changed", outcome.ErrorMessage,
+			"ticket.failed",
+		)
+	default:
+		t.finishClaimedJob(
+			job, "failed", outcome.DurationMs, string(resBytes), outcome.ErrorCode, outcome.ErrorMessage,
+			"ticket.failed",
+		)
+	}
+}
+
+func (t *Tickets) finishClaimedJob(
+	job data.JobRecord,
+	finalStatus string,
+	durationMs int64,
+	resultJSON, errCode, errSummary, auditAction string,
+) {
+	auditOutcome := "succeeded"
+	if finalStatus == "failed" || finalStatus == "needs_reconciliation" {
+		auditOutcome = "failed"
+	}
+	detail := fmt.Sprintf("Job %s finished with status %s (%d ms)", job.ID, finalStatus, durationMs)
+	if errSummary != "" {
+		detail = fmt.Sprintf("Job %s %s: %s", job.ID, finalStatus, errSummary)
+	}
+
+	err := t.store.CompleteJob(
+		context.Background(),
+		job.ID,
+		job.LeaseID,
+		finalStatus,
+		durationMs,
+		resultJSON,
+		errCode,
+		errSummary,
+		data.AuditEventRecord{
+			ServerID:       job.ServerID,
+			DatabaseID:     job.DatabaseID,
+			JobID:          job.ID,
+			ActorType:      "system",
+			ActorName:      "worker",
+			Action:         auditAction,
+			Outcome:        auditOutcome,
+			Target:         job.ServerID,
+			TargetSnapshot: job.TargetSnapshot,
+			Detail:         detail,
+		},
+		time.Now().UTC(),
+	)
+	if err != nil {
+		slog.Error("complete job persistence failed", "jobId", job.ID, "status", finalStatus, "error", err)
+	}
+}
+
+// ============================================================================
+// Validation & Mapping Helpers
+// ============================================================================
+
+func (t *Tickets) resolveActiveTarget(ctx context.Context, serverID, databaseID string) (data.ServerRecord, data.DatabaseRefRecord, error) {
+	srv, found, err := t.servers.GetActive(ctx, strings.TrimSpace(serverID))
+	if err != nil {
+		return data.ServerRecord{}, data.DatabaseRefRecord{}, err
+	}
+	if !found {
+		return data.ServerRecord{}, data.DatabaseRefRecord{}, ErrServerNotFound
+	}
+
+	dbID := strings.TrimSpace(databaseID)
+	if dbID == "" {
+		return data.ServerRecord{}, data.DatabaseRefRecord{}, &FieldError{
+			Field:   "databaseId",
+			Message: "Select a target database.",
+		}
+	}
+
+	dbRef, found, err := t.dbRefs.GetActive(ctx, srv.ID, dbID)
+	if err != nil {
+		return data.ServerRecord{}, data.DatabaseRefRecord{}, err
+	}
+	if !found {
+		// Sync live databases once in case database_refs hasn't been populated yet
+		if t.pgCat != nil {
+			if secret, sErr := t.box.Open(srv.AdminConn.CredentialCiphertext, srv.ID+":admin"); sErr == nil {
+				ep := postgres.Endpoint{
+					Host:     srv.Host,
+					Port:     srv.Port,
+					Database: srv.MaintenanceDatabase,
+					Username: srv.AdminConn.Username,
+					Password: secret,
+					TLSMode:  srv.TLSMode,
+					CARef:    srv.CARef,
+				}
+				if metas, lErr := t.pgCat.ListDatabases(ctx, ep); lErr == nil {
+					obs := make([]data.ObservedDatabase, 0, len(metas))
+					for _, m := range metas {
+						obs = append(obs, data.ObservedDatabase{
+							PostgresOID: m.OID,
+							Name:        m.Name,
+							OwnerName:   m.Owner,
+						})
+					}
+					_, _ = t.dbRefs.SyncObserved(ctx, srv.ID, obs, time.Now().UTC())
+					dbRef, found, err = t.dbRefs.GetActive(ctx, srv.ID, dbID)
+					if err != nil {
+						return data.ServerRecord{}, data.DatabaseRefRecord{}, err
+					}
+				}
+			}
+		}
+	}
+	if !found {
+		return data.ServerRecord{}, data.DatabaseRefRecord{}, ErrDatabaseNotFound
+	}
+	return srv, dbRef, nil
+}
+
+func validateTicketFields(
+	rawKind, rawTitle, rawReason, rawSQL string,
+	rawCfg TicketConfig,
+	asDraft, confirmWarnings bool,
+) (string, string, string, string, TicketConfig, sqlguard.TicketBatchAnalysis, error) {
+	kind := normalizeTicketKind(rawKind)
+	title := strings.TrimSpace(rawTitle)
+	if title == "" {
+		return "", "", "", "", TicketConfig{}, sqlguard.TicketBatchAnalysis{}, &FieldError{
+			Field:   "title",
+			Message: "Enter a concise ticket title.",
+		}
+	}
+	if len(title) > 200 {
+		return "", "", "", "", TicketConfig{}, sqlguard.TicketBatchAnalysis{}, &FieldError{
+			Field:   "title",
+			Message: "Ticket title must be 200 characters or fewer.",
+		}
+	}
+
+	reason := strings.TrimSpace(rawReason)
+	if reason == "" {
+		return "", "", "", "", TicketConfig{}, sqlguard.TicketBatchAnalysis{}, &FieldError{
+			Field:   "reason",
+			Message: "Enter the business or incident reason for audit traceability.",
+		}
+	}
+	if len(reason) > 1000 {
+		return "", "", "", "", TicketConfig{}, sqlguard.TicketBatchAnalysis{}, &FieldError{
+			Field:   "reason",
+			Message: "Change reason must be 1,000 characters or fewer.",
+		}
+	}
+
+	sqlText := strings.TrimSpace(rawSQL)
+	if sqlText == "" {
+		return "", "", "", "", TicketConfig{}, sqlguard.TicketBatchAnalysis{}, &FieldError{
+			Field:   "sqlText",
+			Message: "Enter at least one DDL or DML SQL statement.",
+		}
+	}
+
+	cfg := normalizeTicketConfig(rawCfg)
+	if confirmWarnings {
+		cfg.SkipSQLReviewWarnings = true
+	}
+
+	analysis := sqlguard.SplitAndReviewTicketSQL(sqlText, kind, cfg.TransactionMode)
+
+	// Credential-bearing SQL is ALWAYS blocked even for drafts (spec 3.3: never persist secrets in tickets!)
+	if sqlguard.ContainsSensitiveCredential(sqlText) {
+		return "", "", "", "", TicketConfig{}, analysis, fmt.Errorf("%w: credential-bearing SQL cannot be saved in tickets", ErrSQLPolicyBlocked)
+	}
+
+	if !asDraft {
+		if analysis.HasErrors {
+			firstMsg := "SQL policy check failed."
+			for _, f := range analysis.Findings {
+				if f.Level == "error" {
+					firstMsg = f.Title + ": " + f.Detail
+					break
+				}
+			}
+			return "", "", "", "", TicketConfig{}, analysis, fmt.Errorf("%w: %s", ErrSQLPolicyBlocked, firstMsg)
+		}
+		if analysis.RequiresConfirm && !cfg.SkipSQLReviewWarnings {
+			return "", "", "", "", TicketConfig{}, analysis, ErrRiskConfirmRequired
+		}
+	}
+
+	return kind, title, reason, sqlText, cfg, analysis, nil
+}
+
+func normalizeTicketKind(k string) string {
+	if strings.EqualFold(strings.TrimSpace(k), "DDL") {
+		return "DDL"
+	}
+	return "DML"
+}
+
+func normalizeTxMode(m string) string {
+	if strings.EqualFold(strings.TrimSpace(m), "autocommit") {
+		return "autocommit"
+	}
+	return "single_tx"
+}
+
+func normalizeTicketConfig(cfg TicketConfig) TicketConfig {
+	out := cfg
+	switch strings.TrimSpace(out.Timing) {
+	case "scheduled", "manual":
+	default:
+		out.Timing = "immediate"
+	}
+	out.TransactionMode = normalizeTxMode(out.TransactionMode)
+	if out.StatementTimeoutSec <= 0 {
+		out.StatementTimeoutSec = 300
+	} else if out.StatementTimeoutSec < 5 {
+		out.StatementTimeoutSec = 5
+	} else if out.StatementTimeoutSec > 3600 {
+		out.StatementTimeoutSec = 3600
+	}
+	if out.LockTimeoutSec <= 0 {
+		out.LockTimeoutSec = 5
+	} else if out.LockTimeoutSec < 1 {
+		out.LockTimeoutSec = 1
+	} else if out.LockTimeoutSec > 300 {
+		out.LockTimeoutSec = 300
+	}
+	return out
+}
+
+func computeAvailableAt(cfg TicketConfig, now time.Time) (time.Time, error) {
+	switch cfg.Timing {
+	case "manual":
+		// Staged queued rollout awaits explicit manual trigger ("Rollout now")
+		return time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC), nil
+	case "scheduled":
+		raw := strings.TrimSpace(cfg.ScheduledAt)
+		if raw == "" {
+			return time.Time{}, &FieldError{
+				Field:   "scheduledAt",
+				Message: "Specify a scheduled execution window.",
+			}
+		}
+		if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
+			return parsed.UTC(), nil
+		}
+		if parsed, err := time.ParseInLocation("2006-01-02T15:04", raw, time.Local); err == nil {
+			return parsed.UTC(), nil
+		}
+		return time.Time{}, &FieldError{
+			Field:   "scheduledAt",
+			Message: "Scheduled time must be a valid ISO-8601 timestamp.",
+		}
+	default:
+		return now.UTC(), nil
+	}
+}
+
+func hashTicketRequest(serverID, dbID, kind, title, reason, sqlText string, cfg TicketConfig) string {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "%s|%s|%s|%s|%s|%s|%s|%s|%d|%d",
+		serverID, dbID, kind, title, reason, sqlText,
+		cfg.Timing, cfg.TransactionMode, cfg.StatementTimeoutSec, cfg.LockTimeoutSec,
+	)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func toJobDTO(job data.JobRecord) JobDTO {
+	dto := JobDTO{
+		ID:                 job.ID,
+		ServerID:           job.ServerID,
+		DatabaseID:         job.DatabaseID,
+		Kind:               job.Kind,
+		Status:             job.Status,
+		AvailableAt:        job.AvailableAt.UTC().Format(time.RFC3339),
+		DurationMs:         job.DurationMs,
+		ErrorCode:          job.ErrorCode,
+		ErrorMessage:       job.ErrorSummary,
+		ReconciledBy:       job.ReconciledBy,
+		ReconciliationNote: job.ReconciliationNote,
+		CreatedAt:          job.CreatedAt.UTC().Format(time.RFC3339),
+	}
+	if job.ClaimedAt != nil {
+		dto.ClaimedAt = job.ClaimedAt.UTC().Format(time.RFC3339)
+	}
+	if job.CancelRequestedAt != nil {
+		dto.CancelRequestedAt = job.CancelRequestedAt.UTC().Format(time.RFC3339)
+	}
+	if job.FinishedAt != nil {
+		dto.FinishedAt = job.FinishedAt.UTC().Format(time.RFC3339)
+	}
+	if job.ReconciledAt != nil {
+		dto.ReconciledAt = job.ReconciledAt.UTC().Format(time.RFC3339)
+	}
+	if job.ResultJSON != "" {
+		var res TicketJobResult
+		if json.Unmarshal([]byte(job.ResultJSON), &res) == nil {
+			dto.FailedStage = res.FailedStage
+			dto.ConfirmedRollback = res.ConfirmedRollback
+			dto.Statements = res.Statements
+		}
+	}
+	return dto
+}
+
+func toTicketDTO(rec data.TicketRecord, timeline []AuditEvent) TicketDTO {
+	status := "draft"
+	if rec.SubmittedAt != nil {
+		status = "queued"
+	}
+	if rec.Job != nil && rec.Job.Status != "" {
+		status = rec.Job.Status
+	}
+
+	var cfg TicketConfig
+	if rec.ConfigJSON != "" {
+		_ = json.Unmarshal([]byte(rec.ConfigJSON), &cfg)
+	}
+	cfg = normalizeTicketConfig(cfg)
+
+	findings := make([]sqlguard.ReviewFinding, 0)
+	if rec.ReviewJSON != "" {
+		_ = json.Unmarshal([]byte(rec.ReviewJSON), &findings)
+	}
+
+	var snap *TicketTargetSnapshot
+	if rec.TargetSnapshot != "" {
+		var s TicketTargetSnapshot
+		if json.Unmarshal([]byte(rec.TargetSnapshot), &s) == nil {
+			snap = &s
+		}
+	}
+
+	dto := TicketDTO{
+		ID:                 rec.ID,
+		Number:             rec.Number,
+		ServerID:           rec.ServerID,
+		DatabaseID:         rec.DatabaseID,
+		DatabaseName:       rec.DatabaseName,
+		Kind:               rec.Kind,
+		Status:             status,
+		Title:              rec.Title,
+		Reason:             rec.Reason,
+		SQLText:            rec.SQLText,
+		RollbackSQL:        rec.RollbackSQL,
+		ParentTicketNumber: rec.ParentTicketNumber,
+		Config:             cfg,
+		ReviewFindings:     findings,
+		Revision:           rec.Revision,
+		JobID:              rec.JobID,
+		TargetSnapshot:     snap,
+		ExecutionRole:      rec.ExecutionRole,
+		CreatedBy:          rec.CreatedBy,
+		CreatedAt:          rec.CreatedAt.UTC().Format(time.RFC3339),
+		UpdatedAt:          rec.UpdatedAt.UTC().Format(time.RFC3339),
+		Timeline:           timeline,
+	}
+	if rec.SubmittedAt != nil {
+		dto.SubmittedAt = rec.SubmittedAt.UTC().Format(time.RFC3339)
+	}
+	if rec.Job != nil {
+		jDto := toJobDTO(*rec.Job)
+		dto.DurationMs = jDto.DurationMs
+		dto.ErrorCode = jDto.ErrorCode
+		dto.ErrorMessage = jDto.ErrorMessage
+		dto.FailedStage = jDto.FailedStage
+		dto.Statements = jDto.Statements
+		dto.ReconciledBy = jDto.ReconciledBy
+		dto.ReconciledAt = jDto.ReconciledAt
+		dto.ReconciliationNote = jDto.ReconciliationNote
+	}
+	return dto
+}
+
+func newWorkerOwnerID() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "wrk_default", err
+	}
+	return "wrk_" + hex.EncodeToString(b[:]), nil
+}

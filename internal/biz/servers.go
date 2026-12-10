@@ -17,8 +17,9 @@ import (
 )
 
 var (
-	ErrServerNotFound   = errors.New("server not found")
-	ErrConnectionFailed = errors.New("postgresql connection check failed")
+	ErrServerNotFound    = errors.New("server not found")
+	ErrConnectionFailed  = errors.New("postgresql connection check failed")
+	ErrActiveJobsRunning = errors.New("server has active queued or running jobs")
 )
 
 type ProbeFailureError struct {
@@ -104,11 +105,16 @@ type AuditEvent struct {
 	CreatedAt string `json:"createdAt"`
 }
 
+type ActiveJobCounter interface {
+	CountActiveJobsByServer(ctx context.Context, serverID string) (int, error)
+}
+
 type Servers struct {
-	store  *data.ServerStore
-	audit  *data.AuditStore
-	prober PostgresProber
-	box    *secretbox.Box
+	store      *data.ServerStore
+	audit      *data.AuditStore
+	jobCounter ActiveJobCounter
+	prober     PostgresProber
+	box        *secretbox.Box
 }
 
 func NewServers(store *data.ServerStore, audit *data.AuditStore, prober PostgresProber, box *secretbox.Box) *Servers {
@@ -118,6 +124,10 @@ func NewServers(store *data.ServerStore, audit *data.AuditStore, prober Postgres
 		prober: prober,
 		box:    box,
 	}
+}
+
+func (s *Servers) SetActiveJobCounter(counter ActiveJobCounter) {
+	s.jobCounter = counter
 }
 
 func (s *Servers) List(ctx context.Context) ([]Server, error) {
@@ -594,6 +604,15 @@ func (s *Servers) Retire(ctx context.Context, actor, serverID string) error {
 	}
 	if !found {
 		return ErrServerNotFound
+	}
+	if s.jobCounter != nil {
+		activeCount, err := s.jobCounter.CountActiveJobsByServer(ctx, rec.ID)
+		if err != nil {
+			return err
+		}
+		if activeCount > 0 {
+			return ErrActiveJobsRunning
+		}
 	}
 	retired, err := s.store.Retire(ctx, rec.ID, time.Now().UTC())
 	if err != nil {

@@ -1,6 +1,7 @@
 interface RequestOptions {
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   data?: unknown;
+  headers?: Record<string, string>;
   signal?: AbortSignal;
 }
 
@@ -23,10 +24,15 @@ export class APIError extends Error {
 
 export async function request<T>(
   path: string,
-  { method = "GET", data, signal }: RequestOptions = {},
+  { method = "GET", data, headers: extraHeaders, signal }: RequestOptions = {},
 ): Promise<T> {
   const headers = new Headers({ Accept: "application/json" });
   if (data !== undefined) headers.set("Content-Type", "application/json");
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      if (v) headers.set(k, v);
+    }
+  }
 
   const response = await fetch(`/api/v1${path}`, {
     method,

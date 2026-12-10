@@ -2,6 +2,7 @@ package integration_test
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"io/fs"
@@ -18,12 +19,13 @@ import (
 )
 
 type TestServer struct {
-	T      *testing.T
-	DBPath string
-	DB     *sql.DB
-	Origin string
-	Server *httptest.Server
-	Client *http.Client
+	T        *testing.T
+	DBPath   string
+	DB       *sql.DB
+	Origin   string
+	Server   *httptest.Server
+	Client   *http.Client
+	Executor *postgres.TicketExecutor
 }
 
 func NewTestServer(t *testing.T, publicOrigin string, assets fs.FS) *TestServer {
@@ -54,11 +56,18 @@ func NewTestServerWithDBPath(t *testing.T, dbPath, publicOrigin string, assets f
 	dbRefStore := data.NewDatabaseRefStore(db)
 	historyStore := data.NewQueryHistoryStore(db)
 	auditStore := data.NewAuditStore(db)
+	ticketStore := data.NewTicketStore(db)
 	pgCatalog := postgres.NewCatalog()
 	servers := biz.NewServers(serverStore, auditStore, postgres.NewProber(), box)
+	servers.SetActiveJobCounter(ticketStore)
 	catalog := biz.NewCatalog(serverStore, dbRefStore, historyStore, auditStore, pgCatalog, box)
 	queries := biz.NewQueries(serverStore, dbRefStore, historyStore, postgres.NewQueryRunner(), box)
 	roles := biz.NewRoles(serverStore, auditStore, pgCatalog, postgres.NewRolesManager(), box)
+	ticketExecutor := postgres.NewTicketExecutor()
+	tickets := biz.NewTickets(serverStore, dbRefStore, ticketStore, auditStore, pgCatalog, ticketExecutor, box)
+	workerCtx, cancelWorker := context.WithCancel(context.Background())
+	t.Cleanup(cancelWorker)
+	tickets.StartWorker(workerCtx)
 	ts := httptest.NewUnstartedServer(nil)
 	start := ts.Start
 	if useTLS {
@@ -69,20 +78,21 @@ func NewTestServerWithDBPath(t *testing.T, dbPath, publicOrigin string, assets f
 	if origin == "" {
 		start()
 		origin = ts.URL
-		ts.Config.Handler = httpapi.New(auth, servers, catalog, queries, roles, db.PingContext, assets, origin)
+		ts.Config.Handler = httpapi.New(auth, servers, catalog, queries, roles, tickets, db.PingContext, assets, origin)
 	} else {
-		ts.Config.Handler = httpapi.New(auth, servers, catalog, queries, roles, db.PingContext, assets, "")
+		ts.Config.Handler = httpapi.New(auth, servers, catalog, queries, roles, tickets, db.PingContext, assets, "")
 		start()
 	}
 	t.Cleanup(ts.Close)
 
 	return &TestServer{
-		T:      t,
-		DBPath: dbPath,
-		DB:     db,
-		Origin: origin,
-		Server: ts,
-		Client: ts.Client(),
+		T:        t,
+		DBPath:   dbPath,
+		DB:       db,
+		Origin:   origin,
+		Server:   ts,
+		Client:   ts.Client(),
+		Executor: ticketExecutor,
 	}
 }
 

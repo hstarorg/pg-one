@@ -33,12 +33,16 @@ func run(ctx context.Context, cfg config) error {
 	dbRefStore := data.NewDatabaseRefStore(db)
 	historyStore := data.NewQueryHistoryStore(db)
 	auditStore := data.NewAuditStore(db)
+	ticketStore := data.NewTicketStore(db)
 	pgCatalog := postgres.NewCatalog()
 	servers := biz.NewServers(serverStore, auditStore, postgres.NewProber(), box)
+	servers.SetActiveJobCounter(ticketStore)
 	catalog := biz.NewCatalog(serverStore, dbRefStore, historyStore, auditStore, pgCatalog, box)
 	queries := biz.NewQueries(serverStore, dbRefStore, historyStore, postgres.NewQueryRunner(), box)
 	roles := biz.NewRoles(serverStore, auditStore, pgCatalog, postgres.NewRolesManager(), box)
-	api := httpapi.New(auth, servers, catalog, queries, roles, db.PingContext, web.Assets(), cfg.publicOrigin)
+	tickets := biz.NewTickets(serverStore, dbRefStore, ticketStore, auditStore, pgCatalog, postgres.NewTicketExecutor(), box)
+	tickets.StartWorker(ctx)
+	api := httpapi.New(auth, servers, catalog, queries, roles, tickets, db.PingContext, web.Assets(), cfg.publicOrigin)
 	server := &http.Server{
 		Handler: api, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
 		WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,

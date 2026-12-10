@@ -19,6 +19,7 @@ func New(
 	servers *biz.Servers,
 	catalog *biz.Catalog,
 	queries *biz.Queries,
+	roles *biz.Roles,
 	ping func(context.Context) error,
 	assets fs.FS,
 	publicOrigin string,
@@ -43,6 +44,7 @@ func New(
 	routes.MountServers(api, servers, protect)
 	routes.MountCatalog(api, catalog, protect)
 	routes.MountQueries(api, queries, protect)
+	routes.MountRoles(api, roles, protect)
 	if assets != nil {
 		e.GET("/*", staticHandler(assets))
 		e.HEAD("/*", staticHandler(assets))

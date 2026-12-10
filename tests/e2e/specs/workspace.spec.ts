@@ -109,7 +109,26 @@ test("register real PostgreSQL server, update settings, browse object tree, quer
   await expect(page).toHaveURL(/\/tickets\/tkt_104$/);
   await expect(page.getByText("Committed")).toBeVisible();
 
-  // 5. Retire server connection and return to empty state
+  // 5. Roles & Grants: create LOGIN role with SCRAM-SHA-256, apply app_ro template, and inspect live ACLs + search_path
+  await page.getByRole("link", { name: "Roles & Grants", exact: true }).click();
+  await expect(page).toHaveURL(/\/roles$/);
+
+  await page.getByRole("button", { name: "Create role" }).click();
+  await page.getByLabel("Role name").fill("reporting_bot_e2e");
+  await page.getByLabel("Initial password").fill("ReportBot88!");
+  await page.getByRole("button", { name: "Create role", exact: true }).last().click();
+  await expect(page).toHaveURL(/\/roles\/\d+$/);
+  await expect(page.getByRole("heading", { name: "reporting_bot_e2e" })).toBeVisible();
+
+  await page.getByRole("button", { name: "Grant template" }).click();
+  await page.getByRole("button", { name: /app_ro/ }).click();
+  await page.getByRole("button", { name: "Execute grant manifest" }).click();
+  await expect(page.getByText(/Applied app_ro template/)).toBeVisible();
+  await expect(page.getByText(/app_ro · Read-Only Query/)).toBeVisible();
+  await expect(page.getByText(/Auto-inherited future objects:/)).toBeVisible();
+  await expect(page.getByText(/search_path=/).first()).toBeVisible();
+
+  // 6. Retire server connection and return to empty state
   await page.getByRole("link", { name: "Settings", exact: true }).click();
   await page.getByRole("checkbox", { name: "Confirm no active jobs are running" }).click();
   await page.getByRole("button", { name: "Retire server" }).click();

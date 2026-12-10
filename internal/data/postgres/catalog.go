@@ -913,6 +913,8 @@ func DescribePgError(err error) (code string, status int, message string) {
 			return "duplicate_database", 409, fmt.Sprintf("Database already exists (%s).", pgErr.Message)
 		case "42P06": // duplicate_schema
 			return "duplicate_schema", 409, fmt.Sprintf("Schema already exists (%s).", pgErr.Message)
+		case "42710": // duplicate_object (e.g. duplicate role)
+			return "duplicate_role", 409, fmt.Sprintf("Role or object already exists (%s).", pgErr.Message)
 		case "42501": // insufficient_privilege
 			return "insufficient_privilege", 403, fmt.Sprintf("Insufficient PostgreSQL privileges: %s (SQLSTATE 42501).", pgErr.Message)
 		case "42704": // undefined_object (e.g. missing owner role)

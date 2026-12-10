@@ -58,6 +58,10 @@ func HandleError(c *echo.Context, err error) {
 		status, body.Code, body.Message = http.StatusNotFound, "database_not_found", "The requested database does not exist on this server."
 	case errors.Is(err, biz.ErrRelationNotFound):
 		status, body.Code, body.Message = http.StatusNotFound, "relation_not_found", "The requested table or view does not exist in this database."
+	case errors.Is(err, biz.ErrRoleNotFound):
+		status, body.Code, body.Message = http.StatusNotFound, "role_not_found", "The requested PostgreSQL role does not exist on this server."
+	case errors.Is(err, biz.ErrSuperuserImmutable):
+		status, body.Code, body.Message = http.StatusForbidden, "superuser_immutable", "Superuser roles are read-only in PGOne."
 	case errors.Is(err, biz.ErrQueryRoleRequired):
 		status, body.Code, body.Message = http.StatusConflict, "query_role_required", "Configure a dedicated read-only query role in Server Settings before running SQL workbench queries."
 	case errors.Is(err, biz.ErrInitialized):

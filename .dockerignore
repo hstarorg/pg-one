@@ -1,5 +1,7 @@
 .git
 .pg-one
+.coverage
 pg-one
+tests
 web/dist
 web/node_modules

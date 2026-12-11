@@ -19,7 +19,7 @@ import {
 import { listServerRoles } from "../roles/api";
 import { TicketStatusBadge } from "../servers/ServerHomePage";
 import { serverPath, type ManagedServer } from "../servers/api";
-import { useMockWorkspace } from "../workspace/mockWorkspace";
+import { useWorkspaceDrafts } from "../workspace/draftContext";
 import {
   cancelServerJob,
   createServerTicket,
@@ -232,7 +232,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
   const { ticketId } = useParams();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { ticketSeed, setTicketSeed } = useMockWorkspace();
+  const { ticketSeed, setTicketSeed } = useWorkspaceDrafts();
   const base = serverPath(server.id);
 
   // 1. Live Databases for Target Picker & List Filtering

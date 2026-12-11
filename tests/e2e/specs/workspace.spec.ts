@@ -1,3 +1,7 @@
+import { spawn } from "node:child_process";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test } from "../fixtures";
 
 test("register real PostgreSQL server, update settings, browse object tree, query SQL workbench, rollout change ticket, and retire", async ({
@@ -130,7 +134,146 @@ test("register real PostgreSQL server, update settings, browse object tree, quer
   await expect(page.getByText(/Auto-inherited future objects:/)).toBeVisible();
   await expect(page.getByText(/search_path=/).first()).toBeVisible();
 
-  // 6. Retire server connection and return to empty state
+  // 6. Backups & Outbound `pg-one agent` Pull workflow:
+  //    Issue agent token -> launch real compiled `pg-one agent` subprocess -> configure Disk repository ->
+  //    verify stanza -> run Full & Differential backups -> record isolated restore drill!
+  await page.getByRole("link", { name: "Backups", exact: true }).click();
+  await expect(page).toHaveURL(/\/backups$/);
+  await expect(page.getByRole("heading", { name: "pgBackRest Physical Backups" })).toBeVisible();
+
+  // Read system_identifier from Overview or Server Settings so our simulated PGDATA matches the live cluster
+  const overviewRes = await page.request.get(`${appURL}/api/v1/servers`);
+  const serversJson = (await overviewRes.json()) as { servers: Array<{ probe?: { systemIdentifier?: string } }> };
+  const liveSysId = serversJson.servers[0]?.probe?.systemIdentifier ?? "7100200300400500600";
+
+  const e2eBackupDir = await mkdtemp(join(tmpdir(), "pgone-e2e-backup-"));
+  const pgDataDir = join(e2eBackupDir, "pgdata");
+  const diskRepoDir = join(e2eBackupDir, "repo1");
+  const agentWorkDir = join(e2eBackupDir, "agent-work");
+  const fakeStateDir = join(e2eBackupDir, "fake-state");
+  await mkdir(join(pgDataDir, "global"), { recursive: true });
+  await mkdir(diskRepoDir, { recursive: true });
+  await mkdir(fakeStateDir, { recursive: true });
+
+  const ctrlBuf = Buffer.alloc(64);
+  ctrlBuf.writeBigUInt64LE(BigInt(liveSysId), 0);
+  await writeFile(join(pgDataDir, "global", "pg_control"), ctrlBuf);
+
+  const fakePgBackRest = join(e2eBackupDir, "fake-pgbackrest");
+  await writeFile(
+    fakePgBackRest,
+    `#!/usr/bin/env python3
+import json, os, sys, time
+state_file = ${JSON.stringify(join(fakeStateDir, "stanza.json"))}
+args = sys.argv[1:]
+if "version" in args:
+    print("pgBackRest 2.53.1")
+    sys.exit(0)
+stanza = "primary-production-pg"
+btype = "full"
+cmd = ""
+for a in args:
+    if a.startswith("--stanza="): stanza = a.split("=", 1)[1]
+    elif a.startswith("--type="): btype = a.split("=", 1)[1]
+    elif not a.startswith("--"): cmd = a
+st = json.load(open(state_file)) if os.path.exists(state_file) else {"created": False, "backups": [], "seq": 0}
+if cmd == "stanza-create":
+    st["created"] = True
+    json.dump(st, open(state_file, "w"))
+    sys.exit(0)
+if cmd == "check":
+    sys.exit(0 if st["created"] else 55)
+if cmd == "backup":
+    st["seq"] += 1
+    now_sec = int(time.time())
+    fulls = [b for b in st["backups"] if b["type"] == "full"]
+    actual = "full" if (btype == "diff" and not fulls) else btype
+    prior = fulls[-1]["label"] if actual == "diff" else ""
+    ts = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now_sec)) + f"{st['seq']:02d}"
+    label = f"{ts}F" if actual == "full" else f"{prior}_{ts}D"
+    st["backups"].append({
+        "label": label, "type": actual, "prior": prior, "error": False,
+        "timestamp": {"start": now_sec, "stop": now_sec + 1},
+        "info": {"size": 67108864, "repository": {"size": 33554432, "delta": 33554432 if actual == "full" else 4194304}},
+        "archive": {"start": "000000010000000100000001", "stop": "000000010000000100000002"}
+    })
+    json.dump(st, open(state_file, "w"))
+    sys.exit(0)
+if cmd == "info":
+    print(json.dumps([{"name": stanza, "status": {"code": 0 if st["created"] else 1, "message": "ok"}, "db": [{"id": 1, "system-id": int(${JSON.stringify(liveSysId)}), "version": 180000}], "backup": st["backups"]}]))
+    sys.exit(0)
+sys.exit(2)
+`,
+  );
+  await chmod(fakePgBackRest, 0o755);
+
+  await page.getByRole("button", { name: "Connect backup agent" }).click();
+  await page.getByRole("button", { name: "Generate agent token" }).click();
+  const cmdPre = page.locator("pre").filter({ hasText: "./pg-one agent --server-url=" });
+  await expect(cmdPre).toBeVisible();
+  const cmdText = (await cmdPre.textContent()) ?? "";
+  const tokenMatch = /--token=(pga_[a-f0-9]+)/.exec(cmdText);
+  expect(tokenMatch).not.toBeNull();
+  const agentToken = tokenMatch![1];
+  await page.getByRole("button", { name: "Done" }).click();
+
+  const binPath = process.env.PGONE_E2E_BINARY!;
+  const agentProc = spawn(
+    binPath,
+    [
+      "agent",
+      `--server-url=${appURL}`,
+      `--token=${agentToken}`,
+      `--pg-data=${pgDataDir}`,
+      `--work-dir=${agentWorkDir}`,
+      `--pgbackrest-bin=${fakePgBackRest}`,
+      "--poll-wait=5",
+    ],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+
+  try {
+    // Configure Disk repository & auto-verify stanza
+    await page.getByRole("button", { name: "Configure repository" }).click();
+    await page.getByLabel("Persistent directory path (on the database host)").fill(diskRepoDir);
+    const autoVerifyBox = page.getByRole("checkbox", {
+      name: /Immediately queue stanza initialization/,
+    });
+    if (!(await autoVerifyBox.isChecked())) {
+      await autoVerifyBox.click();
+    }
+    await page.getByRole("button", { name: "Save repository" }).click();
+    await expect(page.getByText("Repository readable")).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText("Agent online")).toBeVisible();
+
+    // Configure Weekly Full + Daily Diff schedule
+    await page.getByRole("button", { name: "Schedule", exact: true }).click();
+    await page.getByRole("button", { name: "Save schedules" }).click();
+    await expect(page.getByText("Active", { exact: true })).toBeVisible();
+
+    // Run initial Full backup -> then Differential backup
+    await page.getByRole("button", { name: "Run Full backup" }).click();
+    await expect(page.getByText("Repository backup sets (1 available)")).toBeVisible({ timeout: 10_000 });
+
+    await page.getByRole("button", { name: "Run Differential" }).click();
+    await expect(page.getByText("Repository backup sets (2 available)")).toBeVisible({ timeout: 10_000 });
+
+    // Open Restore guide & record isolated restore drill verification
+    await page.getByRole("button", { name: "Restore guide & drill" }).first().click();
+    await page.getByLabel("Verification notes").fill("Restored onto isolated PG 18 container :55432 and verified customers");
+    await page.getByRole("button", { name: "Record restore drill" }).click();
+    await expect(page.getByText("Restore verified")).toBeVisible();
+    await expect(page.getByText("Drill verified")).toBeVisible();
+  } finally {
+    agentProc.kill("SIGTERM");
+    await new Promise((r) => {
+      agentProc.once("exit", r);
+      setTimeout(r, 1500);
+    });
+    await rm(e2eBackupDir, { recursive: true, force: true });
+  }
+
+  // 7. Retire server connection and return to empty state
   await page.getByRole("link", { name: "Settings", exact: true }).click();
   await page.getByRole("checkbox", { name: "Confirm no active jobs are running" }).click();
   await page.getByRole("button", { name: "Retire server" }).click();

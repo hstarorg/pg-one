@@ -4,9 +4,13 @@ import { Link } from "react-router";
 import { errorMessage } from "@/shared/api/client";
 import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
+import {
+  formatBytes,
+  formatRepositoryLocation,
+  getServerBackupOverview,
+} from "../backups/api";
 import { listServerDatabases } from "../catalog/api";
 import { listServerTickets } from "../tickets/api";
-import { useMockWorkspace } from "../workspace/mockWorkspace";
 import {
   formatServerAddress,
   listServerAuditEvents,
@@ -23,8 +27,6 @@ export function ServerHomePage({
   server: ManagedServer;
   onServerUpdated?: (server: ManagedServer) => void;
 }) {
-  const { getWorkspace } = useMockWorkspace();
-  const ws = getWorkspace(server);
   const [liveProbe, setLiveProbe] = useState<ProbeDiagnostic | undefined>(server.probe);
   const [reprobing, setReprobing] = useState(false);
   const [probeError, setProbeError] = useState("");
@@ -51,8 +53,18 @@ export function ServerHomePage({
     queryFn: ({ signal }) => listServerTickets(server.id, { limit: 10 }, signal),
     staleTime: 5_000,
   });
+  const backupQuery = useQuery({
+    queryKey: ["backups", server.id, "overview"] as const,
+    queryFn: ({ signal }) => getServerBackupOverview(server.id, signal),
+    staleTime: 10_000,
+  });
   const userDatabases = (dbsQuery.data?.databases ?? []).filter((d) => !d.isTemplate);
-  const latestBackup = ws.backupSets[0];
+  const backupOverview = backupQuery.data;
+  const backupRepo = backupOverview?.repository;
+  const latestBackup = (backupOverview?.sets ?? []).find((s) => s.availability === "available");
+  const nextSched = (backupOverview?.schedules ?? [])
+    .filter((s) => s.enabled && s.nextRunAt)
+    .sort((a, b) => new Date(a.nextRunAt!).getTime() - new Date(b.nextRunAt!).getTime())[0];
   const allRecentTickets = ticketsQuery.data ?? [];
   const recentTickets = allRecentTickets.slice(0, 4);
   const failedTickets = allRecentTickets.filter(
@@ -155,17 +167,35 @@ export function ServerHomePage({
         />
         <HealthCard
           title="WAL archiving"
-          badge={ws.backupRepo.walArchiveOk ? "Archiving OK" : "Check required"}
-          variant={ws.backupRepo.walArchiveOk ? "ok" : "warn"}
-          detail={`stanza="${ws.backupRepo.stanza}" · continuous WAL stream`}
+          badge={
+            !backupRepo
+              ? "Not configured"
+              : backupRepo.walArchiveOk
+                ? "Archiving OK"
+                : "Check required"
+          }
+          variant={!backupRepo ? "neutral" : backupRepo.walArchiveOk ? "ok" : "warn"}
+          detail={
+            backupRepo
+              ? `stanza="${backupRepo.stanza}" · ${backupOverview?.agent.online ? "agent online" : "agent offline"}`
+              : "Connect pg-one agent & configure pgBackRest"
+          }
         />
         <HealthCard
           title="Backup repository"
-          badge={ws.backupRepo.status === "active" ? `${ws.backupRepo.kind.toUpperCase()} active` : "Pending"}
-          variant={ws.backupRepo.status === "active" ? "ok" : "neutral"}
+          badge={
+            !backupRepo
+              ? "Unconfigured"
+              : backupRepo.status === "active"
+                ? `${backupRepo.kind.toUpperCase()} active`
+                : backupRepo.status === "check_failed"
+                  ? "Check failed"
+                  : "Pending verify"
+          }
+          variant={!backupRepo ? "neutral" : backupRepo.status === "active" ? "ok" : "warn"}
           detail={
             latestBackup
-              ? `Latest ${latestBackup.type.toUpperCase()}: ${latestBackup.sizeLabel}`
+              ? `Latest ${latestBackup.backupType.toUpperCase()}: ${formatBytes(latestBackup.repoSizeBytes)}`
               : "No backup set observed yet"
           }
         />
@@ -287,11 +317,12 @@ export function ServerHomePage({
                 <div className="rounded-md border border-border bg-[#fbfbf9] p-3.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-muted-foreground">Latest successful backup</span>
-                    <Badge variant="ok">{latestBackup.type.toUpperCase()}</Badge>
+                    <Badge variant="ok">{latestBackup.backupType.toUpperCase()}</Badge>
                   </div>
                   <p className="mt-1.5 font-mono text-xs font-semibold wrap-anywhere">{latestBackup.label}</p>
                   <p className="mt-1 text-xs text-muted-foreground">
-                    Size {latestBackup.sizeLabel} · Completed {new Date(latestBackup.stoppedAt).toLocaleString()}
+                    Repo size {formatBytes(latestBackup.repoSizeBytes)} · Completed{" "}
+                    {new Date(latestBackup.stoppedAt ?? latestBackup.startedAt).toLocaleString()}
                   </p>
                 </div>
               ) : (
@@ -301,19 +332,21 @@ export function ServerHomePage({
               <dl className="grid grid-cols-2 gap-3 text-xs">
                 <div>
                   <dt className="text-muted-foreground">Active repository</dt>
-                  <dd className="mt-0.5 font-mono font-medium">
-                    {ws.backupRepo.kind.toUpperCase()} · {ws.backupRepo.pathOrBucket}
+                  <dd className="mt-0.5 font-mono font-medium wrap-anywhere">
+                    {backupRepo ? `${backupRepo.kind.toUpperCase()} · ${formatRepositoryLocation(backupRepo)}` : "Not configured"}
                   </dd>
                 </div>
                 <div>
                   <dt className="text-muted-foreground">Retention policy</dt>
-                  <dd className="mt-0.5 font-mono font-medium">{ws.backupRepo.retentionFull} full chains</dd>
+                  <dd className="mt-0.5 font-mono font-medium">
+                    {backupRepo ? `${backupRepo.retentionFull} full chains` : "—"}
+                  </dd>
                 </div>
                 <div className="col-span-2">
                   <dt className="text-muted-foreground">Next scheduled run</dt>
                   <dd className="mt-0.5 font-mono">
-                    {ws.backupRepo.scheduleEnabled
-                      ? `${ws.backupRepo.localTime} (${ws.backupRepo.timezone}) · Weekly Full / Daily Diff`
+                    {nextSched && nextSched.nextRunAt
+                      ? `${nextSched.backupType.toUpperCase()} · ${new Date(nextSched.nextRunAt).toLocaleString()} (${nextSched.timezone})`
                       : "Schedule paused"}
                   </dd>
                 </div>

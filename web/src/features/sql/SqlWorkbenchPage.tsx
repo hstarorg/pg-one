@@ -9,7 +9,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Textarea } from "@/shared/ui/textarea";
 import { listDatabaseRelations, listServerDatabases } from "../catalog/api";
 import { serverPath, type ManagedServer } from "../servers/api";
-import { useMockWorkspace } from "../workspace/mockWorkspace";
+import { useWorkspaceDrafts } from "../workspace/draftContext";
 import {
   cancelRunningQuery,
   listServerQueryHistory,
@@ -49,7 +49,7 @@ function quoteIdent(ident: string) {
 export function SqlWorkbenchPage({ server }: { server: ManagedServer }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { sqlDraft, setSqlDraft, setTicketSeed } = useMockWorkspace();
+  const { sqlDraft, setSqlDraft, setTicketSeed } = useWorkspaceDrafts();
   const base = serverPath(server.id);
 
   // 1. Live Databases for target selection

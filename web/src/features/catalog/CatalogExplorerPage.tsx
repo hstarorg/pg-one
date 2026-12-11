@@ -18,7 +18,7 @@ import { Label } from "@/shared/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/shared/ui/tabs";
 import { serverPath, type ManagedServer } from "../servers/api";
-import { useMockWorkspace } from "../workspace/mockWorkspace";
+import { useWorkspaceDrafts } from "../workspace/draftContext";
 import {
   createDatabaseSchema,
   createServerDatabase,
@@ -38,7 +38,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { setSqlDraft, setTicketSeed } = useMockWorkspace();
+  const { setSqlDraft, setTicketSeed } = useWorkspaceDrafts();
   const base = serverPath(server.id);
 
   // Tree visibility & filter controls

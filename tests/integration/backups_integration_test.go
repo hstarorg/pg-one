@@ -1,0 +1,732 @@
+package integration_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/hstarorg/pg-one/internal/biz"
+	"github.com/hstarorg/pg-one/internal/infra/pgbackrest"
+)
+
+func agentRequestJSON(
+	t *testing.T,
+	ts *TestServer,
+	token, path string,
+	payload any,
+) (*http.Response, []byte) {
+	t.Helper()
+	var body io.Reader
+	if payload != nil {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal agent payload: %v", err)
+		}
+		body = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.Server.URL+path, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	// Note: deliberately do NOT set browser Origin header to verify /api/v1/agent/* works from non-browser CLI agents!
+	resp, err := ts.Client.Do(req)
+	if err != nil {
+		t.Fatalf("agent POST %s: %v", path, err)
+	}
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp, respBody
+}
+
+func writeFakePGData(t *testing.T, systemIdentifier string) string {
+	t.Helper()
+	pgData := filepath.Join(t.TempDir(), "pgdata")
+	if err := os.MkdirAll(filepath.Join(pgData, "global"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 64)
+	if sysUint, err := strconv.ParseUint(strings.TrimSpace(systemIdentifier), 10, 64); err == nil && sysUint > 0 {
+		binary.LittleEndian.PutUint64(buf[:8], sysUint)
+	} else {
+		binary.LittleEndian.PutUint64(buf[:8], 7100200300400500600)
+	}
+	if err := os.WriteFile(filepath.Join(pgData, "global", "pg_control"), buf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return pgData
+}
+
+// buildFakePGBackRestExecutable writes a stateful POSIX python3/sh pgbackrest simulator that parses
+// the rendered pgbackrest.conf INI file, persists stanza state & backup sets (with retention-full
+// pruning, full/diff parent chains, configurable WAL archive check failures, and slow sleep for
+// cancel tests), and outputs authentic `pgbackrest info --output=json`.
+func buildFakePGBackRestExecutable(t *testing.T, stateDir string) string {
+	t.Helper()
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	binPath := filepath.Join(stateDir, "fake-pgbackrest")
+	script := `#!/usr/bin/env python3
+import json, os, sys, time
+
+state_root = os.environ.get("FAKE_PGBR_STATE_DIR", "` + stateDir + `")
+args = sys.argv[1:]
+
+if "version" in args:
+    print("pgBackRest 2.53.1")
+    sys.exit(0)
+
+config_path = ""
+stanza = ""
+btype = "full"
+cmd = ""
+for a in args:
+    if a.startswith("--config="):
+        config_path = a.split("=", 1)[1]
+    elif a.startswith("--stanza="):
+        stanza = a.split("=", 1)[1]
+    elif a.startswith("--type="):
+        btype = a.split("=", 1)[1]
+    elif not a.startswith("--"):
+        cmd = a
+
+cfg = {}
+if config_path and os.path.exists(config_path):
+    with open(config_path, "r") as f:
+        for line in f:
+            line = line.strip()
+            if "=" in line and not line.startswith("["):
+                k, v = line.split("=", 1)
+                cfg[k.strip()] = v.strip()
+
+repo_type = cfg.get("repo1-type", "posix")
+repo_key = cfg.get("repo1-path", "/default")
+if repo_type == "s3":
+    if not cfg.get("repo1-s3-bucket"):
+        sys.stderr.write("ERROR: [037]: missing s3 bucket\n")
+        sys.exit(37)
+    repo_key = "s3_" + cfg.get("repo1-s3-bucket", "") + "_" + cfg.get("repo1-path", "").replace("/", "_")
+else:
+    repo_key = "disk_" + repo_key.replace("/", "_")
+
+retention_full = int(cfg.get("repo1-retention-full", "2"))
+db_file = os.path.join(state_root, f"{stanza}__{repo_key}.json")
+
+def load_state():
+    if os.path.exists(db_file):
+        with open(db_file, "r") as f:
+            return json.load(f)
+    return {"created": False, "backups": [], "seq": 0}
+
+def save_state(st):
+    with open(db_file, "w") as f:
+        json.dump(st, f)
+
+fail_flag = os.path.join(state_root, "FAIL_STAGE")
+fail_stage = ""
+if os.path.exists(fail_flag):
+    with open(fail_flag, "r") as f:
+        fail_stage = f.read().strip()
+
+sleep_flag = os.path.join(state_root, "BACKUP_SLEEP_SEC")
+sleep_sec = 0.0
+if os.path.exists(sleep_flag):
+    with open(sleep_flag, "r") as f:
+        try:
+            sleep_sec = float(f.read().strip())
+        except Exception:
+            sleep_sec = 0.0
+
+st = load_state()
+
+if cmd == "stanza-create":
+    if fail_stage == "stanza_create":
+        sys.stderr.write("ERROR: [039]: repository permission denied repo1-s3-key-secret=TOPSECRET123\n")
+        sys.exit(39)
+    st["created"] = True
+    save_state(st)
+    sys.exit(0)
+
+if cmd == "check":
+    if not st["created"]:
+        sys.stderr.write("ERROR: [055]: stanza has not been created\n")
+        sys.exit(55)
+    if fail_stage == "archive_check":
+        sys.stderr.write("ERROR: [082]: WAL segment 000000010000000100000009 was not archived before the 60000ms timeout\n")
+        sys.exit(82)
+    sys.exit(0)
+
+if cmd == "backup":
+    if not st["created"]:
+        sys.stderr.write("ERROR: [055]: stanza missing\n")
+        sys.exit(55)
+    if sleep_sec > 0:
+        time.sleep(sleep_sec)
+    if fail_stage == "backup":
+        sys.stderr.write("ERROR: [042]: disk write failure during backup\n")
+        sys.exit(42)
+    st["seq"] += 1
+    now_sec = int(time.time())
+    fulls = [b for b in st["backups"] if b["type"] == "full"]
+    actual_type = btype
+    prior = ""
+    if actual_type == "diff":
+        if not fulls:
+            actual_type = "full"
+        else:
+            prior = fulls[-1]["label"]
+    suffix = "F" if actual_type == "full" else "D"
+    base_ts = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now_sec)) + f"{st['seq']:02d}"
+    label = f"{base_ts}F" if actual_type == "full" else f"{prior}_{base_ts}D"
+    entry = {
+        "label": label,
+        "type": actual_type,
+        "prior": prior,
+        "error": False,
+        "timestamp": {"start": now_sec, "stop": now_sec + 1},
+        "info": {
+            "size": 104857600,
+            "repository": {
+                "size": 52428800 if actual_type == "full" else 8388608,
+                "delta": 52428800 if actual_type == "full" else 8388608,
+            },
+        },
+        "archive": {
+            "start": f"0000000100000001000000{st['seq']:02X}",
+            "stop": f"0000000100000001000000{st['seq']:02X}",
+        },
+    }
+    st["backups"].append(entry)
+    # Enforce retention-full count pruning (remove oldest fulls and any diffs depending on them)
+    current_fulls = [b for b in st["backups"] if b["type"] == "full"]
+    if len(current_fulls) > retention_full:
+        keep_full_labels = set(b["label"] for b in current_fulls[-retention_full:])
+        pruned = []
+        for b in st["backups"]:
+            if b["type"] == "full" and b["label"] in keep_full_labels:
+                pruned.append(b)
+            elif b["type"] != "full" and b.get("prior") in keep_full_labels:
+                pruned.append(b)
+        st["backups"] = pruned
+    save_state(st)
+    sys.exit(0)
+
+if cmd == "info":
+    code = 0 if st["created"] else 1
+    msg = "ok" if st["created"] else "missing stanza path"
+    payload = [{
+        "name": stanza,
+        "cipher": "none",
+        "status": {"code": code, "message": msg},
+        "db": [{"id": 1, "system-id": 7100200300400500600, "version": 180000}],
+        "archive": [{"id": "18-1", "min": "000000010000000100000001", "max": "0000000100000001000000FF"}],
+        "backup": st["backups"],
+    }]
+    print(json.dumps(payload))
+    sys.exit(0)
+
+sys.stderr.write(f"unknown command: {cmd}\n")
+sys.exit(2)
+`
+	if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return binPath
+}
+
+func waitForBackupRunTerminal(
+	t *testing.T,
+	ts *TestServer,
+	cookie *http.Cookie,
+	serverID, runID string,
+	timeout time.Duration,
+) biz.BackupOverviewDTO {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		resp, body := ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/backup/overview", serverID), nil, cookie)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET backup overview = %d: %s", resp.StatusCode, string(body))
+		}
+		var ov biz.BackupOverviewDTO
+		if err := json.Unmarshal(body, &ov); err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range ov.Runs {
+			if r.ID == runID && r.Status != "queued" && r.Status != "running" {
+				return ov
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for backup run %s to finish", runID)
+	return biz.BackupOverviewDTO{}
+}
+
+func TestBackupsAgentPullEndToEndLifecycleIntegration(t *testing.T) {
+	pg := acquirePostgresTarget(t)
+	ts := NewTestServer(t, "", nil)
+	sessionCookie := bootstrapSignedInAdmin(t, ts)
+
+	// Register two distinct servers to verify strict per-server agent token isolation.
+	createServer := func(name string) biz.Server {
+		resp, body := ts.RequestJSON(http.MethodPost, "/api/v1/servers", biz.CreateServerRequest{
+			Name:                name,
+			Host:                pg.Host,
+			Port:                pg.Port,
+			MaintenanceDatabase: pg.Database,
+			TLSMode:             "disable",
+			AdminUsername:       pg.AdminUser,
+			AdminPassword:       pg.AdminPassword,
+		}, sessionCookie)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("create server %s = %d: %s", name, resp.StatusCode, string(body))
+		}
+		var srv biz.Server
+		if err := json.Unmarshal(body, &srv); err != nil {
+			t.Fatal(err)
+		}
+		return srv
+	}
+	srvA := createServer("Prod Backup Primary")
+	srvB := createServer("Analytics Secondary")
+
+	sysID := ""
+	if srvA.Probe != nil {
+		sysID = srvA.Probe.SystemIdentifier
+	}
+	pgDataDir := writeFakePGData(t, sysID)
+	fakeStateDir := filepath.Join(t.TempDir(), "fake-pgbackrest-state")
+	fakeBin := buildFakePGBackRestExecutable(t, fakeStateDir)
+
+	// 1. Issue agent token on Server A, then rotate it and verify the old token is immediately rejected with 401.
+	resp, body := ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/agent-token", srvA.ID), nil, sessionCookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("issue token 1 = %d: %s", resp.StatusCode, string(body))
+	}
+	var firstTok biz.IssueAgentTokenResponse
+	_ = json.Unmarshal(body, &firstTok)
+	if !strings.HasPrefix(firstTok.Token, "pga_") {
+		t.Fatalf("expected pga_ token, got %q", firstTok.Token)
+	}
+
+	resp, body = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/agent-token", srvA.ID), nil, sessionCookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("rotate token = %d: %s", resp.StatusCode, string(body))
+	}
+	var rotatedTok biz.IssueAgentTokenResponse
+	_ = json.Unmarshal(body, &rotatedTok)
+	if rotatedTok.Token == firstTok.Token {
+		t.Fatalf("expected rotated token to differ from first token")
+	}
+
+	oldClaimResp, _ := agentRequestJSON(t, ts, firstTok.Token, "/api/v1/agent/jobs/claim", map[string]any{"waitSeconds": 0})
+	if oldClaimResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected revoked token to return 401, got %d", oldClaimResp.StatusCode)
+	}
+
+	// Also issue an agent token for Server B to verify cross-server isolation.
+	resp, body = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/agent-token", srvB.ID), nil, sessionCookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("issue token B = %d: %s", resp.StatusCode, string(body))
+	}
+	var tokB biz.IssueAgentTokenResponse
+	_ = json.Unmarshal(body, &tokB)
+
+	// 2. Start real `pgbackrest.Agent` background loop for Server A!
+	agentWorkDir := filepath.Join(t.TempDir(), "agent-work")
+	s3Env := map[string]string{
+		"AWS_ACCESS_KEY_ID":     "AKIAEXAMPLEKEY123456",
+		"AWS_SECRET_ACCESS_KEY": "TOPSECRET123_AWS_SECRET_KEY",
+	}
+	agentA, err := pgbackrest.NewAgent(pgbackrest.AgentConfig{
+		ServerURL:         ts.Server.URL,
+		Token:             rotatedTok.Token,
+		WorkDir:           agentWorkDir,
+		PGDataPath:        pgDataDir,
+		PGPort:            pg.Port,
+		PGUser:            pg.AdminUser,
+		BinaryPath:        fakeBin,
+		PollWaitSeconds:   5,
+		HeartbeatInterval: 100 * time.Millisecond,
+		HTTPClient:        ts.Client,
+		EnvLookup:         func(k string) string { return s3Env[k] },
+	})
+	if err != nil {
+		t.Fatalf("NewAgent failed: %v", err)
+	}
+	agentCtx, stopAgentA := context.WithCancel(context.Background())
+	var agentExited atomic.Bool
+	go func() {
+		_ = agentA.Run(agentCtx)
+		agentExited.Store(true)
+	}()
+	t.Cleanup(func() {
+		stopAgentA()
+	})
+
+	// Wait briefly for agent's initial long-poll request to mark Server A's agent as online.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		r, b := ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/backup/overview", srvA.ID), nil, sessionCookie)
+		if r.StatusCode == http.StatusOK {
+			var ov biz.BackupOverviewDTO
+			_ = json.Unmarshal(b, &ov)
+			if ov.Agent.Online && ov.Agent.PGBackRestVersion == "2.53.1" {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// 3. Configure Disk Repository (retention=2) & verify failure diagnostics first (WAL archive failure).
+	diskRepoDir := filepath.Join(t.TempDir(), "disk-repo1")
+	resp, body = ts.RequestJSON(http.MethodPut, fmt.Sprintf("/api/v1/servers/%s/backup/repository", srvA.ID), biz.SaveRepositoryRequest{
+		Stanza:        "prod-primary",
+		Kind:          "disk",
+		RetentionFull: 2,
+		RepoPath:      diskRepoDir,
+	}, sessionCookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT disk repository = %d: %s", resp.StatusCode, string(body))
+	}
+
+	// Inject WAL archive check failure -> repository transitions to check_failed with clear stage diagnosis.
+	_ = os.WriteFile(filepath.Join(fakeStateDir, "FAIL_STAGE"), []byte("archive_check"), 0o600)
+	resp, body = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/repository/verify", srvA.ID), nil, sessionCookie)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST verify (expected fail) = %d: %s", resp.StatusCode, string(body))
+	}
+	var failVerifyRun biz.BackupRunDTO
+	_ = json.Unmarshal(body, &failVerifyRun)
+	ovAfterFail := waitForBackupRunTerminal(t, ts, sessionCookie, srvA.ID, failVerifyRun.ID, 5*time.Second)
+	if ovAfterFail.Repository == nil || ovAfterFail.Repository.Status != "check_failed" {
+		t.Fatalf("expected repository status check_failed, got %+v", ovAfterFail.Repository)
+	}
+	if !strings.Contains(ovAfterFail.Repository.LastError, "archive_check") {
+		t.Fatalf("expected WAL archive check error detail, got %q", ovAfterFail.Repository.LastError)
+	}
+
+	// Clear failure -> re-verify -> instant long-poll wakeup (<1s) transitions repository to active!
+	_ = os.Remove(filepath.Join(fakeStateDir, "FAIL_STAGE"))
+	startVerify := time.Now()
+	resp, body = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/repository/verify", srvA.ID), nil, sessionCookie)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST verify = %d: %s", resp.StatusCode, string(body))
+	}
+	var okVerifyRun biz.BackupRunDTO
+	_ = json.Unmarshal(body, &okVerifyRun)
+	ovActive := waitForBackupRunTerminal(t, ts, sessionCookie, srvA.ID, okVerifyRun.ID, 5*time.Second)
+	if time.Since(startVerify) > 2*time.Second {
+		t.Fatalf("expected long-poll wakeup under 2s, took %s", time.Since(startVerify))
+	}
+	if ovActive.Repository == nil || ovActive.Repository.Status != "active" || !ovActive.Repository.WALArchiveOK {
+		t.Fatalf("expected active repository with WALArchiveOK=true, got %+v", ovActive.Repository)
+	}
+
+	// Server B's agent token must NOT be able to see or touch Server A's jobs.
+	crossHB, _ := agentRequestJSON(t, ts, tokB.Token, fmt.Sprintf("/api/v1/agent/jobs/%s/heartbeat", okVerifyRun.JobID), map[string]any{
+		"leaseId": "lse_fake",
+	})
+	if crossHB.StatusCode != http.StatusConflict {
+		t.Fatalf("expected cross-server heartbeat to fail with 409 lease_conflict, got %d", crossHB.StatusCode)
+	}
+
+	// 4. Attempting Differential backup BEFORE any Full backup exists must return 409 full_backup_required.
+	resp, body = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/runs", srvA.ID), biz.TriggerBackupRunRequest{
+		Action:     "backup",
+		BackupType: "diff",
+	}, sessionCookie)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 when diff requested before first full, got %d: %s", resp.StatusCode, string(body))
+	}
+
+	// 5. Run Full #1 (with Idempotency-Key verification), Diff #1, Full #2, Full #3 -> verify retention=2 expires Full #1 & Diff #1!
+	triggerAndWait := func(btype, idemp string) biz.BackupOverviewDTO {
+		headers := map[string]string{}
+		if idemp != "" {
+			headers["Idempotency-Key"] = idemp
+		}
+		r, b := requestJSONWithHeaders(t, ts, http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/runs", srvA.ID), biz.TriggerBackupRunRequest{
+			Action:     "backup",
+			BackupType: btype,
+		}, sessionCookie, headers)
+		if r.StatusCode != http.StatusAccepted {
+			t.Fatalf("trigger %s = %d: %s", btype, r.StatusCode, string(b))
+		}
+		var runDTO biz.BackupRunDTO
+		_ = json.Unmarshal(b, &runDTO)
+
+		if idemp != "" {
+			// Duplicate request with identical Idempotency-Key returns same JobID; different payload returns 409.
+			rDup, bDup := requestJSONWithHeaders(t, ts, http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/runs", srvA.ID), biz.TriggerBackupRunRequest{
+				Action:     "backup",
+				BackupType: btype,
+			}, sessionCookie, headers)
+			if rDup.StatusCode != http.StatusAccepted {
+				t.Fatalf("idempotent duplicate = %d: %s", rDup.StatusCode, string(bDup))
+			}
+			var dupDTO biz.BackupRunDTO
+			_ = json.Unmarshal(bDup, &dupDTO)
+			if dupDTO.JobID != runDTO.JobID {
+				t.Fatalf("expected idempotent jobId %s, got %s", runDTO.JobID, dupDTO.JobID)
+			}
+
+			rConflict, _ := requestJSONWithHeaders(t, ts, http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/runs", srvA.ID), biz.TriggerBackupRunRequest{
+				Action:     "sync_info",
+			}, sessionCookie, headers)
+			if rConflict.StatusCode != http.StatusConflict {
+				t.Fatalf("expected 409 idempotency_conflict on mismatched payload, got %d", rConflict.StatusCode)
+			}
+		}
+
+		return waitForBackupRunTerminal(t, ts, sessionCookie, srvA.ID, runDTO.ID, 5*time.Second)
+	}
+
+	ov1 := triggerAndWait("full", "manual-full-1")
+	if len(ov1.Sets) != 1 || ov1.Sets[0].BackupType != "full" || ov1.Sets[0].Availability != "available" {
+		t.Fatalf("expected 1 available full set after Full #1, got %+v", ov1.Sets)
+	}
+	firstFullLabel := ov1.Sets[0].Label
+
+	ov2 := triggerAndWait("diff", "")
+	if len(ov2.Sets) != 2 {
+		t.Fatalf("expected 2 sets after Diff #1, got %d", len(ov2.Sets))
+	}
+
+	_ = triggerAndWait("full", "")
+	ov4 := triggerAndWait("full", "") // 3rd Full with retention-full=2 -> Full #1 and Diff #1 become 'expired'
+
+	availCount, expiredCount := 0, 0
+	for _, s := range ov4.Sets {
+		switch s.Availability {
+		case "available":
+			availCount++
+		case "expired":
+			expiredCount++
+			if s.Label != firstFullLabel && s.ParentLabel != firstFullLabel {
+				t.Fatalf("unexpected set marked expired: %+v", s)
+			}
+		}
+	}
+	if availCount != 2 || expiredCount != 2 {
+		t.Fatalf("expected 2 available fulls and 2 expired sets after retention=2 prune, got avail=%d expired=%d", availCount, expiredCount)
+	}
+
+	// 6. Live backup cancellation via heartbeat cancelRequested signal!
+	_ = os.WriteFile(filepath.Join(fakeStateDir, "BACKUP_SLEEP_SEC"), []byte("10"), 0o600)
+	resp, body = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/runs", srvA.ID), biz.TriggerBackupRunRequest{
+		Action:     "backup",
+		BackupType: "diff",
+	}, sessionCookie)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("trigger slow diff = %d: %s", resp.StatusCode, string(body))
+	}
+	var slowRun biz.BackupRunDTO
+	_ = json.Unmarshal(body, &slowRun)
+
+	// Wait until agent claims it (status == 'running'), then send Cancel via /jobs/:jobId/cancel.
+	for i := 0; i < 60; i++ {
+		jr, jb := ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/jobs/%s", srvA.ID, slowRun.JobID), nil, sessionCookie)
+		if jr.StatusCode == http.StatusOK {
+			var jdto biz.JobDTO
+			_ = json.Unmarshal(jb, &jdto)
+			if jdto.Status == "running" {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	cancelResp, cancelBody := ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/jobs/%s/cancel", srvA.ID, slowRun.JobID), nil, sessionCookie)
+	if cancelResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST cancel backup job = %d: %s", cancelResp.StatusCode, string(cancelBody))
+	}
+	ovCancelled := waitForBackupRunTerminal(t, ts, sessionCookie, srvA.ID, slowRun.ID, 5*time.Second)
+	_ = os.Remove(filepath.Join(fakeStateDir, "BACKUP_SLEEP_SEC"))
+
+	foundCancelled := false
+	for _, r := range ovCancelled.Runs {
+		if r.ID == slowRun.ID && r.Status == "cancelled" {
+			foundCancelled = true
+		}
+	}
+	if !foundCancelled {
+		t.Fatalf("expected slow backup run %s to finish as cancelled", slowRun.ID)
+	}
+
+	// 7. Switch repository from Disk to S3 -> historical Disk repository & sets remain preserved,
+	//    S3 repository verifies with S3 env credentials, runs a scheduled Diff backup, and records an isolated Restore Drill!
+	resp, body = ts.RequestJSON(http.MethodPut, fmt.Sprintf("/api/v1/servers/%s/backup/repository", srvA.ID), biz.SaveRepositoryRequest{
+		Stanza:        "prod-primary",
+		Kind:          "s3",
+		RetentionFull: 2,
+		S3Bucket:      "pgone-integration-backups",
+		S3Region:      "us-east-1",
+		S3Endpoint:    "s3.us-east-1.amazonaws.com",
+		S3PathPrefix:  "/clusters/prod-primary",
+		S3AuthMode:    "env",
+		S3KeyEnv:      "AWS_ACCESS_KEY_ID",
+		S3SecretEnv:   "AWS_SECRET_ACCESS_KEY",
+	}, sessionCookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT s3 repository = %d: %s", resp.StatusCode, string(body))
+	}
+
+	// Verify S3 secret redaction if stanza-create fails with leaked secret in stderr!
+	_ = os.WriteFile(filepath.Join(fakeStateDir, "FAIL_STAGE"), []byte("stanza_create"), 0o600)
+	resp, body = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/repository/verify", srvA.ID), nil, sessionCookie)
+	var s3FailVerify biz.BackupRunDTO
+	_ = json.Unmarshal(body, &s3FailVerify)
+	ovS3Fail := waitForBackupRunTerminal(t, ts, sessionCookie, srvA.ID, s3FailVerify.ID, 5*time.Second)
+	if strings.Contains(ovS3Fail.Repository.LastError, "TOPSECRET123") {
+		t.Fatalf("S3 secret leaked in repository error: %s", ovS3Fail.Repository.LastError)
+	}
+	_ = os.Remove(filepath.Join(fakeStateDir, "FAIL_STAGE"))
+
+	// Verify S3 repository cleanly and run Full backup on S3.
+	resp, body = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/repository/verify", srvA.ID), nil, sessionCookie)
+	var s3OkVerify biz.BackupRunDTO
+	_ = json.Unmarshal(body, &s3OkVerify)
+	_ = waitForBackupRunTerminal(t, ts, sessionCookie, srvA.ID, s3OkVerify.ID, 5*time.Second)
+
+	ovS3Full := triggerAndWait("full", "")
+	if len(ovS3Full.RetiredRepositories) != 1 || ovS3Full.RetiredRepositories[0].Kind != "disk" {
+		t.Fatalf("expected retired disk repository to be preserved, got %+v", ovS3Full.RetiredRepositories)
+	}
+
+	// Find the new S3 backup set and record an isolated restore drill.
+	var s3SetID string
+	for _, s := range ovS3Full.Sets {
+		if s.RepositoryID == ovS3Full.Repository.ID && s.Availability == "available" {
+			s3SetID = s.ID
+			if !strings.Contains(s.RestoreGuide.CommandSnippet, "--repo1-type=s3") {
+				t.Fatalf("expected S3 restore guide command snippet, got:\n%s", s.RestoreGuide.CommandSnippet)
+			}
+			break
+		}
+	}
+	if s3SetID == "" {
+		t.Fatalf("failed to find S3 backup set in overview")
+	}
+
+	drillResp, drillBody := ts.RequestJSON(
+		http.MethodPost,
+		fmt.Sprintf("/api/v1/servers/%s/backup/sets/%s/drills", srvA.ID, s3SetID),
+		biz.RecordRestoreDrillRequest{
+			Outcome: "succeeded",
+			Notes:   "Restored S3 backup set onto isolated drill container :55432 and verified orders count.",
+		},
+		sessionCookie,
+	)
+	if drillResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST restore drill = %d: %s", drillResp.StatusCode, string(drillBody))
+	}
+
+	// 8. Test Schedule triggering, active-conflict `skipped` recording, and Agent lease expiry -> `needs_reconciliation` -> `sync_info` auto-reconciliation!
+	stopAgentA() // Pause background agent so we can drive lease expiry and deterministic schedule timing.
+	for !agentExited.Load() {
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	fixedClock := time.Date(2026, time.December, 13, 1, 59, 0, 0, time.UTC) // Sunday 01:59 UTC
+	ts.Backups.SetClockForTest(func() time.Time { return fixedClock })
+
+	schedResp, schedBody := ts.RequestJSON(
+		http.MethodPut,
+		fmt.Sprintf("/api/v1/servers/%s/backup/schedules", srvA.ID),
+		biz.SaveSchedulesRequest{
+			Timezone: "UTC",
+			Schedules: []biz.BackupScheduleItemInput{
+				{BackupType: "full", WeekDays: []int{0}, LocalTime: "02:00", Enabled: true},
+				{BackupType: "diff", WeekDays: []int{1, 2, 3, 4, 5, 6}, LocalTime: "02:00", Enabled: true},
+			},
+		},
+		sessionCookie,
+	)
+	if schedResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT schedules = %d: %s", schedResp.StatusCode, string(schedBody))
+	}
+
+	// Advance clock to Sunday 02:01 UTC -> scheduler enqueues Sunday 02:00 Full backup!
+	fixedClock = time.Date(2026, time.December, 13, 2, 1, 0, 0, time.UTC)
+	ts.Backups.RunSchedulerStep(t.Context())
+
+	// Claim the scheduled Full job manually as agent, then let its 60s lease expire WITHOUT completing (simulating agent crash).
+	claimResp, claimBody := agentRequestJSON(t, ts, rotatedTok.Token, "/api/v1/agent/jobs/claim", map[string]any{"waitSeconds": 0})
+	if claimResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 claiming scheduled full job, got %d: %s", claimResp.StatusCode, string(claimBody))
+	}
+	var claimedSched biz.AgentClaimedJobDTO
+	_ = json.Unmarshal(claimBody, &claimedSched)
+
+	// Advance clock by 2 minutes (>60s lease TTL) -> RunSchedulerStep marks job as `needs_reconciliation`!
+	fixedClock = fixedClock.Add(2 * time.Minute)
+	ts.Backups.RunSchedulerStep(t.Context())
+
+	// While in `needs_reconciliation`, manual backups are blocked with 409, AND Monday 02:00 scheduled Diff records as `skipped`!
+	blockedResp, _ := ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/runs", srvA.ID), biz.TriggerBackupRunRequest{
+		Action:     "backup",
+		BackupType: "diff",
+	}, sessionCookie)
+	if blockedResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 backup_reconciliation_required while job awaits reconciliation, got %d", blockedResp.StatusCode)
+	}
+
+	fixedClock = time.Date(2026, time.December, 14, 2, 1, 0, 0, time.UTC) // Monday 02:01 UTC
+	ts.Backups.RunSchedulerStep(t.Context())
+
+	_, ovBytes := ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/backup/overview", srvA.ID), nil, sessionCookie)
+	var ovRecon biz.BackupOverviewDTO
+	_ = json.Unmarshal(ovBytes, &ovRecon)
+	if !ovRecon.AwaitingReconcile {
+		t.Fatalf("expected AwaitingReconcile=true after lease expiry")
+	}
+	hasSkippedMon := false
+	for _, r := range ovRecon.Runs {
+		if r.Status == "skipped" && strings.Contains(r.SkipReason, "reconciliation") {
+			hasSkippedMon = true
+		}
+	}
+	if !hasSkippedMon {
+		t.Fatalf("expected Monday scheduled diff to be recorded as skipped due to awaiting reconciliation")
+	}
+
+	// Reconnect agent and trigger `sync_info` -> agent fetches repository `info`, confirming whether the interrupted
+	// backup wrote a set and automatically resolving `needs_reconciliation`!
+	syncResp, syncBody := ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/runs", srvA.ID), biz.TriggerBackupRunRequest{
+		Action: "sync_info",
+	}, sessionCookie)
+	if syncResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST sync_info = %d: %s", syncResp.StatusCode, string(syncBody))
+	}
+	if executed, err := agentA.PollOnce(t.Context(), 1); err != nil || !executed {
+		t.Fatalf("expected PollOnce to execute sync_info: executed=%v err=%v", executed, err)
+	}
+
+	_, ovResolvedBytes := ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/backup/overview", srvA.ID), nil, sessionCookie)
+	var ovResolved biz.BackupOverviewDTO
+	_ = json.Unmarshal(ovResolvedBytes, &ovResolved)
+	if ovResolved.AwaitingReconcile {
+		t.Fatalf("expected AwaitingReconcile=false after sync_info auto-reconciliation")
+	}
+}

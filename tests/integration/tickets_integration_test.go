@@ -1,12 +1,10 @@
 package integration_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"testing"
 	"time"
@@ -14,51 +12,6 @@ import (
 	"github.com/hstarorg/pg-one/internal/biz"
 	"github.com/jackc/pgx/v5"
 )
-
-func requestJSONWithHeaders(
-	t *testing.T,
-	ts *TestServer,
-	method, path string,
-	payload any,
-	cookie *http.Cookie,
-	headers map[string]string,
-) (*http.Response, []byte) {
-	t.Helper()
-	var body io.Reader
-	if payload != nil {
-		raw, err := json.Marshal(payload)
-		if err != nil {
-			t.Fatalf("marshal payload: %v", err)
-		}
-		body = bytes.NewReader(raw)
-	}
-	req, err := http.NewRequest(method, ts.Server.URL+path, body)
-	if err != nil {
-		t.Fatalf("new request: %v", err)
-	}
-	if payload != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if method != http.MethodGet && method != http.MethodHead {
-		req.Header.Set("Origin", ts.Origin)
-	}
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-	if cookie != nil {
-		req.AddCookie(cookie)
-	}
-	resp, err := ts.Client.Do(req)
-	if err != nil {
-		t.Fatalf("do request %s %s: %v", method, path, err)
-	}
-	defer resp.Body.Close()
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("read body: %v", err)
-	}
-	return resp, respBody
-}
 
 func waitForTicketTerminalStatus(
 	t *testing.T,

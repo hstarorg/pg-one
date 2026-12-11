@@ -294,8 +294,11 @@ func NewBackups(store *data.BackupStore, servers *data.ServerStore, publicOrigin
 }
 
 func (b *Backups) now() time.Time {
-	if b.nowFn != nil {
-		return b.nowFn().UTC()
+	b.mu.Lock()
+	fn := b.nowFn
+	b.mu.Unlock()
+	if fn != nil {
+		return fn().UTC()
 	}
 	return time.Now().UTC()
 }
@@ -353,6 +356,22 @@ func (b *Backups) GetOverview(ctx context.Context, serverID string) (BackupOverv
 	}
 	agentDTO := toAgentStatusDTO(agentRec, hasAgent, srv.SystemIdentifier, now)
 
+	// Query runs BEFORE repository/sets so that once a client sees a run in terminal state,
+	// the returned repository status and backup sets are guaranteed to include that run's committed effects.
+	runRecs, err := b.store.ListRuns(ctx, srv.ID, 30)
+	if err != nil {
+		return BackupOverviewDTO{}, err
+	}
+	runDTOs := make([]BackupRunDTO, 0, len(runRecs))
+	for _, r := range runRecs {
+		runDTOs = append(runDTOs, toBackupRunDTO(r))
+	}
+
+	awaitRecon, err := b.store.HasNeedsReconciliationBackup(ctx, srv.ID)
+	if err != nil {
+		return BackupOverviewDTO{}, err
+	}
+
 	repoRec, hasRepo, err := b.store.GetActiveRepository(ctx, srv.ID)
 	if err != nil {
 		return BackupOverviewDTO{}, err
@@ -409,20 +428,6 @@ func (b *Backups) GetOverview(ctx context.Context, serverID string) (BackupOverv
 		}
 		cfg := repoCfgByID[s.RepositoryID]
 		setDTOs = append(setDTOs, toBackupSetDTO(s, cfg))
-	}
-
-	runRecs, err := b.store.ListRuns(ctx, srv.ID, 30)
-	if err != nil {
-		return BackupOverviewDTO{}, err
-	}
-	runDTOs := make([]BackupRunDTO, 0, len(runRecs))
-	for _, r := range runRecs {
-		runDTOs = append(runDTOs, toBackupRunDTO(r))
-	}
-
-	awaitRecon, err := b.store.HasNeedsReconciliationBackup(ctx, srv.ID)
-	if err != nil {
-		return BackupOverviewDTO{}, err
 	}
 
 	return BackupOverviewDTO{

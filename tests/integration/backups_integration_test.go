@@ -262,6 +262,9 @@ func waitForBackupRunTerminal(
 	timeout time.Duration,
 ) biz.BackupOverviewDTO {
 	t.Helper()
+	if strings.TrimSpace(runID) == "" {
+		t.Fatal("waitForBackupRunTerminal called with empty runID")
+	}
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		resp, body := ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/backup/overview", serverID), nil, cookie)
@@ -441,7 +444,7 @@ func TestBackupsAgentPullEndToEndLifecycleIntegration(t *testing.T) {
 		t.Fatalf("expected long-poll wakeup under 2s, took %s", time.Since(startVerify))
 	}
 	if ovActive.Repository == nil || ovActive.Repository.Status != "active" || !ovActive.Repository.WALArchiveOK {
-		t.Fatalf("expected active repository with WALArchiveOK=true, got %+v", ovActive.Repository)
+		t.Fatalf("expected active repository with WALArchiveOK=true (okVerifyRun=%+v, runs=%+v), got %+v", okVerifyRun, ovActive.Runs, ovActive.Repository)
 	}
 
 	// Server B's agent token must NOT be able to see or touch Server A's jobs.
@@ -648,8 +651,11 @@ func TestBackupsAgentPullEndToEndLifecycleIntegration(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 
+	setClock := func(tsVal time.Time) {
+		ts.Backups.SetClockForTest(func() time.Time { return tsVal })
+	}
 	fixedClock := time.Date(2026, time.December, 13, 1, 59, 0, 0, time.UTC) // Sunday 01:59 UTC
-	ts.Backups.SetClockForTest(func() time.Time { return fixedClock })
+	setClock(fixedClock)
 
 	schedResp, schedBody := ts.RequestJSON(
 		http.MethodPut,
@@ -669,6 +675,7 @@ func TestBackupsAgentPullEndToEndLifecycleIntegration(t *testing.T) {
 
 	// Advance clock to Sunday 02:01 UTC -> scheduler enqueues Sunday 02:00 Full backup!
 	fixedClock = time.Date(2026, time.December, 13, 2, 1, 0, 0, time.UTC)
+	setClock(fixedClock)
 	ts.Backups.RunSchedulerStep(t.Context())
 
 	// Claim the scheduled Full job manually as agent, then let its 60s lease expire WITHOUT completing (simulating agent crash).
@@ -681,6 +688,7 @@ func TestBackupsAgentPullEndToEndLifecycleIntegration(t *testing.T) {
 
 	// Advance clock by 2 minutes (>60s lease TTL) -> RunSchedulerStep marks job as `needs_reconciliation`!
 	fixedClock = fixedClock.Add(2 * time.Minute)
+	setClock(fixedClock)
 	ts.Backups.RunSchedulerStep(t.Context())
 
 	// While in `needs_reconciliation`, manual backups are blocked with 409, AND Monday 02:00 scheduled Diff records as `skipped`!
@@ -693,6 +701,7 @@ func TestBackupsAgentPullEndToEndLifecycleIntegration(t *testing.T) {
 	}
 
 	fixedClock = time.Date(2026, time.December, 14, 2, 1, 0, 0, time.UTC) // Monday 02:01 UTC
+	setClock(fixedClock)
 	ts.Backups.RunSchedulerStep(t.Context())
 
 	_, ovBytes := ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/backup/overview", srvA.ID), nil, sessionCookie)

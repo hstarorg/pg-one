@@ -2,7 +2,6 @@ package integration_test
 
 import (
 	"encoding/base64"
-	"encoding/json"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -10,21 +9,6 @@ import (
 	"testing"
 	"testing/fstest"
 )
-
-type apiErrorPayload struct {
-	Code        string            `json:"code"`
-	Message     string            `json:"message"`
-	FieldErrors map[string]string `json:"fieldErrors"`
-}
-
-func decodeAPIError(t *testing.T, body []byte) apiErrorPayload {
-	t.Helper()
-	var payload apiErrorPayload
-	if err := json.Unmarshal(body, &payload); err != nil {
-		t.Fatalf("decode error JSON %q: %v", string(body), err)
-	}
-	return payload
-}
 
 func TestJSONDecodingAndValidationBoundariesIntegration(t *testing.T) {
 	ts := NewTestServer(t, "", nil)

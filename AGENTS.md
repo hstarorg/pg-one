@@ -16,18 +16,15 @@
 
 ## 测试规范（严格遵循）
 
-1. **集中式 `tests/` 目录**：
-   - 所有集成测试和端到端测试必须放在顶层 `tests/` 目录（`tests/integration/` 与 `tests/e2e/`）。
-   - 严禁在 `cmd/`、`internal/{httpapi,biz,data}/` 或 `web/src/` 中散落常规 HTTP 路由、业务流程或 UI 组件的 `*_test.go` / `*.spec.ts`。
+1. **统一集中式 `tests/` 目录（仅保留两层测试）**：
+   - 仓库内**所有测试统一收敛在顶层 `tests/` 目录**，严格划分为 `tests/integration/`（后端集成测试）与 `tests/e2e/`（全栈 E2E 测试）。
+   - **严禁**在 `cmd/`、`internal/`（含 `internal/infra/`）或 `web/src/` 下散落任何 `*_test.go` / `*.spec.ts` / `*.test.ts`，不单独维护零散单元测试或重 Mock 测试。
 
-2. **极简单元测试（仅限特殊纯工具）**：
-   - 禁止为常规 CRUD、控制器（`httpapi`）或数据存储（`data`）编写细粒度单元测试或重 Mock 测试。
-   - `internal/` 内的单元测试仅保留给非平凡的纯算法/工具逻辑（如 `internal/infra/` 下的 SQL 词法/安全分类、密码学信封加解密、夏令时调度计算）。
+2. **后端集成测试（`tests/integration/`）**：
+   - 由 `harness_test.go` 统一管理套件级共享 PostgreSQL 容器（`TestMain`）、进程内控制面实例（每用例独立 SQLite）与共用测试辅助函数；按功能模块拆分为 `auth`、`servers`、`catalog`、`queries`、`roles`、`tickets`、`backups`、`infra`、`edge_cases` 等测试文件。
+   - 基于真实 SQLite 与真实外部目标端到端验证 `httpapi -> biz -> data + infra` 全链路（含密码学加解密、SQL 安全审计、夏令时调度及协议边界）。
+   - 运行命令：`go test ./tests/integration/...`（或 `make test-integration` / `make coverage`）
 
-3. **后端集成测试（`tests/integration/`）**：
-   - 基于真实 SQLite 与真实外部目标（PostgreSQL / pgBackRest）端到端验证 `httpapi -> biz -> data` 全链路（状态码、Cookie、Origin/CSRF、事务与持久化）。
-   - 运行命令：`go test ./tests/integration/...`
-
-4. **全栈 E2E 测试（`tests/e2e/`）**：
+3. **全栈 E2E 测试（`tests/e2e/`）**：
    - 使用 Playwright 驱动编译后的真实单二进制（`-tags embedweb` 嵌入 `web/dist`）与每用例隔离的 SQLite 数据目录，覆盖所有用户可见核心工作流。
-   - 运行命令：`pnpm --dir tests/e2e test`
+   - 运行命令：`pnpm --dir tests/e2e test`（或 `make test-e2e`）

@@ -415,21 +415,3 @@ func seedTestDatabaseObjects(t *testing.T, pg pgTestTarget, dbName string) {
 		t.Fatalf("seed objects in %s: %v", dbName, err)
 	}
 }
-
-func dropDatabaseDirect(t *testing.T, pg pgTestTarget, dbName string) {
-	t.Helper()
-	connStr := fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=disable", pg.AdminUser, pg.AdminPassword, pg.Host, pg.Port, pg.Database)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	conn, err := pgx.Connect(ctx, connStr)
-	if err != nil {
-		t.Fatalf("connect maint db: %v", err)
-	}
-	defer conn.Close(ctx)
-
-	_, err = conn.Exec(ctx, fmt.Sprintf("DROP DATABASE %s WITH (FORCE)", postgres.QuoteIdentifier(dbName)))
-	if err != nil {
-		t.Fatalf("drop database %s: %v", dbName, err)
-	}
-}

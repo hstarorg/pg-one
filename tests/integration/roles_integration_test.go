@@ -638,17 +638,3 @@ func verifySingleSchemaAppIsolation(
 		t.Fatal("roRole should NOT be able to read public.invoices")
 	}
 }
-
-func dropRoleDirect(t *testing.T, pg pgTestTarget, roleName string) {
-	t.Helper()
-	connStr := fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=disable", pg.AdminUser, pg.AdminPassword, pg.Host, pg.Port, pg.Database)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	conn, err := pgx.Connect(ctx, connStr)
-	if err != nil {
-		return
-	}
-	defer conn.Close(ctx)
-	_, _ = conn.Exec(ctx, fmt.Sprintf("DROP OWNED BY %s CASCADE", postgres.QuoteIdentifier(roleName)))
-	_, _ = conn.Exec(ctx, fmt.Sprintf("DROP ROLE IF EXISTS %s", postgres.QuoteIdentifier(roleName)))
-}

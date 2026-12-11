@@ -1,289 +1,28 @@
 package integration_test
 
 import (
-	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/base64"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
-	"fmt"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/hstarorg/pg-one/internal/biz"
 	"github.com/hstarorg/pg-one/internal/data/postgres"
-	"github.com/hstarorg/pg-one/internal/infra/secretbox"
-	"github.com/jackc/pgx/v5"
 )
-
-type pgTestTarget struct {
-	Host          string
-	Port          int
-	Database      string
-	AdminUser     string
-	AdminPassword string
-	QueryUser     string
-	QueryPassword string
-}
-
-// acquirePostgresTarget connects to PGONE_TEST_PG_* when provided (e.g. GitHub Actions service container),
-// or launches an ephemeral local Docker postgres container using any cached postgres:* image.
-func acquirePostgresTarget(t *testing.T) pgTestTarget {
-	t.Helper()
-
-	if envHost := strings.TrimSpace(os.Getenv("PGONE_TEST_PG_HOST")); envHost != "" {
-		port, err := strconv.Atoi(envOrDefault("PGONE_TEST_PG_PORT", "5432"))
-		if err != nil {
-			t.Fatalf("invalid PGONE_TEST_PG_PORT: %v", err)
-		}
-		target := pgTestTarget{
-			Host:          envHost,
-			Port:          port,
-			Database:      envOrDefault("PGONE_TEST_PG_DATABASE", "postgres"),
-			AdminUser:     envOrDefault("PGONE_TEST_PG_ADMIN_USER", "pgone_admin"),
-			AdminPassword: envOrDefault("PGONE_TEST_PG_ADMIN_PASSWORD", "admin-secret-123"),
-			QueryUser:     envOrDefault("PGONE_TEST_PG_QUERY_USER", "pgone_reader"),
-			QueryPassword: envOrDefault("PGONE_TEST_PG_QUERY_PASSWORD", "reader-secret-123"),
-		}
-		ensureQueryRole(t, target)
-		return target
-	}
-
-	dockerBin, err := exec.LookPath("docker")
-	if err != nil {
-		// Check macOS Docker Desktop user path fallback
-		if home, hErr := os.UserHomeDir(); hErr == nil {
-			candidate := filepath.Join(home, ".docker", "bin", "docker")
-			if _, sErr := os.Stat(candidate); sErr == nil {
-				dockerBin = candidate
-			}
-		}
-	}
-	if dockerBin == "" {
-		t.Skip("skipping live PostgreSQL integration test: neither PGONE_TEST_PG_HOST nor docker is available")
-	}
-
-	image := envOrDefault("PGONE_TEST_PG_IMAGE", "")
-	if image == "" {
-		out, err := exec.CommandContext(t.Context(), dockerBin, "images", "postgres", "--format", "{{.Repository}}:{{.Tag}}").Output()
-		if err == nil {
-			for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-				line = strings.TrimSpace(line)
-				if line != "" && !strings.Contains(line, "<none>") {
-					image = line
-					break
-				}
-			}
-		}
-	}
-	if image == "" {
-		image = "postgres:17-alpine"
-	}
-
-	adminUser := "pgone_admin"
-	adminPass := "admin-secret-123"
-	queryUser := "pgone_reader"
-	queryPass := "reader-secret-123"
-	dbName := "postgres"
-
-	runOut, err := exec.CommandContext(
-		t.Context(),
-		dockerBin, "run", "-d", "--rm",
-		"-e", "POSTGRES_USER="+adminUser,
-		"-e", "POSTGRES_PASSWORD="+adminPass,
-		"-e", "POSTGRES_DB="+dbName,
-		"-p", "127.0.0.1::5432",
-		image,
-		"-c", "fsync=off",
-		"-c", "full_page_writes=off",
-	).CombinedOutput()
-	if err != nil {
-		t.Skipf("skipping live PostgreSQL test (docker run %s failed: %v: %s)", image, err, strings.TrimSpace(string(runOut)))
-	}
-	containerID := strings.TrimSpace(string(runOut))
-	t.Cleanup(func() {
-		_ = exec.Command(dockerBin, "rm", "-f", containerID).Run()
-	})
-
-	portOut, err := exec.CommandContext(t.Context(), dockerBin, "port", containerID, "5432/tcp").CombinedOutput()
-	if err != nil {
-		t.Fatalf("docker port %s: %v (%s)", containerID, err, string(portOut))
-	}
-	_, portStr, err := net.SplitHostPort(strings.TrimSpace(strings.Split(string(portOut), "\n")[0]))
-	if err != nil {
-		t.Fatalf("parse mapped port %q: %v", string(portOut), err)
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil {
-		t.Fatalf("atoi port %q: %v", portStr, err)
-	}
-
-	target := pgTestTarget{
-		Host:          "127.0.0.1",
-		Port:          port,
-		Database:      dbName,
-		AdminUser:     adminUser,
-		AdminPassword: adminPass,
-		QueryUser:     queryUser,
-		QueryPassword: queryPass,
-	}
-
-	// Wait for PostgreSQL to accept connections
-	deadline := time.Now().Add(20 * time.Second)
-	connStr := fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=disable", adminUser, adminPass, target.Host, target.Port, dbName)
-	for {
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-		conn, connErr := pgx.Connect(ctx, connStr)
-		cancel()
-		if connErr == nil {
-			_ = conn.Close(t.Context())
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for ephemeral PostgreSQL container %s: %v", containerID, connErr)
-		}
-		time.Sleep(150 * time.Millisecond)
-	}
-
-	ensureQueryRole(t, target)
-	return target
-}
-
-func ensureQueryRole(t *testing.T, target pgTestTarget) {
-	t.Helper()
-	connStr := fmt.Sprintf(
-		"postgres://%s:%s@%s:%d/%s?sslmode=disable",
-		target.AdminUser, target.AdminPassword, target.Host, target.Port, target.Database,
-	)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	conn, err := pgx.Connect(ctx, connStr)
-	if err != nil {
-		t.Fatalf("connect admin to bootstrap query role: %v", err)
-	}
-	defer conn.Close(ctx)
-
-	sql := fmt.Sprintf(`
-		DO $$
-		BEGIN
-			IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = '%s') THEN
-				CREATE ROLE %s LOGIN PASSWORD '%s';
-			ELSE
-				ALTER ROLE %s WITH LOGIN PASSWORD '%s';
-			END IF;
-		END
-		$$;
-	`, target.QueryUser, target.QueryUser, target.QueryPassword, target.QueryUser, target.QueryPassword)
-	if _, err := conn.Exec(ctx, sql); err != nil {
-		t.Fatalf("ensure query role %s: %v", target.QueryUser, err)
-	}
-}
-
-func envOrDefault(key, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
-	}
-	return fallback
-}
-
-func bootstrapSignedInAdmin(t *testing.T, ts *TestServer) *http.Cookie {
-	t.Helper()
-	resp, body := ts.RequestJSON(http.MethodPost, "/api/v1/setup", map[string]string{
-		"username": "admin",
-		"password": "admin-password-123",
-	}, nil)
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("setup admin: %d %s", resp.StatusCode, string(body))
-	}
-	resp, body = ts.RequestJSON(http.MethodPost, "/api/v1/session", map[string]string{
-		"username": "admin",
-		"password": "admin-password-123",
-	}, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("login admin: %d %s", resp.StatusCode, string(body))
-	}
-	var cookie *http.Cookie
-	for _, c := range resp.Cookies() {
-		if c.Name == "pgone_session" {
-			cookie = c
-			break
-		}
-	}
-	if cookie == nil {
-		t.Fatal("expected pgone_session cookie")
-	}
-	return cookie
-}
-
-func TestSecretboxKeyParsingAndSealOpenIntegration(t *testing.T) {
-	dir := t.TempDir()
-
-	// 1. Auto-generated key file persistence and reload
-	k1, err := secretbox.ParseOrLoadKey("", dir)
-	if err != nil {
-		t.Fatalf("auto-generate key: %v", err)
-	}
-	k2, err := secretbox.ParseOrLoadKey("", dir)
-	if err != nil {
-		t.Fatalf("reload key: %v", err)
-	}
-	if hex.EncodeToString(k1) != hex.EncodeToString(k2) {
-		t.Fatal("reloaded master.key did not match original key")
-	}
-
-	// 2. Hex, base64, and passphrase formats + short passphrase rejection
-	if _, err := secretbox.ParseOrLoadKey(hex.EncodeToString(k1), dir); err != nil {
-		t.Fatalf("parse hex key: %v", err)
-	}
-	if _, err := secretbox.ParseOrLoadKey(base64.StdEncoding.EncodeToString(k1), dir); err != nil {
-		t.Fatalf("parse base64 key: %v", err)
-	}
-	if _, err := secretbox.ParseOrLoadKey("long-deployment-passphrase-2026", dir); err != nil {
-		t.Fatalf("parse passphrase key: %v", err)
-	}
-	if _, err := secretbox.ParseOrLoadKey("too-short", dir); err == nil {
-		t.Fatal("expected short PGONE_SECRET_KEY to be rejected")
-	}
-
-	// 3. Seal / Open & AAD tamper resistance
-	box, err := secretbox.New(k1)
-	if err != nil {
-		t.Fatalf("new box: %v", err)
-	}
-	cipher, err := box.Seal("super-secret-pg-pass", "srv_1:admin")
-	if err != nil {
-		t.Fatalf("seal: %v", err)
-	}
-	if strings.Contains(cipher, "super-secret-pg-pass") {
-		t.Fatal("ciphertext leaked plaintext")
-	}
-	opened, err := box.Open(cipher, "srv_1:admin")
-	if err != nil || opened != "super-secret-pg-pass" {
-		t.Fatalf("open = %q, err = %v", opened, err)
-	}
-	if _, err := box.Open(cipher, "srv_2:admin"); err == nil {
-		t.Fatal("expected mismatched AAD to fail decryption")
-	}
-	if _, err := box.Open("invalid-prefix$abc", "srv_1:admin"); err == nil {
-		t.Fatal("expected unsupported ciphertext prefix to fail")
-	}
-}
 
 func TestServersValidationAndProbeFailuresIntegration(t *testing.T) {
 	ts := NewTestServer(t, "", nil)

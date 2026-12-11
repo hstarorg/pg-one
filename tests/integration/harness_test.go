@@ -66,6 +66,8 @@ func NewTestServerWithDBPath(t *testing.T, dbPath, publicOrigin string, assets f
 	roles := biz.NewRoles(serverStore, auditStore, pgCatalog, postgres.NewRolesManager(), box)
 	ticketExecutor := postgres.NewTicketExecutor()
 	tickets := biz.NewTickets(serverStore, dbRefStore, ticketStore, auditStore, pgCatalog, ticketExecutor, box)
+	catalog.SetTicketRunner(tickets)
+	roles.SetTicketRunner(tickets)
 	workerCtx, cancelWorker := context.WithCancel(context.Background())
 	t.Cleanup(cancelWorker)
 	tickets.StartWorker(workerCtx)

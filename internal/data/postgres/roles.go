@@ -745,7 +745,9 @@ func NormalizeGrantTemplate(raw string) (string, bool) {
 	}
 }
 
-func (m *RolesManager) ApplyGrantTemplate(ctx context.Context, targetDBEP Endpoint, roleName string, input GrantTemplateInput) ([]string, error) {
+// PlanGrantTemplate inspects existing user schemas on targetDBEP (read-only) and builds the deterministic
+// ordered DDL/DCL statement manifest without executing any mutation.
+func (m *RolesManager) PlanGrantTemplate(ctx context.Context, targetDBEP Endpoint, roleName string, input GrantTemplateInput) ([]string, error) {
 	qCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
@@ -771,7 +773,6 @@ func (m *RolesManager) ApplyGrantTemplate(ctx context.Context, targetDBEP Endpoi
 	qDB := QuoteIdentifier(input.DatabaseName)
 	qRole := QuoteIdentifier(roleName)
 
-	// Discover target user schemas in this database when scope == "database"
 	var targetSchemas []string
 	var hasPublicSchema bool
 	rows, err := conn.Query(qCtx, `
@@ -808,19 +809,14 @@ func (m *RolesManager) ApplyGrantTemplate(ctx context.Context, targetDBEP Endpoi
 	}
 
 	var stmts []string
-
-	// 1. Optional Strict Isolation: block default PUBLIC database CONNECT and PUBLIC usage/create on `public` schema
 	if input.StrictIsolation {
 		stmts = append(stmts, fmt.Sprintf("REVOKE CONNECT ON DATABASE %s FROM PUBLIC", qDB))
 		if hasPublicSchema {
 			stmts = append(stmts, `REVOKE CREATE, USAGE ON SCHEMA "public" FROM PUBLIC`)
 		}
 	}
-
-	// 2. Grant database CONNECT to this specific role
 	stmts = append(stmts, fmt.Sprintf("GRANT CONNECT ON DATABASE %s TO %s", qDB, qRole))
 
-	// 3. Expand template statements across selected scope ("schema" vs "database")
 	switch templateName {
 	case "app_owner":
 		if scope == "database" {
@@ -914,13 +910,84 @@ func (m *RolesManager) ApplyGrantTemplate(ctx context.Context, targetDBEP Endpoi
 		}
 	}
 
-	// 4. Optional search_path binding so single-schema apps work zero-config without touching ORM connection strings
 	if scope == "schema" && input.BindSearchPath && strings.TrimSpace(input.SchemaName) != "" {
 		stmts = append(stmts, fmt.Sprintf(
 			"ALTER ROLE %s IN DATABASE %s SET search_path = %s, pg_catalog",
 			qRole, qDB, QuoteIdentifier(input.SchemaName),
 		))
 	}
+	return stmts, nil
+}
+
+func BuildRevokeGrantStatement(roleName string, input RevokeGrantInput) (string, error) {
+	qRole := QuoteIdentifier(roleName)
+	switch input.Scope {
+	case "DATABASE_PUBLIC":
+		return fmt.Sprintf("REVOKE CONNECT ON DATABASE %s FROM PUBLIC", QuoteIdentifier(input.DatabaseName)), nil
+	case "SCHEMA_PUBLIC":
+		return fmt.Sprintf("REVOKE CREATE, USAGE ON SCHEMA %s FROM PUBLIC", QuoteIdentifier(input.SchemaName)), nil
+	case "DATABASE":
+		privs := filterAllowedPrivileges(input.Privileges, "CONNECT", "CREATE", "TEMPORARY")
+		if len(privs) == 0 {
+			privs = []string{"CONNECT"}
+		}
+		return fmt.Sprintf("REVOKE %s ON DATABASE %s FROM %s", strings.Join(privs, ", "), QuoteIdentifier(input.DatabaseName), qRole), nil
+	case "SCHEMA":
+		privs := filterAllowedPrivileges(input.Privileges, "USAGE", "CREATE")
+		if len(privs) == 0 {
+			privs = []string{"USAGE", "CREATE"}
+		}
+		return fmt.Sprintf("REVOKE %s ON SCHEMA %s FROM %s", strings.Join(privs, ", "), QuoteIdentifier(input.SchemaName), qRole), nil
+	case "TABLE", "VIEW":
+		privs := filterAllowedPrivileges(input.Privileges, "SELECT", "INSERT", "UPDATE", "DELETE")
+		if len(privs) == 0 {
+			privs = []string{"SELECT", "INSERT", "UPDATE", "DELETE"}
+		}
+		return fmt.Sprintf("REVOKE %s ON TABLE %s.%s FROM %s", strings.Join(privs, ", "), QuoteIdentifier(input.SchemaName), QuoteIdentifier(input.ObjectName), qRole), nil
+	case "SEQUENCE":
+		privs := filterAllowedPrivileges(input.Privileges, "USAGE", "SELECT")
+		if len(privs) == 0 {
+			privs = []string{"USAGE", "SELECT"}
+		}
+		return fmt.Sprintf("REVOKE %s ON SEQUENCE %s.%s FROM %s", strings.Join(privs, ", "), QuoteIdentifier(input.SchemaName), QuoteIdentifier(input.ObjectName), qRole), nil
+	case "DEFAULT PRIVILEGES":
+		forRole := ""
+		if strings.TrimSpace(input.CreatorRole) != "" {
+			forRole = fmt.Sprintf(" FOR ROLE %s", QuoteIdentifier(strings.TrimSpace(input.CreatorRole)))
+		}
+		inSchema := ""
+		if strings.TrimSpace(input.SchemaName) != "" {
+			inSchema = fmt.Sprintf(" IN SCHEMA %s", QuoteIdentifier(strings.TrimSpace(input.SchemaName)))
+		}
+		if strings.EqualFold(input.ObjectKind, "SEQUENCES") {
+			privs := filterAllowedPrivileges(input.Privileges, "USAGE", "SELECT")
+			if len(privs) == 0 {
+				privs = []string{"USAGE", "SELECT"}
+			}
+			return fmt.Sprintf("ALTER DEFAULT PRIVILEGES%s%s REVOKE %s ON SEQUENCES FROM %s", forRole, inSchema, strings.Join(privs, ", "), qRole), nil
+		}
+		privs := filterAllowedPrivileges(input.Privileges, "SELECT", "INSERT", "UPDATE", "DELETE")
+		if len(privs) == 0 {
+			privs = []string{"SELECT", "INSERT", "UPDATE", "DELETE"}
+		}
+		return fmt.Sprintf("ALTER DEFAULT PRIVILEGES%s%s REVOKE %s ON TABLES FROM %s", forRole, inSchema, strings.Join(privs, ", "), qRole), nil
+	default:
+		return "", fmt.Errorf("unsupported grant scope %q", input.Scope)
+	}
+}
+
+func (m *RolesManager) ApplyGrantTemplate(ctx context.Context, targetDBEP Endpoint, roleName string, input GrantTemplateInput) ([]string, error) {
+	stmts, err := m.PlanGrantTemplate(ctx, targetDBEP, roleName, input)
+	if err != nil {
+		return nil, err
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	conn, err := m.openConn(qCtx, targetDBEP)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close(context.Background())
 
 	tx, err := conn.Begin(qCtx)
 	if err != nil {
@@ -940,6 +1007,10 @@ func (m *RolesManager) ApplyGrantTemplate(ctx context.Context, targetDBEP Endpoi
 }
 
 func (m *RolesManager) RevokeDirectGrant(ctx context.Context, targetDBEP Endpoint, roleName string, input RevokeGrantInput) (string, error) {
+	stmt, err := BuildRevokeGrantStatement(roleName, input)
+	if err != nil {
+		return "", err
+	}
 	qCtx, cancel := context.WithTimeout(ctx, m.QueryTimeout)
 	defer cancel()
 
@@ -948,64 +1019,6 @@ func (m *RolesManager) RevokeDirectGrant(ctx context.Context, targetDBEP Endpoin
 		return "", err
 	}
 	defer conn.Close(context.Background())
-
-	qRole := QuoteIdentifier(roleName)
-	var stmt string
-
-	switch input.Scope {
-	case "DATABASE_PUBLIC":
-		stmt = fmt.Sprintf("REVOKE CONNECT ON DATABASE %s FROM PUBLIC", QuoteIdentifier(input.DatabaseName))
-	case "SCHEMA_PUBLIC":
-		stmt = fmt.Sprintf("REVOKE CREATE, USAGE ON SCHEMA %s FROM PUBLIC", QuoteIdentifier(input.SchemaName))
-	case "DATABASE":
-		privs := filterAllowedPrivileges(input.Privileges, "CONNECT", "CREATE", "TEMPORARY")
-		if len(privs) == 0 {
-			privs = []string{"CONNECT"}
-		}
-		stmt = fmt.Sprintf("REVOKE %s ON DATABASE %s FROM %s", strings.Join(privs, ", "), QuoteIdentifier(input.DatabaseName), qRole)
-	case "SCHEMA":
-		privs := filterAllowedPrivileges(input.Privileges, "USAGE", "CREATE")
-		if len(privs) == 0 {
-			privs = []string{"USAGE", "CREATE"}
-		}
-		stmt = fmt.Sprintf("REVOKE %s ON SCHEMA %s FROM %s", strings.Join(privs, ", "), QuoteIdentifier(input.SchemaName), qRole)
-	case "TABLE", "VIEW":
-		privs := filterAllowedPrivileges(input.Privileges, "SELECT", "INSERT", "UPDATE", "DELETE")
-		if len(privs) == 0 {
-			privs = []string{"SELECT", "INSERT", "UPDATE", "DELETE"}
-		}
-		stmt = fmt.Sprintf("REVOKE %s ON TABLE %s.%s FROM %s", strings.Join(privs, ", "), QuoteIdentifier(input.SchemaName), QuoteIdentifier(input.ObjectName), qRole)
-	case "SEQUENCE":
-		privs := filterAllowedPrivileges(input.Privileges, "USAGE", "SELECT")
-		if len(privs) == 0 {
-			privs = []string{"USAGE", "SELECT"}
-		}
-		stmt = fmt.Sprintf("REVOKE %s ON SEQUENCE %s.%s FROM %s", strings.Join(privs, ", "), QuoteIdentifier(input.SchemaName), QuoteIdentifier(input.ObjectName), qRole)
-	case "DEFAULT PRIVILEGES":
-		forRole := ""
-		if strings.TrimSpace(input.CreatorRole) != "" {
-			forRole = fmt.Sprintf(" FOR ROLE %s", QuoteIdentifier(strings.TrimSpace(input.CreatorRole)))
-		}
-		inSchema := ""
-		if strings.TrimSpace(input.SchemaName) != "" {
-			inSchema = fmt.Sprintf(" IN SCHEMA %s", QuoteIdentifier(strings.TrimSpace(input.SchemaName)))
-		}
-		if strings.EqualFold(input.ObjectKind, "SEQUENCES") {
-			privs := filterAllowedPrivileges(input.Privileges, "USAGE", "SELECT")
-			if len(privs) == 0 {
-				privs = []string{"USAGE", "SELECT"}
-			}
-			stmt = fmt.Sprintf("ALTER DEFAULT PRIVILEGES%s%s REVOKE %s ON SEQUENCES FROM %s", forRole, inSchema, strings.Join(privs, ", "), qRole)
-		} else {
-			privs := filterAllowedPrivileges(input.Privileges, "SELECT", "INSERT", "UPDATE", "DELETE")
-			if len(privs) == 0 {
-				privs = []string{"SELECT", "INSERT", "UPDATE", "DELETE"}
-			}
-			stmt = fmt.Sprintf("ALTER DEFAULT PRIVILEGES%s%s REVOKE %s ON TABLES FROM %s", forRole, inSchema, strings.Join(privs, ", "), qRole)
-		}
-	default:
-		return "", fmt.Errorf("unsupported grant scope %q", input.Scope)
-	}
 
 	if _, err := conn.Exec(qCtx, stmt); err != nil {
 		return "", err

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -89,6 +90,7 @@ type Catalog struct {
 	dbRefs  *data.DatabaseRefStore
 	history *data.QueryHistoryStore
 	audit   *data.AuditStore
+	tickets *Tickets
 	pg      PostgresCatalog
 	box     *secretbox.Box
 }
@@ -109,6 +111,10 @@ func NewCatalog(
 		pg:      pg,
 		box:     box,
 	}
+}
+
+func (c *Catalog) SetTicketRunner(tickets *Tickets) {
+	c.tickets = tickets
 }
 
 func (c *Catalog) ListDatabases(ctx context.Context, serverID string) (DatabaseListResult, error) {
@@ -192,9 +198,48 @@ func (c *Catalog) CreateDatabase(ctx context.Context, actor, serverID string, re
 		return Database{}, err
 	}
 
-	createdMeta, err := c.pg.CreateDatabase(ctx, adminEP, name, owner)
+	stmt := fmt.Sprintf("CREATE DATABASE %s", postgres.QuoteIdentifier(name))
+	if owner != "" {
+		stmt += fmt.Sprintf(" OWNER %s", postgres.QuoteIdentifier(owner))
+	}
+	stmt += " ENCODING 'UTF8'"
+
+	ownerLabel := owner
+	if ownerLabel == "" {
+		ownerLabel = srv.AdminConn.Username
+	}
+	_, err = c.tickets.RunSystemAction(ctx, actor, srv.ID, SystemTicketActionRequest{
+		DatabaseName:    srv.MaintenanceDatabase,
+		Source:          TicketSourceUICatalog,
+		ActionTag:       "database.create",
+		Title:           fmt.Sprintf("Create database %q", name),
+		Reason:          fmt.Sprintf("Create database %q (owner=%s, encoding=UTF8) from Databases workspace", name, ownerLabel),
+		RedactedSQLText: stmt + ";",
+		Statements:      []string{stmt},
+		TransactionMode: "autocommit", // CREATE DATABASE cannot run inside a transaction block
+		AuditAction:     "database.created",
+		AuditTarget:     name,
+		AuditDetail:     fmt.Sprintf("Created database %q (owner=%s, encoding=UTF8)", name, ownerLabel),
+	})
+	if err != nil {
+		return Database{}, err
+	}
+
+	liveDBs, err := c.pg.ListDatabases(ctx, adminEP)
 	if err != nil {
 		return Database{}, wrapPgError(err)
+	}
+	var createdMeta postgres.DatabaseMeta
+	foundCreated := false
+	for _, d := range liveDBs {
+		if d.Name == name {
+			createdMeta = d
+			foundCreated = true
+			break
+		}
+	}
+	if !foundCreated {
+		return Database{}, ErrDatabaseNotFound
 	}
 
 	ref, err := c.dbRefs.UpsertSingle(ctx, srv.ID, data.ObservedDatabase{
@@ -204,27 +249,6 @@ func (c *Catalog) CreateDatabase(ctx context.Context, actor, serverID string, re
 	}, time.Now().UTC())
 	if err != nil {
 		return Database{}, err
-	}
-
-	if c.audit != nil {
-		snap, _ := json.Marshal(map[string]any{
-			"serverId":     srv.ID,
-			"serverName":   srv.Name,
-			"databaseId":   ref.ID,
-			"databaseOid":  createdMeta.OID,
-			"databaseName": createdMeta.Name,
-		})
-		_, _ = c.audit.Append(ctx, data.AuditEventRecord{
-			ServerID:       srv.ID,
-			DatabaseID:     ref.ID,
-			ActorType:      "admin",
-			ActorName:      actor,
-			Action:         "database.created",
-			Outcome:        "succeeded",
-			Target:         createdMeta.Name,
-			TargetSnapshot: string(snap),
-			Detail:         `Created database "` + createdMeta.Name + `" (owner=` + createdMeta.Owner + `, encoding=` + createdMeta.Encoding + `)`,
-		})
 	}
 
 	return Database{
@@ -283,31 +307,44 @@ func (c *Catalog) CreateSchema(ctx context.Context, actor, serverID, databaseID 
 	if err != nil {
 		return postgres.SchemaMeta{}, err
 	}
-	created, err := c.pg.CreateSchema(ctx, adminEP, name, owner)
+
+	stmt := fmt.Sprintf("CREATE SCHEMA %s", postgres.QuoteIdentifier(name))
+	if owner != "" {
+		stmt += fmt.Sprintf(" AUTHORIZATION %s", postgres.QuoteIdentifier(owner))
+	}
+	ownerLabel := owner
+	if ownerLabel == "" {
+		ownerLabel = srv.AdminConn.Username
+	}
+	target := dbRef.Name + "." + name
+
+	_, err = c.tickets.RunSystemAction(ctx, actor, srv.ID, SystemTicketActionRequest{
+		DatabaseName:    dbRef.Name,
+		Source:          TicketSourceUICatalog,
+		ActionTag:       "schema.create",
+		Title:           fmt.Sprintf("Create schema %q in %s", name, dbRef.Name),
+		Reason:          fmt.Sprintf("Create schema %q in database %q (owner=%s) from Databases workspace", name, dbRef.Name, ownerLabel),
+		RedactedSQLText: stmt + ";",
+		Statements:      []string{stmt},
+		TransactionMode: "single_tx",
+		AuditAction:     "schema.created",
+		AuditTarget:     target,
+		AuditDetail:     fmt.Sprintf("Created schema %q in database %q (owner=%s)", name, dbRef.Name, ownerLabel),
+	})
+	if err != nil {
+		return postgres.SchemaMeta{}, err
+	}
+
+	schemas, err := c.pg.ListSchemas(ctx, adminEP)
 	if err != nil {
 		return postgres.SchemaMeta{}, wrapPgError(err)
 	}
-	if c.audit != nil {
-		target := dbRef.Name + "." + created.Name
-		snap, _ := json.Marshal(map[string]any{
-			"serverId":     srv.ID,
-			"databaseId":   dbRef.ID,
-			"databaseName": dbRef.Name,
-			"schemaName":   created.Name,
-		})
-		_, _ = c.audit.Append(ctx, data.AuditEventRecord{
-			ServerID:       srv.ID,
-			DatabaseID:     dbRef.ID,
-			ActorType:      "admin",
-			ActorName:      actor,
-			Action:         "schema.created",
-			Outcome:        "succeeded",
-			Target:         target,
-			TargetSnapshot: string(snap),
-			Detail:         `Created schema "` + created.Name + `" in database "` + dbRef.Name + `" (owner=` + created.Owner + `)`,
-		})
+	for _, s := range schemas {
+		if s.Name == name {
+			return s, nil
+		}
 	}
-	return created, nil
+	return postgres.SchemaMeta{Name: name, Owner: ownerLabel}, nil
 }
 
 func (c *Catalog) ListRelations(ctx context.Context, serverID, databaseID string) ([]RelationSummaryDTO, error) {

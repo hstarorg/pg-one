@@ -408,6 +408,60 @@ func TestRolesMembershipsSCRAMPasswordsAndGrantTemplatesIntegration(t *testing.T
 			t.Fatalf("expected audit action %q in %s", expectedAction, rawAudit)
 		}
 	}
+
+	// 10. Verify every database & role mutation generated a tagged ticket (ui_catalog / ui_role),
+	//     password SQL was redacted to '********', and all ephemeral job ciphertexts were wiped!
+	resp, body = ts.RequestJSON(http.MethodGet, "/api/v1/servers/"+srv.ID+"/tickets?source=ui_role&limit=50", nil, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /tickets?source=ui_role = %d: %s", resp.StatusCode, string(body))
+	}
+	var roleTicketsPage biz.TicketListResult
+	if err := json.Unmarshal(body, &roleTicketsPage); err != nil {
+		t.Fatal(err)
+	}
+	if len(roleTicketsPage.Tickets) < 8 {
+		t.Fatalf("expected at least 8 ui_role tickets recorded, got %d", len(roleTicketsPage.Tickets))
+	}
+	rawTicketsJSON := string(body)
+	if strings.Contains(rawTicketsJSON, initialSecret) || strings.Contains(rawTicketsJSON, resetRes.GeneratedPassword) || strings.Contains(rawTicketsJSON, "SCRAM-SHA-256$") {
+		t.Fatalf("tickets SQL leaked password or SCRAM verifier: %s", rawTicketsJSON)
+	}
+	foundMaskedCreate, foundMaskedRotate, foundGrantTemplate := false, false, false
+	for _, tkt := range roleTicketsPage.Tickets {
+		if tkt.Source != "ui_role" {
+			t.Fatalf("expected source ui_role, got %q", tkt.Source)
+		}
+		if tkt.ActionTag == "role.create" && strings.Contains(tkt.SQLText, "PASSWORD '********'") {
+			foundMaskedCreate = true
+		}
+		if tkt.ActionTag == "role.password_reset" && strings.Contains(tkt.SQLText, "PASSWORD '********'") {
+			foundMaskedRotate = true
+		}
+		if tkt.ActionTag == "role.grant_template_applied" && strings.Contains(tkt.SQLText, "GRANT") {
+			foundGrantTemplate = true
+		}
+	}
+	if !foundMaskedCreate || !foundMaskedRotate || !foundGrantTemplate {
+		t.Fatalf("missing expected redacted/grant ui_role ticket entries (create=%v rotate=%v grant=%v)", foundMaskedCreate, foundMaskedRotate, foundGrantTemplate)
+	}
+
+	var leftoverSecrets int
+	if err := ts.DB.QueryRow(`SELECT COUNT(1) FROM jobs WHERE server_id = ? AND ephemeral_secret_ciphertext IS NOT NULL`, srv.ID).Scan(&leftoverSecrets); err != nil {
+		t.Fatal(err)
+	}
+	if leftoverSecrets != 0 {
+		t.Fatalf("expected 0 leftover ephemeral_secret_ciphertext rows after completion, got %d", leftoverSecrets)
+	}
+
+	resp, body = ts.RequestJSON(http.MethodGet, "/api/v1/servers/"+srv.ID+"/tickets?source=ui_catalog&limit=20", nil, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /tickets?source=ui_catalog = %d: %s", resp.StatusCode, string(body))
+	}
+	var catTicketsPage biz.TicketListResult
+	_ = json.Unmarshal(body, &catTicketsPage)
+	if len(catTicketsPage.Tickets) < 1 || catTicketsPage.Tickets[0].ActionTag != "database.create" {
+		t.Fatalf("expected ui_catalog database.create ticket, got %+v", catTicketsPage.Tickets)
+	}
 }
 
 func seedRolesTestSchema(t *testing.T, pg pgTestTarget, dbName string) {

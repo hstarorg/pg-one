@@ -41,6 +41,8 @@ func run(ctx context.Context, cfg config) error {
 	queries := biz.NewQueries(serverStore, dbRefStore, historyStore, postgres.NewQueryRunner(), box)
 	roles := biz.NewRoles(serverStore, auditStore, pgCatalog, postgres.NewRolesManager(), box)
 	tickets := biz.NewTickets(serverStore, dbRefStore, ticketStore, auditStore, pgCatalog, postgres.NewTicketExecutor(), box)
+	catalog.SetTicketRunner(tickets)
+	roles.SetTicketRunner(tickets)
 	tickets.StartWorker(ctx)
 	backupStore := data.NewBackupStore(db)
 	backups := biz.NewBackups(backupStore, serverStore, cfg.publicOrigin)

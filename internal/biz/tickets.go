@@ -1296,12 +1296,20 @@ func mapFailedTicketToError(tkt TicketDTO) error {
 		msg = "Database operation failed during ticket execution."
 	}
 	switch code {
-	case "42710", "42P04", "42P06", "23505":
-		return &PostgresError{Status: 409, Code: "already_exists", Message: msg}
+	case "42P04":
+		return &PostgresError{Status: 409, Code: "duplicate_database", Message: msg}
+	case "42P06":
+		return &PostgresError{Status: 409, Code: "duplicate_schema", Message: msg}
+	case "42710", "23505":
+		return &PostgresError{Status: 409, Code: "duplicate_role", Message: msg}
 	case "42501", "28000", "28P01":
 		return &PostgresError{Status: 403, Code: "insufficient_privilege", Message: msg}
-	case "42704", "3D000", "3F000":
-		return &PostgresError{Status: 422, Code: "undefined_object", Message: msg}
+	case "42704":
+		return &PostgresError{Status: 400, Code: "undefined_object", Message: msg}
+	case "3D000":
+		return &PostgresError{Status: 404, Code: "database_not_found", Message: msg}
+	case "42P01", "3F000":
+		return &PostgresError{Status: 404, Code: "relation_not_found", Message: msg}
 	case "target_changed":
 		return ErrTargetChanged
 	default:

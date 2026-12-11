@@ -42,10 +42,15 @@ func run(ctx context.Context, cfg config) error {
 	roles := biz.NewRoles(serverStore, auditStore, pgCatalog, postgres.NewRolesManager(), box)
 	tickets := biz.NewTickets(serverStore, dbRefStore, ticketStore, auditStore, pgCatalog, postgres.NewTicketExecutor(), box)
 	tickets.StartWorker(ctx)
-	api := httpapi.New(auth, servers, catalog, queries, roles, tickets, db.PingContext, web.Assets(), cfg.publicOrigin)
+	backupStore := data.NewBackupStore(db)
+	backups := biz.NewBackups(backupStore, serverStore, cfg.publicOrigin)
+	if err := backups.StartScheduler(ctx); err != nil {
+		return err
+	}
+	api := httpapi.New(auth, servers, catalog, queries, roles, tickets, backups, db.PingContext, web.Assets(), cfg.publicOrigin)
 	server := &http.Server{
 		Handler: api, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
-		WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,
+		WriteTimeout: 45 * time.Second, IdleTimeout: 60 * time.Second,
 	}
 	listener, err := net.Listen("tcp", cfg.addr)
 	if err != nil {

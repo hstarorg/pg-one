@@ -26,6 +26,7 @@ type TestServer struct {
 	Server   *httptest.Server
 	Client   *http.Client
 	Executor *postgres.TicketExecutor
+	Backups  *biz.Backups
 }
 
 func NewTestServer(t *testing.T, publicOrigin string, assets fs.FS) *TestServer {
@@ -68,19 +69,29 @@ func NewTestServerWithDBPath(t *testing.T, dbPath, publicOrigin string, assets f
 	workerCtx, cancelWorker := context.WithCancel(context.Background())
 	t.Cleanup(cancelWorker)
 	tickets.StartWorker(workerCtx)
+	backupStore := data.NewBackupStore(db)
 	ts := httptest.NewUnstartedServer(nil)
 	start := ts.Start
 	if useTLS {
 		start = ts.StartTLS
 	}
 
+	var backups *biz.Backups
 	origin := publicOrigin
 	if origin == "" {
 		start()
 		origin = ts.URL
-		ts.Config.Handler = httpapi.New(auth, servers, catalog, queries, roles, tickets, db.PingContext, assets, origin)
+		backups = biz.NewBackups(backupStore, serverStore, origin)
+		if err := backups.StartScheduler(workerCtx); err != nil {
+			t.Fatalf("start backup scheduler: %v", err)
+		}
+		ts.Config.Handler = httpapi.New(auth, servers, catalog, queries, roles, tickets, backups, db.PingContext, assets, origin)
 	} else {
-		ts.Config.Handler = httpapi.New(auth, servers, catalog, queries, roles, tickets, db.PingContext, assets, "")
+		backups = biz.NewBackups(backupStore, serverStore, origin)
+		if err := backups.StartScheduler(workerCtx); err != nil {
+			t.Fatalf("start backup scheduler: %v", err)
+		}
+		ts.Config.Handler = httpapi.New(auth, servers, catalog, queries, roles, tickets, backups, db.PingContext, assets, "")
 		start()
 	}
 	t.Cleanup(ts.Close)
@@ -93,6 +104,7 @@ func NewTestServerWithDBPath(t *testing.T, dbPath, publicOrigin string, assets f
 		Server:   ts,
 		Client:   ts.Client(),
 		Executor: ticketExecutor,
+		Backups:  backups,
 	}
 }
 

@@ -21,6 +21,7 @@ func New(
 	queries *biz.Queries,
 	roles *biz.Roles,
 	tickets *biz.Tickets,
+	backups *biz.Backups,
 	ping func(context.Context) error,
 	assets fs.FS,
 	publicOrigin string,
@@ -47,6 +48,14 @@ func New(
 	routes.MountQueries(api, queries, protect)
 	routes.MountRoles(api, roles, protect)
 	routes.MountTickets(api, tickets, protect)
+
+	agentAPI := e.Group("/api/v1/agent", func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c *echo.Context) error {
+			c.Response().Header().Set("Cache-Control", "no-store")
+			return next(c)
+		}
+	})
+	routes.MountBackups(api, agentAPI, backups, protect)
 	if assets != nil {
 		e.GET("/*", staticHandler(assets))
 		e.HEAD("/*", staticHandler(assets))

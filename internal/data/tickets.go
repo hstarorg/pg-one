@@ -546,7 +546,8 @@ func (s *TicketStore) RecoverOrphanedRunningJobs(ctx context.Context, currentOwn
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, server_id, COALESCE(database_id, ''), target_snapshot
 		FROM jobs
-		WHERE status = 'running'
+		WHERE kind = 'ticket'
+		  AND status = 'running'
 		  AND (lease_owner IS NULL OR lease_owner <> ? OR lease_expires_at < ?)
 	`, currentOwner, nowMs)
 	if err != nil {
@@ -617,7 +618,8 @@ func (s *TicketStore) ClaimNextRunnable(
 	err = tx.QueryRowContext(ctx, `
 		SELECT j.id, j.server_id
 		FROM jobs j
-		WHERE j.status = 'queued'
+		WHERE j.kind = 'ticket'
+		  AND j.status = 'queued'
 		  AND j.available_at <= ?
 		  AND NOT EXISTS (
 		      SELECT 1 FROM jobs r

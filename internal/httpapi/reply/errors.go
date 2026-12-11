@@ -82,6 +82,20 @@ func HandleError(c *echo.Context, err error) {
 		status, body.Code, body.Message = http.StatusConflict, "invalid_job_state", err.Error()
 	case errors.Is(err, biz.ErrActiveJobsRunning):
 		status, body.Code, body.Message = http.StatusConflict, "active_jobs_running", "Wait for or cancel all queued and running jobs on this server before retiring it."
+	case errors.Is(err, biz.ErrAgentUnauthorized):
+		status, body.Code, body.Message = http.StatusUnauthorized, "agent_unauthorized", "Invalid or revoked pg-one agent token."
+	case errors.Is(err, biz.ErrBackupRepoNotConfigured):
+		status, body.Code, body.Message = http.StatusConflict, "backup_repository_not_configured", "Configure a pgBackRest backup repository on this server first."
+	case errors.Is(err, biz.ErrBackupRepoNotReady):
+		status, body.Code, body.Message = http.StatusConflict, "backup_repository_not_ready", "Run repository verification and stanza initialization before scheduling or running backups."
+	case errors.Is(err, biz.ErrFullBackupRequiredFirst):
+		status, body.Code, body.Message = http.StatusConflict, "full_backup_required", "No available Full backup exists in this repository yet. Run a Full backup before triggering a Differential backup."
+	case errors.Is(err, biz.ErrBackupNeedsReconcile):
+		status, body.Code, body.Message = http.StatusConflict, "backup_reconciliation_required", "A previous backup run awaits reconciliation after an agent disconnect. Sync repository info or reconcile the run before starting a new backup."
+	case errors.Is(err, biz.ErrBackupSetNotFound):
+		status, body.Code, body.Message = http.StatusNotFound, "backup_set_not_found", "The requested backup set does not exist on this server."
+	case errors.Is(err, biz.ErrBackupLeaseConflict):
+		status, body.Code, body.Message = http.StatusConflict, "lease_conflict", "This backup job lease is no longer active."
 	case errors.Is(err, biz.ErrQueryRoleRequired):
 		status, body.Code, body.Message = http.StatusConflict, "query_role_required", "Configure a dedicated read-only query role in Server Settings before running SQL workbench queries."
 	case errors.Is(err, biz.ErrInitialized):

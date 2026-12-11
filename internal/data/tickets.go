@@ -27,10 +27,11 @@ type JobRecord struct {
 	Status             string // "queued" | "running" | "succeeded" | "failed" | "cancelled" | "skipped" | "needs_reconciliation"
 	ActorType          string // "admin" | "scheduler" | "system"
 	ActorName          string
-	OperationKey       string
-	RequestHash        string
-	Payload            string
-	TargetSnapshot     string
+	OperationKey              string
+	RequestHash               string
+	Payload                   string
+	EphemeralSecretCiphertext string
+	TargetSnapshot            string
 	AvailableAt        time.Time
 	ClaimedAt          *time.Time
 	LeaseID            string
@@ -55,6 +56,8 @@ type TicketRecord struct {
 	DatabaseID         string
 	DatabaseName       string
 	Kind               string // "DDL" | "DML"
+	Source             string // "manual" | "ui_catalog" | "ui_role"
+	ActionTag          string // e.g. "database.create" | "role.grant_template"
 	Title              string
 	Reason             string
 	SQLText            string
@@ -107,16 +110,19 @@ func (s *TicketStore) CreateDraft(ctx context.Context, rec TicketRecord) (Ticket
 		rec.CreatedAt = now
 	}
 	rec.UpdatedAt = rec.CreatedAt
+	if rec.Source == "" {
+		rec.Source = "manual"
+	}
 
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO tickets (
-			id, number, server_id, database_id, database_name, kind,
+			id, number, server_id, database_id, database_name, kind, source, action_tag,
 			title, reason, sql_text, rollback_sql, parent_ticket_number,
 			config_json, review_json, revision, submitted_at, job_id,
 			target_snapshot, execution_role, created_by, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?)
 	`,
-		rec.ID, rec.Number, rec.ServerID, rec.DatabaseID, rec.DatabaseName, rec.Kind,
+		rec.ID, rec.Number, rec.ServerID, rec.DatabaseID, rec.DatabaseName, rec.Kind, rec.Source, nullableString(rec.ActionTag),
 		rec.Title, rec.Reason, rec.SQLText, nullableString(rec.RollbackSQL), nullableInt64Ptr(rec.ParentTicketNumber),
 		rec.ConfigJSON, rec.ReviewJSON, rec.Revision,
 		rec.ExecutionRole, rec.CreatedBy, rec.CreatedAt.UnixMilli(), rec.UpdatedAt.UnixMilli(),
@@ -253,6 +259,9 @@ func (s *TicketStore) CreateAndSubmit(
 	if job.AvailableAt.IsZero() {
 		job.AvailableAt = now
 	}
+	if ticket.Source == "" {
+		ticket.Source = "manual"
+	}
 
 	if err := insertJobTx(ctx, tx, job); err != nil {
 		return TicketRecord{}, false, err
@@ -260,13 +269,13 @@ func (s *TicketStore) CreateAndSubmit(
 
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO tickets (
-			id, number, server_id, database_id, database_name, kind,
+			id, number, server_id, database_id, database_name, kind, source, action_tag,
 			title, reason, sql_text, rollback_sql, parent_ticket_number,
 			config_json, review_json, revision, submitted_at, job_id,
 			target_snapshot, execution_role, created_by, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
-		ticket.ID, ticket.Number, ticket.ServerID, ticket.DatabaseID, ticket.DatabaseName, ticket.Kind,
+		ticket.ID, ticket.Number, ticket.ServerID, ticket.DatabaseID, ticket.DatabaseName, ticket.Kind, ticket.Source, nullableString(ticket.ActionTag),
 		ticket.Title, ticket.Reason, ticket.SQLText, nullableString(ticket.RollbackSQL), nullableInt64Ptr(ticket.ParentTicketNumber),
 		ticket.ConfigJSON, ticket.ReviewJSON, ticket.Revision, now.UnixMilli(), job.ID,
 		ticket.TargetSnapshot, ticket.ExecutionRole, ticket.CreatedBy, now.UnixMilli(), now.UnixMilli(),
@@ -423,7 +432,11 @@ func (s *TicketStore) RequestCancelJob(
 	case "queued":
 		_, err = tx.ExecContext(ctx, `
 			UPDATE jobs
-			SET status = 'cancelled', cancel_requested_at = ?, finished_at = ?, duration_ms = 0
+			SET status = 'cancelled',
+			    cancel_requested_at = ?,
+			    finished_at = ?,
+			    duration_ms = 0,
+			    ephemeral_secret_ciphertext = NULL
 			WHERE id = ? AND server_id = ? AND status = 'queued'
 		`, nowMs, nowMs, jobID, serverID)
 		if err != nil {
@@ -493,7 +506,8 @@ func (s *TicketStore) ReconcileJob(
 	res, err := tx.ExecContext(ctx, `
 		UPDATE jobs
 		SET status = ?, reconciled_by = ?, reconciled_at = ?, reconciliation_note = ?,
-		    finished_at = COALESCE(finished_at, ?)
+		    finished_at = COALESCE(finished_at, ?),
+		    ephemeral_secret_ciphertext = NULL
 		WHERE id = ? AND server_id = ? AND status = 'needs_reconciliation'
 	`, resolvedStatus, actor, nowMs, note, nowMs, jobID, serverID)
 	if err != nil {
@@ -573,7 +587,8 @@ func (s *TicketStore) RecoverOrphanedRunningJobs(ctx context.Context, currentOwn
 			SET status = 'needs_reconciliation',
 			    finished_at = COALESCE(finished_at, ?),
 			    error_code = COALESCE(error_code, 'outcome_uncertain'),
-			    error_summary = COALESCE(error_summary, 'Execution interrupted or commit acknowledgement lost; inspect target database before reconciling.')
+			    error_summary = COALESCE(error_summary, 'Execution interrupted or commit acknowledgement lost; inspect target database before reconciling.'),
+			    ephemeral_secret_ciphertext = NULL
 			WHERE id = ? AND status = 'running'
 		`, nowMs, o.id)
 		if err != nil {
@@ -720,7 +735,8 @@ func (s *TicketStore) CompleteJob(
 		    duration_ms = ?,
 		    result_json = ?,
 		    error_code = ?,
-		    error_summary = ?
+		    error_summary = ?,
+		    ephemeral_secret_ciphertext = NULL
 		WHERE id = ? AND status = 'running' AND lease_id = ?
 	`,
 		finalStatus,
@@ -783,6 +799,7 @@ func (s *TicketStore) GetTicket(ctx context.Context, serverID, ticketID string) 
 type TicketFilter struct {
 	DatabaseID string
 	Kind       string
+	Source     string
 	Status     string
 	Query      string
 	Cursor     string // optional keyset cursor "<createdAtMs>:<number>"
@@ -816,6 +833,10 @@ func (s *TicketStore) ListTickets(ctx context.Context, serverID string, filter T
 	if filter.Kind != "" && filter.Kind != "all" {
 		baseClauses = append(baseClauses, "t.kind = ?")
 		baseArgs = append(baseArgs, filter.Kind)
+	}
+	if filter.Source != "" && filter.Source != "all" {
+		baseClauses = append(baseClauses, "t.source = ?")
+		baseArgs = append(baseArgs, filter.Source)
 	}
 	if filter.Status != "" && filter.Status != "all" {
 		if filter.Status == "draft" {
@@ -907,7 +928,7 @@ func parseTicketCursor(raw string) (createdMs int64, number int64, ok bool) {
 
 const ticketSelectSQL = `
 	SELECT
-		t.id, t.number, t.server_id, t.database_id, t.database_name, t.kind,
+		t.id, t.number, t.server_id, t.database_id, t.database_name, t.kind, t.source, COALESCE(t.action_tag, ''),
 		t.title, t.reason, t.sql_text, COALESCE(t.rollback_sql, ''), t.parent_ticket_number,
 		t.config_json, t.review_json, t.revision, t.submitted_at, COALESCE(t.job_id, ''),
 		COALESCE(t.target_snapshot, ''), t.execution_role, t.created_by, t.created_at, t.updated_at,
@@ -928,7 +949,7 @@ func scanTicketWithJob(r rowScanner) (TicketRecord, error) {
 	var jRes, jErrCode, jErrSum, jReconBy, jReconNote sql.NullString
 
 	err := r.Scan(
-		&rec.ID, &rec.Number, &rec.ServerID, &rec.DatabaseID, &rec.DatabaseName, &rec.Kind,
+		&rec.ID, &rec.Number, &rec.ServerID, &rec.DatabaseID, &rec.DatabaseName, &rec.Kind, &rec.Source, &rec.ActionTag,
 		&rec.Title, &rec.Reason, &rec.SQLText, &rec.RollbackSQL, &parentNum,
 		&rec.ConfigJSON, &rec.ReviewJSON, &rec.Revision, &submittedMs, &rec.JobID,
 		&rec.TargetSnapshot, &rec.ExecutionRole, &rec.CreatedBy, &createdMs, &updatedMs,
@@ -1016,12 +1037,14 @@ func insertJobTx(ctx context.Context, tx *sql.Tx, job JobRecord) error {
 	_, err := tx.ExecContext(ctx, `
 		INSERT INTO jobs (
 			id, server_id, database_id, kind, status, actor_type, actor_name,
-			operation_key, request_hash, payload, target_snapshot, available_at, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			operation_key, request_hash, payload, ephemeral_secret_ciphertext,
+			target_snapshot, available_at, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		job.ID, job.ServerID, nullableString(job.DatabaseID), job.Kind, job.Status,
 		job.ActorType, job.ActorName, job.OperationKey, job.RequestHash,
-		job.Payload, job.TargetSnapshot, job.AvailableAt.UTC().UnixMilli(), job.CreatedAt.UTC().UnixMilli(),
+		job.Payload, nullableString(job.EphemeralSecretCiphertext),
+		job.TargetSnapshot, job.AvailableAt.UTC().UnixMilli(), job.CreatedAt.UTC().UnixMilli(),
 	)
 	return err
 }
@@ -1096,7 +1119,7 @@ func getJobByIDTx(ctx context.Context, tx *sql.Tx, serverID, jobID string) (JobR
 	err := tx.QueryRowContext(ctx, `
 		SELECT
 			id, server_id, COALESCE(database_id, ''), kind, status, actor_type, actor_name,
-			operation_key, request_hash, payload, target_snapshot, available_at,
+			operation_key, request_hash, payload, COALESCE(ephemeral_secret_ciphertext, ''), target_snapshot, available_at,
 			claimed_at, COALESCE(lease_id, ''), COALESCE(lease_owner, ''), lease_expires_at,
 			cancel_requested_at, finished_at, duration_ms, COALESCE(result_json, ''),
 			COALESCE(error_code, ''), COALESCE(error_summary, ''),
@@ -1105,7 +1128,7 @@ func getJobByIDTx(ctx context.Context, tx *sql.Tx, serverID, jobID string) (JobR
 		WHERE id = ? AND (? = '' OR server_id = ?)
 	`, jobID, serverID, serverID).Scan(
 		&job.ID, &job.ServerID, &job.DatabaseID, &job.Kind, &job.Status, &job.ActorType, &job.ActorName,
-		&job.OperationKey, &job.RequestHash, &job.Payload, &job.TargetSnapshot, &availMs,
+		&job.OperationKey, &job.RequestHash, &job.Payload, &job.EphemeralSecretCiphertext, &job.TargetSnapshot, &availMs,
 		&claimMs, &job.LeaseID, &job.LeaseOwner, &expMs,
 		&cancelMs, &finMs, &durMs, &job.ResultJSON,
 		&job.ErrorCode, &job.ErrorSummary,

@@ -53,6 +53,7 @@ func (r ticketRoutes) listTickets(c *echo.Context, _ biz.Session) error {
 	filter := data.TicketFilter{
 		DatabaseID: c.QueryParam("databaseId"),
 		Kind:       c.QueryParam("kind"),
+		Source:     c.QueryParam("source"),
 		Status:     c.QueryParam("status"),
 		Query:      c.QueryParam("q"),
 		Cursor:     c.QueryParam("cursor"),

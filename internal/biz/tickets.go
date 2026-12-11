@@ -58,6 +58,14 @@ type TicketTargetSnapshot struct {
 	ExecutionRole    string `json:"executionRole"`
 }
 
+const EphemeralSecretPlaceholder = "{{PGONE_EPHEMERAL_SECRET_LITERAL}}"
+
+const (
+	TicketSourceManual    = "manual"
+	TicketSourceUICatalog = "ui_catalog"
+	TicketSourceUIRole    = "ui_role"
+)
+
 type TicketJobPayload struct {
 	TicketID   string       `json:"ticketId"`
 	TicketNum  int64        `json:"ticketNumber"`
@@ -102,6 +110,8 @@ type TicketDTO struct {
 	DatabaseID         string                   `json:"databaseId"`
 	DatabaseName       string                   `json:"databaseName"`
 	Kind               string                   `json:"kind"`
+	Source             string                   `json:"source"`
+	ActionTag          string                   `json:"actionTag,omitempty"`
 	Status             string                   `json:"status"`
 	Title              string                   `json:"title"`
 	Reason             string                   `json:"reason"`
@@ -173,6 +183,21 @@ type ReconcileJobRequest struct {
 	Note    string `json:"note"`
 }
 
+type SystemTicketActionRequest struct {
+	DatabaseName    string   // target database name to connect to (defaults to server maintenance database)
+	Source          string   // "ui_catalog" | "ui_role"
+	ActionTag       string   // e.g. "database.create", "role.grant_template"
+	Title           string
+	Reason          string
+	RedactedSQLText string   // persisted permanently in tickets.sql_text (passwords masked as '********')
+	Statements      []string // executed on PostgreSQL; may include EphemeralSecretPlaceholder
+	EphemeralSecret string   // optional secret (e.g. SCRAM-SHA-256 verifier) encrypted at rest and wiped on completion
+	TransactionMode string   // "single_tx" (default) | "autocommit" (e.g. CREATE DATABASE)
+	AuditAction     string
+	AuditTarget     string
+	AuditDetail     string
+}
+
 type Tickets struct {
 	servers  *data.ServerStore
 	dbRefs   *data.DatabaseRefStore
@@ -187,6 +212,7 @@ type Tickets struct {
 
 	mu         sync.Mutex
 	runningCtx map[string]context.CancelFunc // jobID -> cancelFunc
+	jobWaiters map[string]chan struct{}      // jobID -> closed when job reaches terminal state
 }
 
 func NewTickets(
@@ -210,6 +236,7 @@ func NewTickets(
 		workerOwner: ownerID,
 		wakeCh:      make(chan struct{}, 1),
 		runningCtx:  make(map[string]context.CancelFunc),
+		jobWaiters:  make(map[string]chan struct{}),
 	}
 }
 
@@ -901,6 +928,30 @@ func (t *Tickets) runClaimedJob(appCtx context.Context, job data.JobRecord) {
 		defaultSchema = payload.Config.DefaultSchema
 	}
 
+	execStatements := append([]string(nil), payload.Statements...)
+	needsSecret := false
+	for _, s := range execStatements {
+		if strings.Contains(s, EphemeralSecretPlaceholder) {
+			needsSecret = true
+			break
+		}
+	}
+	if needsSecret {
+		if strings.TrimSpace(job.EphemeralSecretCiphertext) == "" {
+			t.finishClaimedJob(job, "failed", 0, "", "credential_expired", "Ephemeral credential for this role action is no longer available; submit a new action.", "ticket.failed")
+			return
+		}
+		ephemeralPlain, decErr := t.box.Open(job.EphemeralSecretCiphertext, job.ServerID+":job_secret")
+		if decErr != nil {
+			t.finishClaimedJob(job, "failed", 0, "", "credential_error", "Failed to decrypt ephemeral role credential.", "ticket.failed")
+			return
+		}
+		quotedSecret := postgres.QuoteLiteralDisplay(ephemeralPlain)
+		for i, s := range execStatements {
+			execStatements[i] = strings.ReplaceAll(s, EphemeralSecretPlaceholder, quotedSecret)
+		}
+	}
+
 	outcome := t.executor.Execute(execCtx, ep, postgres.TicketExecutionPlan{
 		ExpectedDatabaseOID: snap.DatabaseOID,
 		ExpectedSystemID:    snap.SystemIdentifier,
@@ -909,7 +960,7 @@ func (t *Tickets) runClaimedJob(appCtx context.Context, job data.JobRecord) {
 		TransactionMode:     payload.Config.TransactionMode,
 		StatementTimeoutSec: payload.Config.StatementTimeoutSec,
 		LockTimeoutSec:      payload.Config.LockTimeoutSec,
-		Statements:          payload.Statements,
+		Statements:          execStatements,
 	})
 
 	resBytes, _ := json.Marshal(TicketJobResult{
@@ -988,6 +1039,273 @@ func (t *Tickets) finishClaimedJob(
 	)
 	if err != nil {
 		slog.Error("complete job persistence failed", "jobId", job.ID, "status", finalStatus, "error", err)
+	}
+	t.notifyJobDone(job.ID)
+}
+
+func (t *Tickets) subscribeJobDone(jobID string) <-chan struct{} {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	ch, ok := t.jobWaiters[jobID]
+	if !ok {
+		ch = make(chan struct{})
+		t.jobWaiters[jobID] = ch
+	}
+	return ch
+}
+
+func (t *Tickets) notifyJobDone(jobID string) {
+	t.mu.Lock()
+	if ch, ok := t.jobWaiters[jobID]; ok {
+		close(ch)
+		delete(t.jobWaiters, jobID)
+	}
+	t.mu.Unlock()
+}
+
+// RunSystemAction enqueues a UI-originated write action (Catalog / Roles & Grants) as a first-class
+// change ticket (tagged with Source + ActionTag and redacted SQL) into the per-server serial job queue,
+// waits for the worker to execute it, and returns the completed TicketDTO (or unwrapped PostgreSQL error).
+func (t *Tickets) RunSystemAction(
+	ctx context.Context,
+	actor, serverID string,
+	req SystemTicketActionRequest,
+) (TicketDTO, error) {
+	srv, found, err := t.servers.GetActive(ctx, strings.TrimSpace(serverID))
+	if err != nil {
+		return TicketDTO{}, err
+	}
+	if !found {
+		return TicketDTO{}, ErrServerNotFound
+	}
+
+	targetDBName := strings.TrimSpace(req.DatabaseName)
+	if targetDBName == "" {
+		targetDBName = srv.MaintenanceDatabase
+	}
+	dbRef, err := t.resolveActiveDatabaseByName(ctx, srv, targetDBName)
+	if err != nil {
+		return TicketDTO{}, err
+	}
+
+	txMode := req.TransactionMode
+	if txMode != "autocommit" {
+		txMode = "single_tx"
+	}
+	cfg := normalizeTicketConfig(TicketConfig{
+		Timing:              "immediate",
+		TransactionMode:     txMode,
+		StatementTimeoutSec: 60,
+		LockTimeoutSec:      10,
+	})
+	cfgBytes, _ := json.Marshal(cfg)
+
+	execRole := srv.AdminConn.Username
+	snapshot := TicketTargetSnapshot{
+		ServerID:         srv.ID,
+		ServerName:       srv.Name,
+		TargetRevision:   int64(srv.TargetRevision),
+		SystemIdentifier: srv.SystemIdentifier,
+		DatabaseID:       dbRef.ID,
+		DatabaseOID:      dbRef.PostgresOID,
+		DatabaseName:     dbRef.Name,
+		AdminRole:        srv.AdminConn.Username,
+		ExecutionRole:    execRole,
+	}
+	snapBytes, _ := json.Marshal(snapshot)
+
+	var ephemeralCipher string
+	if req.EphemeralSecret != "" {
+		sealed, sealErr := t.box.Seal(req.EphemeralSecret, srv.ID+":job_secret")
+		if sealErr != nil {
+			return TicketDTO{}, fmt.Errorf("encrypt ephemeral credential: %w", sealErr)
+		}
+		ephemeralCipher = sealed
+	}
+
+	opKey, _ := newWorkerOwnerID()
+	sqlText := strings.TrimSpace(req.RedactedSQLText)
+	if sqlText == "" {
+		sqlText = strings.Join(req.Statements, ";\n") + ";"
+	}
+	title := strings.TrimSpace(req.Title)
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		reason = title
+	}
+	reqHash := hashTicketRequest(srv.ID, dbRef.ID, execRole, "DDL", title, reason, sqlText, cfg)
+
+	payloadBytes, _ := json.Marshal(TicketJobPayload{
+		Kind:       "DDL",
+		Statements: req.Statements,
+		Config:     cfg,
+	})
+
+	auditAction := strings.TrimSpace(req.AuditAction)
+	if auditAction == "" {
+		auditAction = "ticket.submitted"
+	}
+	auditTarget := strings.TrimSpace(req.AuditTarget)
+	if auditTarget == "" {
+		auditTarget = fmt.Sprintf("%s/%s", srv.Name, dbRef.Name)
+	}
+	auditDetail := strings.TrimSpace(req.AuditDetail)
+	if auditDetail == "" {
+		auditDetail = title
+	}
+
+	job := data.JobRecord{
+		ServerID:                  srv.ID,
+		DatabaseID:                dbRef.ID,
+		Kind:                      "ticket",
+		Status:                    "queued",
+		ActorType:                 "admin",
+		ActorName:                 actor,
+		OperationKey:              opKey,
+		RequestHash:               reqHash,
+		Payload:                   string(payloadBytes),
+		EphemeralSecretCiphertext: ephemeralCipher,
+		TargetSnapshot:            string(snapBytes),
+		AvailableAt:               time.Now().UTC(),
+	}
+	auditEvt := data.AuditEventRecord{
+		ServerID:       srv.ID,
+		DatabaseID:     dbRef.ID,
+		ActorType:      "admin",
+		ActorName:      actor,
+		Action:         auditAction,
+		Outcome:        "succeeded",
+		Target:         auditTarget,
+		TargetSnapshot: string(snapBytes),
+		Detail:         auditDetail,
+	}
+
+	source := req.Source
+	if source != TicketSourceUICatalog && source != TicketSourceUIRole {
+		source = TicketSourceManual
+	}
+
+	created, _, err := t.store.CreateAndSubmit(ctx, data.TicketRecord{
+		ServerID:       srv.ID,
+		DatabaseID:     dbRef.ID,
+		DatabaseName:   dbRef.Name,
+		Kind:           "DDL",
+		Source:         source,
+		ActionTag:      req.ActionTag,
+		Title:          title,
+		Reason:         reason,
+		SQLText:        sqlText,
+		ConfigJSON:     string(cfgBytes),
+		ReviewJSON:     "[]",
+		TargetSnapshot: string(snapBytes),
+		ExecutionRole:  execRole,
+		CreatedBy:      actor,
+	}, job, auditEvt)
+	if err != nil {
+		return TicketDTO{}, err
+	}
+
+	waitCh := t.subscribeJobDone(created.JobID)
+	t.notifyWorker()
+
+	// Wait for the serial per-server worker to finish executing this ticket job.
+	poll := time.NewTicker(40 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		cur, gErr := t.Get(ctx, srv.ID, created.ID)
+		if gErr != nil {
+			return TicketDTO{}, gErr
+		}
+		if cur.Status != "queued" && cur.Status != "running" {
+			if cur.Status == "succeeded" {
+				return cur, nil
+			}
+			return cur, mapFailedTicketToError(cur)
+		}
+		select {
+		case <-ctx.Done():
+			return TicketDTO{}, ctx.Err()
+		case <-waitCh:
+		case <-poll.C:
+		}
+	}
+}
+
+func (t *Tickets) resolveActiveDatabaseByName(
+	ctx context.Context,
+	srv data.ServerRecord,
+	dbName string,
+) (data.DatabaseRefRecord, error) {
+	if dbRef, found, err := t.dbRefs.GetActiveByName(ctx, srv.ID, dbName); err != nil {
+		return data.DatabaseRefRecord{}, err
+	} else if found {
+		return dbRef, nil
+	}
+
+	if t.pgCat != nil {
+		secret, err := t.box.Open(srv.AdminConn.CredentialCiphertext, srv.ID+":admin")
+		if err != nil {
+			return data.DatabaseRefRecord{}, err
+		}
+		ep := postgres.Endpoint{
+			Host:     srv.Host,
+			Port:     srv.Port,
+			Database: srv.MaintenanceDatabase,
+			Username: srv.AdminConn.Username,
+			Password: secret,
+			TLSMode:  srv.TLSMode,
+			CARef:    srv.CARef,
+		}
+		metas, err := t.pgCat.ListDatabases(ctx, ep)
+		if err != nil {
+			return data.DatabaseRefRecord{}, wrapPgError(err)
+		}
+		obs := make([]data.ObservedDatabase, 0, len(metas))
+		for _, m := range metas {
+			obs = append(obs, data.ObservedDatabase{
+				PostgresOID: m.OID,
+				Name:        m.Name,
+				OwnerName:   m.Owner,
+			})
+		}
+		if _, err := t.dbRefs.SyncObserved(ctx, srv.ID, obs, time.Now().UTC()); err != nil {
+			return data.DatabaseRefRecord{}, err
+		}
+		if dbRef, found, err := t.dbRefs.GetActiveByName(ctx, srv.ID, dbName); err != nil {
+			return data.DatabaseRefRecord{}, err
+		} else if found {
+			return dbRef, nil
+		}
+	}
+	return data.DatabaseRefRecord{}, ErrDatabaseNotFound
+}
+
+func mapFailedTicketToError(tkt TicketDTO) error {
+	code := strings.TrimSpace(tkt.ErrorCode)
+	msg := strings.TrimSpace(tkt.ErrorMessage)
+	if len(tkt.Statements) > 0 {
+		last := tkt.Statements[len(tkt.Statements)-1]
+		if last.ErrorCode != "" {
+			code = last.ErrorCode
+		}
+		if last.ErrorMessage != "" {
+			msg = last.ErrorMessage
+		}
+	}
+	if msg == "" {
+		msg = "Database operation failed during ticket execution."
+	}
+	switch code {
+	case "42710", "42P04", "42P06", "23505":
+		return &PostgresError{Status: 409, Code: "already_exists", Message: msg}
+	case "42501", "28000", "28P01":
+		return &PostgresError{Status: 403, Code: "insufficient_privilege", Message: msg}
+	case "42704", "3D000", "3F000":
+		return &PostgresError{Status: 422, Code: "undefined_object", Message: msg}
+	case "target_changed":
+		return ErrTargetChanged
+	default:
+		return &PostgresError{Status: 422, Code: "postgres_error", Message: msg}
 	}
 }
 
@@ -1286,6 +1604,11 @@ func toTicketDTO(rec data.TicketRecord, timeline []AuditEvent) TicketDTO {
 		}
 	}
 
+	source := rec.Source
+	if source == "" {
+		source = TicketSourceManual
+	}
+
 	dto := TicketDTO{
 		ID:                 rec.ID,
 		Number:             rec.Number,
@@ -1293,6 +1616,8 @@ func toTicketDTO(rec data.TicketRecord, timeline []AuditEvent) TicketDTO {
 		DatabaseID:         rec.DatabaseID,
 		DatabaseName:       rec.DatabaseName,
 		Kind:               rec.Kind,
+		Source:             source,
+		ActionTag:          rec.ActionTag,
 		Status:             status,
 		Title:              rec.Title,
 		Reason:             rec.Reason,

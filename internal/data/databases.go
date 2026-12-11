@@ -223,6 +223,26 @@ func (s *DatabaseRefStore) GetActive(ctx context.Context, serverID, databaseID s
 	return rec, true, nil
 }
 
+func (s *DatabaseRefStore) GetActiveByName(ctx context.Context, serverID, name string) (DatabaseRefRecord, bool, error) {
+	var rec DatabaseRefRecord
+	var seenMs int64
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, server_id, postgres_oid, name, owner_name, last_seen_at
+		FROM database_refs
+		WHERE server_id = ? AND name = ? AND retired_at IS NULL
+		ORDER BY last_seen_at DESC
+		LIMIT 1
+	`, serverID, name).Scan(&rec.ID, &rec.ServerID, &rec.PostgresOID, &rec.Name, &rec.OwnerName, &seenMs)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DatabaseRefRecord{}, false, nil
+	}
+	if err != nil {
+		return DatabaseRefRecord{}, false, err
+	}
+	rec.LastSeenAt = time.UnixMilli(seenMs).UTC()
+	return rec, true, nil
+}
+
 func (s *DatabaseRefStore) GetAny(ctx context.Context, serverID, databaseID string) (DatabaseRefRecord, bool, error) {
 	var rec DatabaseRefRecord
 	var seenMs int64

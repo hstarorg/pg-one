@@ -134,6 +134,15 @@ test("register real PostgreSQL server, update settings, browse object tree, quer
   await expect(page.getByText(/Auto-inherited future objects:/)).toBeVisible();
   await expect(page.getByText(/search_path=/).first()).toBeVisible();
 
+  // Verify Catalog & Role UI write actions were recorded as tagged Tickets with redacted password SQL
+  await page.getByRole("link", { name: "Tickets", exact: true }).click();
+  await expect(page).toHaveURL(/\/tickets$/);
+  await expect(page.getByText("Role & Grant").first()).toBeVisible();
+  await expect(page.getByText("Catalog UI").first()).toBeVisible();
+  await page.getByRole("link", { name: /Create PostgreSQL role "reporting_bot_e2e"/ }).click();
+  await expect(page.getByText("PASSWORD '********'")).toBeVisible();
+  await expect(page.locator("body")).not.toContainText("ReportBot88!");
+
   // 6. Backups & Outbound `pg-one agent` Pull workflow:
   //    Issue agent token -> launch real compiled `pg-one agent` subprocess -> configure Disk repository ->
   //    verify stanza -> run Full & Differential backups -> record isolated restore drill!

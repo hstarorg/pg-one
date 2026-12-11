@@ -61,6 +61,8 @@ export interface TicketTargetSnapshot {
   executionRole: string;
 }
 
+export type TicketSource = "manual" | "ui_catalog" | "ui_role";
+
 export interface TicketItem {
   id: string;
   number: number;
@@ -68,6 +70,8 @@ export interface TicketItem {
   databaseId: string;
   databaseName: string;
   kind: "DDL" | "DML";
+  source: TicketSource;
+  actionTag?: string;
   status: TicketStatus;
   title: string;
   reason: string;
@@ -152,12 +156,21 @@ export interface TicketPageResponse {
 
 export async function listServerTicketsPage(
   serverId: string,
-  params?: { databaseId?: string; kind?: string; status?: string; q?: string; cursor?: string; limit?: number },
+  params?: {
+    databaseId?: string;
+    kind?: string;
+    source?: string;
+    status?: string;
+    q?: string;
+    cursor?: string;
+    limit?: number;
+  },
   signal?: AbortSignal,
 ): Promise<TicketPageResponse> {
   const qs = new URLSearchParams();
   if (params?.databaseId && params.databaseId !== "all") qs.set("databaseId", params.databaseId);
   if (params?.kind && params.kind !== "all") qs.set("kind", params.kind);
+  if (params?.source && params.source !== "all") qs.set("source", params.source);
   if (params?.status && params.status !== "all") qs.set("status", params.status);
   if (params?.q?.trim()) qs.set("q", params.q.trim());
   if (params?.cursor) qs.set("cursor", params.cursor);

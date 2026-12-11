@@ -279,6 +279,8 @@ export function ServerHomePage({
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="font-mono text-xs text-muted-foreground">#{ticket.number}</span>
                           <Badge variant="mono">{ticket.kind}</Badge>
+                          {ticket.source === "ui_role" && <Badge variant="neutral">Role &amp; Grant</Badge>}
+                          {ticket.source === "ui_catalog" && <Badge variant="neutral">Catalog UI</Badge>}
                           <span className="font-medium text-sm truncate">{ticket.title}</span>
                         </div>
                         <p className="mt-1 text-xs text-muted-foreground">

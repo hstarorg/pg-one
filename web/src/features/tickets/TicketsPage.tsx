@@ -249,6 +249,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
   // List filters & keyset cursor pagination stack (cursorStack[0] is always "" for Page 1)
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [kindFilter, setKindFilter] = useState<string>("all");
+  const [sourceFilter, setSourceFilter] = useState<string>("all");
   const [dbFilter, setDbFilter] = useState<string>("all");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [pageSize, setPageSize] = useState<number>(20);
@@ -267,7 +268,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
       "tickets",
       server.id,
       "list",
-      { statusFilter, kindFilter, dbFilter, searchQuery, currentCursor, pageSize },
+      { statusFilter, kindFilter, sourceFilter, dbFilter, searchQuery, currentCursor, pageSize },
     ] as const,
     queryFn: ({ signal }) =>
       listServerTicketsPage(
@@ -275,6 +276,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
         {
           status: statusFilter,
           kind: kindFilter,
+          source: sourceFilter,
           databaseId: dbFilter,
           q: searchQuery,
           cursor: currentCursor || undefined,
@@ -1126,6 +1128,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                 {selectedTicket.title}
               </h1>
               <Badge variant="mono">{selectedTicket.kind}</Badge>
+              <TicketSourceBadge source={selectedTicket.source} />
               <TicketStatusBadge status={selectedTicket.status} />
             </div>
           </div>
@@ -1183,7 +1186,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
               </Button>
             )}
 
-            {!isDraft && (
+            {!isDraft && !selectedTicket.sqlText.includes("PASSWORD '********'") && (
               <Button
                 type="button"
                 variant="outline"
@@ -1792,6 +1795,34 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
             </SelectContent>
           </Select>
 
+          <Select
+            value={sourceFilter}
+            onValueChange={(v) => {
+              if (v) {
+                setSourceFilter(v);
+                resetToFirstPage();
+              }
+            }}
+          >
+            <SelectTrigger className="h-8 w-44 bg-card" aria-label="Filter by origin">
+              <SelectValue>
+                {(v: string | null) => {
+                  if (!v || v === "all") return "All origins";
+                  if (v === "manual") return "Origin: SQL Ticket";
+                  if (v === "ui_role") return "Origin: Role & Grant";
+                  if (v === "ui_catalog") return "Origin: Catalog UI";
+                  return v;
+                }}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All origins</SelectItem>
+              <SelectItem value="manual">SQL Ticket (Manual)</SelectItem>
+              <SelectItem value="ui_role">Role &amp; Grant UI</SelectItem>
+              <SelectItem value="ui_catalog">Catalog UI</SelectItem>
+            </SelectContent>
+          </Select>
+
           <Input
             value={searchQuery}
             onChange={(e) => {
@@ -1850,6 +1881,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-mono text-xs text-muted-foreground">#{t.number}</span>
                         <Badge variant="mono">{t.kind}</Badge>
+                        <TicketSourceBadge source={t.source} />
                         <span className="font-semibold text-sm">{t.title}</span>
                         {t.status !== "draft" && t.config?.transactionMode === "autocommit" && (
                           <Badge variant="neutral">Autocommit</Badge>
@@ -1917,4 +1949,15 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
       </div>
     </section>
   );
+}
+
+function TicketSourceBadge({ source }: { source?: string }) {
+  switch (source) {
+    case "ui_role":
+      return <Badge variant="neutral">Role &amp; Grant</Badge>;
+    case "ui_catalog":
+      return <Badge variant="neutral">Catalog UI</Badge>;
+    default:
+      return null;
+  }
 }

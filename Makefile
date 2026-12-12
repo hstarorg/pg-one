@@ -1,4 +1,4 @@
-.PHONY: build test test-integration test-e2e coverage
+.PHONY: build test test-all test-integration test-e2e coverage
 
 COVER_PKGS := ./internal/...
 MODULE_PREFIX := github.com/hstarorg/pg-one/
@@ -21,6 +21,8 @@ test-e2e:
 	pnpm --dir tests/e2e test
 
 test: test-integration
+
+test-all: test-integration test-e2e
 
 coverage:
 	@rm -rf .coverage && mkdir -p .coverage/raw

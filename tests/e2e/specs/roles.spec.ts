@@ -1,0 +1,38 @@
+import { expect, test, uniqueSuffix } from "../fixtures";
+
+test("create LOGIN role, apply app_ro grant template, and record tagged tickets with redacted password SQL", async ({
+  authedPage: page,
+}) => {
+  const roleName = `report_bot_${uniqueSuffix()}`;
+  const secretPass = "ReportBot88!Secret";
+
+  // 1. Navigate to Roles & Grants and create a SCRAM-SHA-256 LOGIN role
+  await page.getByRole("link", { name: "Roles & Grants", exact: true }).click();
+  await expect(page).toHaveURL(/\/roles$/);
+
+  await page.getByRole("button", { name: "Create role" }).click();
+  await page.getByLabel("Role name").fill(roleName);
+  await page.getByLabel("Initial password").fill(secretPass);
+  await page.getByRole("button", { name: "Create role", exact: true }).last().click();
+  await expect(page).toHaveURL(/\/roles\/\d+$/);
+  await expect(page.getByRole("heading", { name: roleName })).toBeVisible();
+
+  // 2. Apply app_ro template (granting CONNECT, USAGE, SELECT, default privileges, and bound search_path)
+  await page.getByRole("button", { name: "Grant template" }).click();
+  await page.getByRole("button", { name: /app_ro/ }).click();
+  await page.getByRole("button", { name: "Execute grant manifest" }).click();
+  await expect(page.getByText(/Applied app_ro template/)).toBeVisible();
+  await expect(page.getByText(/app_ro · Read-Only Query/)).toBeVisible();
+  await expect(page.getByText(/Auto-inherited future objects:/)).toBeVisible();
+  await expect(page.getByText(/search_path=/).first()).toBeVisible();
+
+  // 3. Verify all role mutations generated tagged `Role & Grant` tickets and password SQL is masked as '********'
+  await page.getByRole("link", { name: "Tickets", exact: true }).click();
+  await expect(page).toHaveURL(/\/tickets$/);
+  await expect(page.getByText("Role & Grant").first()).toBeVisible();
+
+  await page.getByRole("link", { name: new RegExp(`Create PostgreSQL role "${roleName}"`) }).click();
+  await expect(page.getByText("PASSWORD '********'")).toBeVisible();
+  await expect(page.locator("body")).not.toContainText(secretPass);
+  await expect(page.locator("body")).not.toContainText("SCRAM-SHA-256$");
+});

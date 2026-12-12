@@ -26,5 +26,5 @@
    - 运行命令：`go test ./tests/integration/...`（或 `make test-integration` / `make coverage`）
 
 3. **全栈 E2E 测试（`tests/e2e/`）**：
-   - 使用 Playwright 驱动编译后的真实单二进制（`-tags embedweb` 嵌入 `web/dist`）与每用例隔离的 SQLite 数据目录，覆盖所有用户可见核心工作流。
-   - 运行命令：`pnpm --dir tests/e2e test`（或 `make test-e2e`）
+   - 由 `global-setup.ts` 统一构建嵌入前端产物的单二进制（`-tags embedweb`）与套件级共享 PostgreSQL 容器；`fixtures.ts` 为每个用例分配隔离端口、独立 SQLite 目录、API 极速初始化 `workspace` 夹具及受管 `pg-one agent` 子进程；`specs/` 下按业务领域拆分为 `auth`、`servers`、`catalog-sql-tickets`、`roles`、`backups` 独立并发执行。
+   - 运行命令：`pnpm --dir tests/e2e test`（或 `make test-e2e` / `make test-all`）

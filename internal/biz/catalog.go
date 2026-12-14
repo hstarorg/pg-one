@@ -30,9 +30,7 @@ func (e *PostgresError) Error() string { return e.Message }
 type PostgresCatalog interface {
 	ListDatabases(ctx context.Context, ep postgres.Endpoint) ([]postgres.DatabaseMeta, error)
 	ListRoleNames(ctx context.Context, ep postgres.Endpoint) ([]string, error)
-	CreateDatabase(ctx context.Context, ep postgres.Endpoint, dbName, ownerRole string) (postgres.DatabaseMeta, error)
 	ListSchemas(ctx context.Context, ep postgres.Endpoint) ([]postgres.SchemaMeta, error)
-	CreateSchema(ctx context.Context, ep postgres.Endpoint, schemaName, ownerRole string) (postgres.SchemaMeta, error)
 	ListRelations(ctx context.Context, ep postgres.Endpoint) ([]postgres.RelationSummary, error)
 	GetRelationDetail(ctx context.Context, ep postgres.Endpoint, relationOID int64) (postgres.RelationDetail, error)
 	PreviewRelation(ctx context.Context, adminEndpoint, previewEndpoint postgres.Endpoint, relationOID int64, req postgres.PreviewRequest) (postgres.PreviewResult, error)

@@ -232,58 +232,6 @@ func (c *Catalog) ListRoleNames(ctx context.Context, ep Endpoint) ([]string, err
 	return names, rows.Err()
 }
 
-func (c *Catalog) CreateDatabase(ctx context.Context, ep Endpoint, dbName, ownerRole string) (DatabaseMeta, error) {
-	qCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-
-	conn, err := c.openConn(qCtx, ep)
-	if err != nil {
-		return DatabaseMeta{}, err
-	}
-	defer conn.Close(context.Background())
-
-	// CREATE DATABASE cannot run inside a transaction block.
-	stmt := fmt.Sprintf("CREATE DATABASE %s", QuoteIdentifier(dbName))
-	if strings.TrimSpace(ownerRole) != "" {
-		stmt += fmt.Sprintf(" OWNER %s", QuoteIdentifier(ownerRole))
-	}
-	stmt += " ENCODING 'UTF8'"
-
-	if _, err := conn.Exec(qCtx, stmt); err != nil {
-		return DatabaseMeta{}, err
-	}
-
-	var item DatabaseMeta
-	var allowConn, canConnect bool
-	err = conn.QueryRow(qCtx, `
-		SELECT
-			d.oid::bigint,
-			d.datname,
-			pg_catalog.pg_get_userbyid(d.datdba),
-			pg_catalog.pg_encoding_to_char(d.encoding),
-			d.datistemplate,
-			d.datallowconn,
-			pg_catalog.has_database_privilege(current_user, d.oid, 'CONNECT'),
-			pg_catalog.pg_size_pretty(pg_catalog.pg_database_size(d.oid))
-		FROM pg_catalog.pg_database d
-		WHERE d.datname = $1
-	`, dbName).Scan(
-		&item.OID,
-		&item.Name,
-		&item.Owner,
-		&item.Encoding,
-		&item.IsTemplate,
-		&allowConn,
-		&canConnect,
-		&item.SizeLabel,
-	)
-	if err != nil {
-		return DatabaseMeta{}, err
-	}
-	item.Connectable = allowConn && canConnect
-	return item, nil
-}
-
 func (c *Catalog) ListSchemas(ctx context.Context, ep Endpoint) ([]SchemaMeta, error) {
 	qCtx, cancel := context.WithTimeout(ctx, c.QueryTimeout)
 	defer cancel()
@@ -320,37 +268,6 @@ func (c *Catalog) ListSchemas(ctx context.Context, ep Endpoint) ([]SchemaMeta, e
 		result = append(result, s)
 	}
 	return result, rows.Err()
-}
-
-func (c *Catalog) CreateSchema(ctx context.Context, ep Endpoint, schemaName, ownerRole string) (SchemaMeta, error) {
-	qCtx, cancel := context.WithTimeout(ctx, c.QueryTimeout)
-	defer cancel()
-
-	conn, err := c.openConn(qCtx, ep)
-	if err != nil {
-		return SchemaMeta{}, err
-	}
-	defer conn.Close(context.Background())
-
-	stmt := fmt.Sprintf("CREATE SCHEMA %s", QuoteIdentifier(schemaName))
-	if strings.TrimSpace(ownerRole) != "" {
-		stmt += fmt.Sprintf(" AUTHORIZATION %s", QuoteIdentifier(ownerRole))
-	}
-	if _, err := conn.Exec(qCtx, stmt); err != nil {
-		return SchemaMeta{}, err
-	}
-
-	var s SchemaMeta
-	err = conn.QueryRow(qCtx, `
-		SELECT
-			n.oid::bigint,
-			n.nspname,
-			pg_catalog.pg_get_userbyid(n.nspowner),
-			(n.nspname IN ('pg_catalog', 'information_schema') OR n.nspname LIKE 'pg\_%' ESCAPE '\')
-		FROM pg_catalog.pg_namespace n
-		WHERE n.nspname = $1
-	`, schemaName).Scan(&s.OID, &s.Name, &s.Owner, &s.IsSystem)
-	return s, err
 }
 
 func (c *Catalog) ListRelations(ctx context.Context, ep Endpoint) ([]RelationSummary, error) {

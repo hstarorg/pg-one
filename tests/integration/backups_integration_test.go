@@ -738,4 +738,12 @@ func TestBackupsAgentPullEndToEndLifecycleIntegration(t *testing.T) {
 	if ovResolved.AwaitingReconcile {
 		t.Fatalf("expected AwaitingReconcile=false after sync_info auto-reconciliation")
 	}
+
+	// 9. Verify granular read-only backup endpoints (agent-token, repository, schedules, runs, sets)
+	for _, subPath := range []string{"agent-token", "repository", "schedules", "runs", "sets"} {
+		gResp, gBody := ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/backup/%s", srvA.ID, subPath), nil, sessionCookie)
+		if gResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /backup/%s = %d: %s", subPath, gResp.StatusCode, string(gBody))
+		}
+	}
 }

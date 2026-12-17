@@ -21,10 +21,10 @@ Open `http://localhost:5001`. On first use, create an administrator.
 
 ## Testing
 
-Tests live in the standalone `tests/` directory. Backend verification focuses on full HTTP + database integration tests rather than per-layer unit tests (unit tests are reserved only for specialized pure utility functions), paired with full-stack Playwright E2E tests:
+Tests live in `tests/integration/` and `tests/e2e/`.
 
 ```sh
-# Backend HTTP + SQLite integration tests
+# Backend integration with SQLite and PostgreSQL
 go test ./tests/integration/...
 
 # Full-stack browser E2E tests (builds embedded binary + runs Playwright)
@@ -42,3 +42,5 @@ go build -tags embedweb -o pg-one ./cmd/pg-one
 ```
 
 Open `http://127.0.0.1:5000`.
+
+[Docker deployment, pgBackRest setup, and recovery](docs/spec.md#12-部署-agent-与验证恢复)

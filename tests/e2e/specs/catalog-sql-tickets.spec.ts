@@ -46,6 +46,9 @@ test("create database and schema, preview rows, run read-only SQL workbench, and
   expect(csvText.split("\r\n")[0]).toContain('"email"');
   expect(csvText).toContain('"lin.mei@acme.io"');
 
+  await page.getByRole("button", { name: "Explain query" }).click();
+  await expect(page.getByRole("region", { name: "Execution plan" })).toContainText("Node Type");
+
   const sqlEditor = page.getByRole("textbox", { name: "SQL query editor" });
   await sqlEditor.fill("SELECT public.customers.em");
   await sqlEditor.press("End");

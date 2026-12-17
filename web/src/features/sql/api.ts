@@ -31,6 +31,7 @@ export interface QueryHistoryItem {
   databaseId: string;
   databaseName: string;
   kind: "sql" | "preview";
+  explained?: boolean;
   sqlText: string;
   status: "succeeded" | "rejected" | "failed" | "cancelled";
   durationMs: number;
@@ -46,7 +47,7 @@ export type QuerySessionMode = "admin_ro" | "query_role";
 export function runReadOnlyQuery(
   serverId: string,
   databaseId: string,
-  input: { queryId: string; sql: string; mode?: QuerySessionMode },
+  input: { queryId: string; sql: string; mode?: QuerySessionMode; explain?: boolean },
   signal?: AbortSignal,
 ) {
   return request<RunQueryResponse>(

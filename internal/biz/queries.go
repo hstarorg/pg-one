@@ -27,6 +27,7 @@ type PostgresQueryRunner interface {
 type RunQueryRequest struct {
 	QueryID string `json:"queryId,omitempty"`
 	SQL     string `json:"sql"`
+	Explain bool   `json:"explain,omitempty"`
 	Mode    string `json:"mode,omitempty"` // "admin_ro" | "query_role" (empty defaults to query_role when configured, else admin_ro; frontend explicitly sends "admin_ro" as recommended default)
 }
 
@@ -48,6 +49,7 @@ type QueryHistoryItem struct {
 	DatabaseID   string `json:"databaseId"`
 	DatabaseName string `json:"databaseName"`
 	Kind         string `json:"kind"`
+	Explained    bool   `json:"explained,omitempty"`
 	SQLText      string `json:"sqlText"`
 	Status       string `json:"status"`
 	DurationMs   int64  `json:"durationMs"`
@@ -159,6 +161,7 @@ func (q *Queries) Execute(
 		"databaseOid":    dbRef.PostgresOID,
 		"databaseName":   dbRef.Name,
 		"role":           roleName,
+		"explain":        req.Explain,
 	})
 	snapshotJSON := string(snapshotBytes)
 
@@ -246,7 +249,11 @@ func (q *Queries) Execute(
 	}()
 
 	// 4. Execute inside PostgreSQL READ ONLY transaction
-	execRes, errDetail, execErr := q.runner.ExecuteReadOnly(runCtx, ep, dbRef.PostgresOID, guardRes.CleanedSQL)
+	executionSQL := guardRes.CleanedSQL
+	if req.Explain {
+		executionSQL = "EXPLAIN (FORMAT JSON) " + executionSQL
+	}
+	execRes, errDetail, execErr := q.runner.ExecuteReadOnly(runCtx, ep, dbRef.PostgresOID, executionSQL)
 	finishedAt := time.Now().UTC()
 	durationMs := max(1, finishedAt.Sub(startedAt).Milliseconds())
 
@@ -360,11 +367,16 @@ func (q *Queries) ListHistory(
 
 	out := make([]QueryHistoryItem, 0, len(recs))
 	for _, r := range recs {
+		var snapshot struct {
+			Explain bool `json:"explain"`
+		}
+		_ = json.Unmarshal([]byte(r.TargetSnapshot), &snapshot)
 		out = append(out, QueryHistoryItem{
 			ID:           r.ID,
 			DatabaseID:   r.DatabaseID,
 			DatabaseName: r.DatabaseName,
 			Kind:         r.Kind,
+			Explained:    snapshot.Explain,
 			SQLText:      r.SQLText,
 			Status:       r.Status,
 			DurationMs:   r.DurationMs,

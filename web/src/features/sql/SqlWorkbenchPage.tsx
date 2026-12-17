@@ -191,7 +191,7 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
     return selected || (state ? state.doc.toString() : activeTab.sql).trim();
   }
 
-  async function executeQuery() {
+  async function executeQuery(explain = false) {
     const sqlToRun = getSelectedOrFullSql();
     const tabId = activeTab.id;
     const targetServerId = activeTab.serverId;
@@ -218,7 +218,7 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
       const res = await runReadOnlyQuery(
         targetServerId,
         targetDbId,
-        { queryId, sql: sqlToRun, mode: effectiveSessionMode },
+        { queryId, sql: sqlToRun, mode: effectiveSessionMode, explain },
         abort.signal,
       );
 
@@ -228,6 +228,7 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
       updateTabById(tabId, {
         result: {
           status: res.status,
+          explained: explain,
           columns: res.columns,
           rows: res.rows,
           durationMs: res.durationMs,
@@ -456,7 +457,12 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                   disabled={isAnyRunning || !targetAvailable}
                   className="min-h-9 px-4"
                 >
-                  {isRunningActiveTab ? "Running SELECT…" : "Run read-only query"}
+                  {isRunningActiveTab ? "Running query…" : "Run read-only query"}
+                </Button>
+                <Button type="button" variant="outline" className="min-h-9"
+                  disabled={isAnyRunning || !targetAvailable}
+                  onClick={() => void executeQuery(true)}>
+                  Explain query
                 </Button>
                 {isRunningActiveTab && (
                   <Button
@@ -536,6 +542,13 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                   <p className="mt-1 text-[11px]">Hint: {activeTab.result.error.hint}</p>
                 )}
               </div>
+            ) : activeTab.result.explained ? (
+              <section aria-label="Execution plan">
+                <h2 className="mb-2 text-sm font-semibold">Estimated execution plan</h2>
+                <pre className="max-h-96 overflow-auto rounded border border-border bg-muted/50 p-3 text-xs">
+                  {JSON.stringify(activeTab.result.rows?.[0]?.[0] ?? null, null, 2)}
+                </pre>
+              </section>
             ) : (
               <div className="grid gap-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -704,6 +717,7 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                           {item.status}
                         </Badge>
                         {item.kind === "preview" && <Badge variant="mono">preview</Badge>}
+                        {item.explained && <Badge variant="mono">explain</Badge>}
                       </div>
                       <span className="font-mono text-[10px] text-muted-foreground">
                         {item.databaseName} · {item.durationMs}ms

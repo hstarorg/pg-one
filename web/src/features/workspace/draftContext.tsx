@@ -22,6 +22,7 @@ export interface SqlWorkbenchDraft {
 
 interface SqlTabResult {
   status: "succeeded" | "rejected" | "failed" | "cancelled";
+  explained?: boolean;
   columns?: QueryColumn[];
   rows?: unknown[][];
   durationMs: number;

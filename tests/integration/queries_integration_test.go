@@ -111,6 +111,20 @@ func TestSqlWorkbenchQueriesCancelAndHistoryIntegration(t *testing.T) {
 		t.Fatalf("unexpected admin READ ONLY fallback result: %+v", adminFallbackRes)
 	}
 
+	resp, body = ts.RequestJSON(http.MethodPost, queriesPath, map[string]any{
+		"sql": "SELECT pg_sleep(2)", "explain": true,
+	}, cookie)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"status":"succeeded"`) ||
+		!strings.Contains(string(body), "QUERY PLAN") || strings.Contains(string(body), "Actual Total Time") {
+		t.Fatalf("expected an estimated plan without running the query: %d %s", resp.StatusCode, body)
+	}
+	resp, body = ts.RequestJSON(http.MethodPost, queriesPath, map[string]any{
+		"sql": "DELETE FROM customers", "explain": true,
+	}, cookie)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"status":"rejected"`) {
+		t.Fatalf("expected the explain request to enforce the read-only policy: %d %s", resp.StatusCode, body)
+	}
+
 	// Enable dedicated read-only query role via PATCH /servers/:id and verify subsequent queries switch to QueryUser
 	resp, body = ts.RequestJSON(http.MethodPatch, "/api/v1/servers/"+srv.ID, map[string]any{
 		"queryConnectionEnabled": true,

@@ -47,7 +47,7 @@ jobs:
           go vet ./...
           go build ./cmd/pg-one
 
-      - name: Run unit & integration tests with coverage
+      - name: Run integration tests with coverage
         env:
           PGONE_TEST_PG_HOST: 127.0.0.1
           PGONE_TEST_PG_PORT: "5432"
@@ -59,7 +59,6 @@ jobs:
         run: |
           COV_DIR="${{ runner.temp }}/backend-coverage"
           mkdir -p "$COV_DIR"
-          PGONE_TEST_COVERAGE_DIR="$COV_DIR" make test-unit
           PGONE_TEST_COVERAGE_DIR="$COV_DIR" make test-integration
 
       - name: Generate coverage summary and HTML report

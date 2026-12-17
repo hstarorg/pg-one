@@ -56,6 +56,8 @@ func HandleError(c *echo.Context, err error) {
 		status, body.Code, body.Message = http.StatusNotFound, "server_not_found", "The requested PostgreSQL server does not exist or has been retired."
 	case errors.Is(err, biz.ErrDatabaseNotFound):
 		status, body.Code, body.Message = http.StatusNotFound, "database_not_found", "The requested database does not exist on this server."
+	case errors.Is(err, biz.ErrSavedQueryNotFound):
+		status, body.Code, body.Message = http.StatusNotFound, "saved_query_not_found", "The saved query does not exist on this server."
 	case errors.Is(err, biz.ErrRelationNotFound):
 		status, body.Code, body.Message = http.StatusNotFound, "relation_not_found", "The requested table or view does not exist in this database."
 	case errors.Is(err, biz.ErrRoleNotFound):

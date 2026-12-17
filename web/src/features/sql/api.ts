@@ -44,6 +44,31 @@ export interface QueryHistoryItem {
 
 export type QuerySessionMode = "admin_ro" | "query_role";
 
+export interface SavedQuery {
+  id: string;
+  databaseId: string;
+  databaseName: string;
+  name: string;
+  sql: string;
+}
+
+export async function listSavedQueries(serverId: string, signal?: AbortSignal) {
+  const result = await request<{ queries: SavedQuery[] }>(
+    `/servers/${encodeURIComponent(serverId)}/saved-queries`, { signal },
+  );
+  return result.queries;
+}
+
+export function saveQuery(serverId: string, data: { databaseId: string; name: string; sql: string }) {
+  return request<SavedQuery>(`/servers/${encodeURIComponent(serverId)}/saved-queries`, { method: "POST", data });
+}
+
+export function deleteSavedQuery(serverId: string, id: string) {
+  return request<void>(
+    `/servers/${encodeURIComponent(serverId)}/saved-queries/${encodeURIComponent(id)}`, { method: "DELETE" },
+  );
+}
+
 export function runReadOnlyQuery(
   serverId: string,
   databaseId: string,

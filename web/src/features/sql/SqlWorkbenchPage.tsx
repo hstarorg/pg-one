@@ -11,6 +11,7 @@ import { listDatabaseRelations, listServerDatabases } from "../catalog/api";
 import { serverPath, type ManagedServer } from "../servers/api";
 import { useWorkspaceDrafts, type SqlTab } from "../workspace/draftContext";
 import { SqlEditor } from "./SqlEditor";
+import { SavedQueries } from "./SavedQueries";
 import { downloadQueryCSV } from "./csv";
 import {
   cancelRunningQuery,
@@ -637,6 +638,28 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
 
         {/* Right Sidebar: Schema Quick Reference & Persisted Query History */}
         <aside className="grid gap-4">
+          {targetServer && (
+            <SavedQueries
+              key={targetServer.id}
+              serverId={targetServer.id}
+              databaseId={resolvedDatabase?.id}
+              databaseName={effectiveDatabaseName}
+              readSql={getSelectedOrFullSql}
+              onOpen={(saved) => {
+                const id = makeClientId("tab");
+                setTabs((current) => [...current, {
+                  id,
+                  title: saved.name,
+                  serverId: targetServer.id,
+                  serverName: targetServer.name,
+                  databaseId: saved.databaseId,
+                  databaseName: saved.databaseName,
+                  sql: saved.sql,
+                }]);
+                setActiveTabId(id);
+              }}
+            />
+          )}
           <section className="rounded-lg border border-border bg-card p-4">
             <h2 className="text-xs font-semibold text-muted-foreground">
               Schema objects in <span className="font-mono text-foreground">{activeTab.databaseName}</span>

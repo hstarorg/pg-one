@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hstarorg/pg-one/internal/data"
 	"github.com/hstarorg/pg-one/internal/data/postgres"
@@ -16,8 +17,9 @@ import (
 )
 
 var (
-	ErrQueryRoleRequired = errors.New("query connection role is not configured on this server")
-	ErrQueryNotFound     = errors.New("running query not found")
+	ErrQueryRoleRequired  = errors.New("query connection role is not configured on this server")
+	ErrQueryNotFound      = errors.New("running query not found")
+	ErrSavedQueryNotFound = errors.New("saved query not found")
 )
 
 type PostgresQueryRunner interface {
@@ -69,6 +71,7 @@ type Queries struct {
 	servers *data.ServerStore
 	dbRefs  *data.DatabaseRefStore
 	history *data.QueryHistoryStore
+	saved   *data.SavedQueryStore
 	runner  PostgresQueryRunner
 	box     *secretbox.Box
 
@@ -80,6 +83,7 @@ func NewQueries(
 	servers *data.ServerStore,
 	dbRefs *data.DatabaseRefStore,
 	history *data.QueryHistoryStore,
+	saved *data.SavedQueryStore,
 	runner PostgresQueryRunner,
 	box *secretbox.Box,
 ) *Queries {
@@ -87,9 +91,86 @@ func NewQueries(
 		servers: servers,
 		dbRefs:  dbRefs,
 		history: history,
+		saved:   saved,
 		runner:  runner,
 		box:     box,
 		running: make(map[string]*runningQuery),
+	}
+}
+
+type SaveQueryRequest struct {
+	DatabaseID string `json:"databaseId"`
+	Name       string `json:"name"`
+	SQL        string `json:"sql"`
+}
+
+type SavedQuery struct {
+	ID           string `json:"id"`
+	DatabaseID   string `json:"databaseId"`
+	DatabaseName string `json:"databaseName"`
+	Name         string `json:"name"`
+	SQL          string `json:"sql"`
+}
+
+func (q *Queries) SaveQuery(ctx context.Context, serverID string, req SaveQueryRequest) (SavedQuery, error) {
+	srv, ref, err := q.requireTarget(ctx, serverID, req.DatabaseID)
+	if err != nil {
+		return SavedQuery{}, err
+	}
+	name, statement := strings.TrimSpace(req.Name), strings.TrimSpace(req.SQL)
+	if name == "" || utf8.RuneCountInString(name) > 120 {
+		return SavedQuery{}, &FieldError{Field: "name", Message: "Enter a name of 1 to 120 characters."}
+	}
+	if len(statement) > 64*1024 {
+		return SavedQuery{}, &FieldError{Field: "sql", Message: "SQL query text must be at most 64 KiB."}
+	}
+	if sqlguard.ContainsSensitiveCredential(statement) {
+		return SavedQuery{}, &FieldError{Field: "sql", Message: "SQL containing role passwords cannot be saved."}
+	}
+	if verdict := sqlguard.ValidateReadOnlySelect(statement); !verdict.Allowed {
+		return SavedQuery{}, &FieldError{Field: "sql", Message: verdict.RejectMessage}
+	}
+	id, err := newEntityID("fav_")
+	if err != nil {
+		return SavedQuery{}, err
+	}
+	record := data.SavedQuery{
+		ID: id, ServerID: srv.ID, DatabaseID: ref.ID, DatabaseName: ref.Name,
+		Name: name, SQLText: statement, CreatedAt: time.Now().UTC(),
+	}
+	if err := q.saved.Create(ctx, record); err != nil {
+		return SavedQuery{}, err
+	}
+	return toSavedQuery(record), nil
+}
+
+func (q *Queries) ListSavedQueries(ctx context.Context, serverID string) ([]SavedQuery, error) {
+	items, err := q.saved.ListByServer(ctx, serverID)
+	if err != nil {
+		return nil, err
+	}
+	queries := make([]SavedQuery, 0, len(items))
+	for _, item := range items {
+		queries = append(queries, toSavedQuery(item))
+	}
+	return queries, nil
+}
+
+func (q *Queries) DeleteSavedQuery(ctx context.Context, serverID, queryID string) error {
+	deleted, err := q.saved.Delete(ctx, serverID, queryID)
+	if err != nil {
+		return err
+	}
+	if !deleted {
+		return ErrSavedQueryNotFound
+	}
+	return nil
+}
+
+func toSavedQuery(item data.SavedQuery) SavedQuery {
+	return SavedQuery{
+		ID: item.ID, DatabaseID: item.DatabaseID, DatabaseName: item.DatabaseName,
+		Name: item.Name, SQL: item.SQLText,
 	}
 }
 

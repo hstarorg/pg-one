@@ -21,6 +21,36 @@ func MountQueries(api *echo.Group, queries *biz.Queries, protect func(SessionHan
 	api.POST("/servers/:serverId/databases/:databaseId/queries", protect(r.execute))
 	api.POST("/servers/:serverId/databases/:databaseId/queries/:queryId/cancel", protect(r.cancel))
 	api.GET("/servers/:serverId/query-history", protect(r.history))
+	api.GET("/servers/:serverId/saved-queries", protect(r.listSaved))
+	api.POST("/servers/:serverId/saved-queries", protect(r.save))
+	api.DELETE("/servers/:serverId/saved-queries/:queryId", protect(r.deleteSaved))
+}
+
+func (r queryRoutes) listSaved(c *echo.Context, _ biz.Session) error {
+	items, err := r.queries.ListSavedQueries(c.Request().Context(), c.Param("serverId"))
+	if err != nil {
+		return err
+	}
+	return c.JSON(http.StatusOK, map[string]any{"queries": items})
+}
+
+func (r queryRoutes) save(c *echo.Context, _ biz.Session) error {
+	var input biz.SaveQueryRequest
+	if err := reply.DecodeJSON(c, &input); err != nil {
+		return err
+	}
+	item, err := r.queries.SaveQuery(c.Request().Context(), c.Param("serverId"), input)
+	if err != nil {
+		return err
+	}
+	return c.JSON(http.StatusCreated, item)
+}
+
+func (r queryRoutes) deleteSaved(c *echo.Context, _ biz.Session) error {
+	if err := r.queries.DeleteSavedQuery(c.Request().Context(), c.Param("serverId"), c.Param("queryId")); err != nil {
+		return err
+	}
+	return c.NoContent(http.StatusNoContent)
 }
 
 func (r queryRoutes) execute(c *echo.Context, session biz.Session) error {

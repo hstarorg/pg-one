@@ -153,3 +153,25 @@ test("loads catalog objects only when a database is expanded or opened", async (
   expect((await loadSchemas).ok()).toBe(true);
   expect((await loadRelations).ok()).toBe(true);
 });
+
+test("saves and reopens a named query after reloading", async ({ authedPage: page, workspace }) => {
+  await page.getByRole("link", { name: "SQL Workbench" }).click();
+  const editor = page.getByRole("textbox", { name: "SQL query editor" });
+  const sql = "SELECT current_database() AS favorite_target";
+  await editor.fill(sql);
+  await page.getByRole("button", { name: "Save query" }).click();
+  const dialog = page.getByRole("dialog", { name: "Save query" });
+  await dialog.getByLabel("Query name").fill("Verify database");
+  await dialog.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(dialog).not.toBeVisible();
+  await page.reload();
+
+  const saved = page.getByRole("region", { name: "Saved queries" });
+  await saved.getByRole("button", { name: /^Verify database / }).click();
+  await expect(editor).toHaveText(sql);
+  await page.getByRole("button", { name: "Run read-only query" }).click();
+  await expect(page.getByRole("cell", { name: workspace.pg.database, exact: true })).toBeVisible();
+
+  await saved.getByRole("button", { name: "Remove Verify database" }).click();
+  await expect(saved.getByText("No saved queries.")).toBeVisible();
+});

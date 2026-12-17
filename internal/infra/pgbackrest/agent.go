@@ -326,10 +326,10 @@ func (a *Agent) runLocalCommand(ctx context.Context, job claimedJobPayload, loca
 		if _, verErr := a.runner.Version(ctx); verErr != nil {
 			return failureMap("binary_check", "pgbackrest_unavailable", verErr, secrets)
 		}
-		if scErr := a.runner.StanzaCreate(ctx, confPath, stanza, repoNum, secrets...); scErr != nil {
+		if scErr := a.runner.StanzaCreate(ctx, confPath, stanza, secrets...); scErr != nil {
 			return failureMap("stanza_create", "stanza_create_failed", scErr, secrets)
 		}
-		if chkErr := a.runner.Check(ctx, confPath, stanza, repoNum, secrets...); chkErr != nil {
+		if chkErr := a.runner.Check(ctx, confPath, stanza, secrets...); chkErr != nil {
 			snap, _ := a.runner.Info(ctx, confPath, stanza, repoNum, secrets...)
 			out := failureMap("archive_check", "archive_check_failed", chkErr, secrets)
 			if snap != nil {
@@ -346,7 +346,7 @@ func (a *Agent) runLocalCommand(ctx context.Context, job claimedJobPayload, loca
 		}
 
 	case "sync_info":
-		if chkErr := a.runner.Check(ctx, confPath, stanza, repoNum, secrets...); chkErr == nil {
+		if chkErr := a.runner.Check(ctx, confPath, stanza, secrets...); chkErr == nil {
 			walArchiveOK = true
 		}
 

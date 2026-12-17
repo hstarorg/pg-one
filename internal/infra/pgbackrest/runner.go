@@ -93,9 +93,8 @@ func (r *Runner) Version(ctx context.Context) (string, error) {
 	return RedactOutput(combined), nil
 }
 
-func (r *Runner) StanzaCreate(ctx context.Context, configPath, stanza string, repoNumber int, secrets ...string) error {
-	args := baseStanzaArgs(configPath, stanza, repoNumber)
-	args = append(args, "stanza-create")
+func (r *Runner) StanzaCreate(ctx context.Context, configPath, stanza string, secrets ...string) error {
+	args := append(baseStanzaArgs(configPath, stanza, 0), "stanza-create")
 	stdout, stderr, exitCode, err := r.execRaw(ctx, secrets, args...)
 	if err != nil {
 		return &CommandFailure{
@@ -107,9 +106,8 @@ func (r *Runner) StanzaCreate(ctx context.Context, configPath, stanza string, re
 	return nil
 }
 
-func (r *Runner) Check(ctx context.Context, configPath, stanza string, repoNumber int, secrets ...string) error {
-	args := baseStanzaArgs(configPath, stanza, repoNumber)
-	args = append(args, "check")
+func (r *Runner) Check(ctx context.Context, configPath, stanza string, secrets ...string) error {
+	args := append(baseStanzaArgs(configPath, stanza, 0), "check")
 	stdout, stderr, exitCode, err := r.execRaw(ctx, secrets, args...)
 	if err != nil {
 		return &CommandFailure{
@@ -237,9 +235,9 @@ type rawStanzaEntry struct {
 		Message string `json:"message"`
 	} `json:"status"`
 	DB []struct {
-		ID       int    `json:"id"`
-		SystemID uint64 `json:"system-id"`
-		Version  int    `json:"version"`
+		ID       int         `json:"id"`
+		SystemID uint64      `json:"system-id"`
+		Version  json.Number `json:"version"`
 	} `json:"db"`
 	Archive []struct {
 		ID  string `json:"id"`
@@ -305,7 +303,7 @@ func ParseInfoJSON(raw []byte, expectedStanza string) (*StanzaSnapshot, error) {
 	}
 	if len(selected.DB) > 0 {
 		latestDB := selected.DB[len(selected.DB)-1]
-		snap.PGVersion = latestDB.Version
+		snap.PGVersion = pgVersionNumber(latestDB.Version)
 		if latestDB.SystemID > 0 {
 			snap.PGSystemID = strconv.FormatUint(latestDB.SystemID, 10)
 		}
@@ -348,6 +346,22 @@ func ParseInfoJSON(raw []byte, expectedStanza string) (*StanzaSnapshot, error) {
 	}
 
 	return snap, nil
+}
+
+func pgVersionNumber(version json.Number) int {
+	majorText, minorText, _ := strings.Cut(version.String(), ".")
+	major, err := strconv.Atoi(majorText)
+	if err != nil || major <= 0 {
+		return 0
+	}
+	if major >= 10000 {
+		return major
+	}
+	if major < 10 {
+		minor, _ := strconv.Atoi(minorText)
+		return major*10000 + minor*100
+	}
+	return major * 10000
 }
 
 func firstNonEmpty(values ...string) string {

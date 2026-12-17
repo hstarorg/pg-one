@@ -11,6 +11,7 @@ import { listDatabaseRelations, listServerDatabases } from "../catalog/api";
 import { serverPath, type ManagedServer } from "../servers/api";
 import { useWorkspaceDrafts, type SqlTab } from "../workspace/draftContext";
 import { SqlEditor } from "./SqlEditor";
+import { downloadQueryCSV } from "./csv";
 import {
   cancelRunningQuery,
   listServerQueryHistory,
@@ -557,6 +558,15 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                         ? "Truncated at 10 MiB safety limit"
                         : "Truncated at 1,000-row safety limit"}
                     </Badge>
+                  )}
+                  {Boolean(activeTab.result.columns?.length) && (
+                    <Button type="button" size="xs" variant="outline" onClick={() => downloadQueryCSV(
+                      activeTab.result?.columns?.map((column) => column.name) ?? [],
+                      activeTab.result?.rows ?? [],
+                      activeTab.databaseName,
+                    )}>
+                      Export CSV
+                    </Button>
                   )}
                 </div>
 

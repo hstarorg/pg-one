@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { expect, test, uniqueSuffix } from "../fixtures";
 
 test("create database and schema, preview rows, run read-only SQL workbench, and execute change ticket", async ({
@@ -36,6 +37,14 @@ test("create database and schema, preview rows, run read-only SQL workbench, and
   await page.getByRole("button", { name: "Run read-only query" }).click();
   await expect(page.getByText("lin.mei@acme.io")).toBeVisible();
   await expect(page.getByText(`role: ${workspace.pg.adminUsername}`)).toBeVisible();
+
+  const csvDownload = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Export CSV" }).click();
+  const csv = await csvDownload;
+  expect(csv.suggestedFilename()).toBe(workspace.pg.database + ".csv");
+  const csvText = await readFile(await csv.path(), "utf8");
+  expect(csvText.split("\r\n")[0]).toContain('"email"');
+  expect(csvText).toContain('"lin.mei@acme.io"');
 
   const sqlEditor = page.getByRole("textbox", { name: "SQL query editor" });
   await sqlEditor.fill("SELECT public.customers.em");

@@ -94,6 +94,21 @@ export interface UpdateServerInput {
 }
 
 const serversQueryKey = ["servers", "list"] as const;
+const retiredServersQueryKey = ["servers", "retired"] as const;
+
+interface RetiredServer {
+  id: string;
+  name: string;
+  retiredAt: string;
+}
+
+export function useRetiredServers() {
+  return useQuery({
+    queryKey: retiredServersQueryKey,
+    queryFn: async ({ signal }) =>
+      (await request<{ servers: RetiredServer[] }>("/servers/retired", { signal })).servers,
+  });
+}
 const recentServerStorageKey = "pg-one.recent-server-id";
 
 export function serverPath(id: string) {
@@ -213,6 +228,7 @@ export function useServers(enabled: boolean, routeServerId?: string) {
   }
 
   function removeCachedServer(serverId: string) {
+    void queryClient.invalidateQueries({ queryKey: retiredServersQueryKey });
     queryClient.setQueryData<ManagedServer[]>(serversQueryKey, (prev = []) => {
       const next = prev.filter((item) => item.id !== serverId);
       if (recentId === serverId) {
@@ -225,8 +241,8 @@ export function useServers(enabled: boolean, routeServerId?: string) {
   }
 
   async function clearServersCache() {
-    await queryClient.cancelQueries({ queryKey: serversQueryKey });
-    queryClient.removeQueries({ queryKey: serversQueryKey });
+    await queryClient.cancelQueries({ queryKey: ["servers"] });
+    queryClient.removeQueries({ queryKey: ["servers"] });
   }
 
   return {

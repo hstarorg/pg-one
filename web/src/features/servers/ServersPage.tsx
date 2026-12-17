@@ -1,8 +1,9 @@
 import { Link } from "react-router";
 import { Button } from "@/shared/ui/button";
-import { formatServerAddress, serverPath, type ManagedServer } from "./api";
+import { formatServerAddress, serverPath, useRetiredServers, type ManagedServer } from "./api";
 
 export function ServersPage({ servers, currentServerId }: { servers: ManagedServer[]; currentServerId?: string }) {
+  const retired = useRetiredServers();
   return (
     <section className="mx-auto w-full max-w-5xl" aria-labelledby="servers-heading">
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
@@ -76,6 +77,26 @@ export function ServersPage({ servers, currentServerId }: { servers: ManagedServ
             );
           })}
         </ul>
+      )}
+      {retired.isError && (
+        <Button type="button" variant="outline" className="mt-5" onClick={() => void retired.refetch()}>
+          Retry loading retired servers
+        </Button>
+      )}
+      {Boolean(retired.data?.length) && (
+        <section className="mt-8" aria-labelledby="retired-heading">
+          <h2 id="retired-heading" className="mb-3 text-base font-semibold">Retired servers</h2>
+          <ul className="divide-y divide-border rounded-lg border border-border bg-card">
+            {retired.data?.map((server) => (
+              <li key={server.id}>
+                <Link to={serverPath(server.id) + "/history"} className="flex flex-wrap items-center justify-between gap-2 px-5 py-3 hover:bg-accent">
+                  <span className="font-semibold">{server.name}</span>
+                  <span className="text-sm text-primary">View history</span>
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
     </section>
   );

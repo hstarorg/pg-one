@@ -20,6 +20,7 @@ func MountServers(api *echo.Group, servers *biz.Servers, protect func(SessionHan
 	r := serverRoutes{servers: servers}
 	api.POST("/server-connection-tests", protect(r.testConnection))
 	api.GET("/servers", protect(r.list))
+	api.GET("/servers/retired", protect(r.listRetired))
 	api.POST("/servers", protect(r.register))
 	api.GET("/servers/:serverId", protect(r.get))
 	api.PATCH("/servers/:serverId", protect(r.update))
@@ -41,6 +42,14 @@ func (r serverRoutes) testConnection(c *echo.Context, _ biz.Session) error {
 
 func (r serverRoutes) list(c *echo.Context, _ biz.Session) error {
 	items, err := r.servers.List(c.Request().Context())
+	if err != nil {
+		return err
+	}
+	return c.JSON(http.StatusOK, map[string]any{"servers": items})
+}
+
+func (r serverRoutes) listRetired(c *echo.Context, _ biz.Session) error {
+	items, err := r.servers.ListRetired(c.Request().Context())
 	if err != nil {
 		return err
 	}

@@ -345,7 +345,7 @@ func (q *Queries) ListHistory(
 	serverID, databaseID string,
 	limit int,
 ) ([]QueryHistoryItem, error) {
-	srv, found, err := q.servers.GetActive(ctx, strings.TrimSpace(serverID))
+	srv, found, err := q.servers.GetAny(ctx, strings.TrimSpace(serverID))
 	if err != nil {
 		return nil, err
 	}

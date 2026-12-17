@@ -26,6 +26,9 @@ const BackupsPage = lazy(() => import("../features/backups/BackupsPage").then((m
 const ServerSettingsPage = lazy(() =>
   import("../features/settings/ServerSettingsPage").then((m) => ({ default: m.ServerSettingsPage }))
 );
+const ServerHistoryPage = lazy(() =>
+  import("../features/servers/ServerHistoryPage").then((m) => ({ default: m.ServerHistoryPage }))
+);
 
 export function AppRouter() {
   const session = useSession();
@@ -145,6 +148,7 @@ export function AppRouter() {
             <Route path="/account" element={<AccountPage username={current.username ?? ""} />} />
             <Route path="/servers" element={<ServersPage servers={servers} currentServerId={currentServer?.id} />} />
             <Route path="/servers/new" element={<NewServerPage onCreated={handleServerCreated} />} />
+            <Route path="/servers/:serverId/history" element={<ServerHistoryPage />} />
 
             {/* Server-scoped module routes */}
             <Route

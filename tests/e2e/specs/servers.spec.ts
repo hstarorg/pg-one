@@ -63,4 +63,10 @@ test("register PostgreSQL server via UI, verify connection diagnostics, update s
   await page.getByRole("button", { name: "Retire server" }).click();
   await expect(page).toHaveURL(/\/servers$/);
   await expect(page.getByRole("heading", { name: "No PostgreSQL servers registered yet" })).toBeVisible();
+
+  await page.getByRole("link", { name: /Primary Production PG.*View history/ }).click();
+  await expect(page).toHaveURL(/\/servers\/srv_[0-9a-f]+\/history$/);
+  await expect(page.getByRole("heading", { name: "Primary Production PG" })).toBeVisible();
+  await page.getByRole("tab", { name: "Audit events" }).click();
+  await expect(page.getByText("server.retired", { exact: true })).toBeVisible();
 });

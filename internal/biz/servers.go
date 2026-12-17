@@ -142,6 +142,26 @@ func (s *Servers) List(ctx context.Context) ([]Server, error) {
 	return out, nil
 }
 
+type RetiredServer struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	RetiredAt string `json:"retiredAt"`
+}
+
+func (s *Servers) ListRetired(ctx context.Context) ([]RetiredServer, error) {
+	records, err := s.store.ListRetired(ctx)
+	if err != nil {
+		return nil, err
+	}
+	servers := make([]RetiredServer, 0, len(records))
+	for _, record := range records {
+		servers = append(servers, RetiredServer{
+			ID: record.ID, Name: record.Name, RetiredAt: record.RetiredAt.Format(time.RFC3339),
+		})
+	}
+	return servers, nil
+}
+
 func (s *Servers) Get(ctx context.Context, serverID string) (Server, error) {
 	rec, found, err := s.store.GetActive(ctx, strings.TrimSpace(serverID))
 	if err != nil {
@@ -629,7 +649,7 @@ func (s *Servers) Retire(ctx context.Context, actor, serverID string) error {
 }
 
 func (s *Servers) ListAuditEvents(ctx context.Context, serverID string, limit int) ([]AuditEvent, error) {
-	rec, found, err := s.store.GetActive(ctx, strings.TrimSpace(serverID))
+	rec, found, err := s.store.GetAny(ctx, strings.TrimSpace(serverID))
 	if err != nil {
 		return nil, err
 	}

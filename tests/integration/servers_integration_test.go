@@ -504,6 +504,18 @@ func TestServersLivePostgresLifecycleIntegration(t *testing.T) {
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("retire second server = %d", resp.StatusCode)
 	}
+	resp, body = ts.RequestJSON(http.MethodGet, "/api/v1/servers/retired", nil, cookie)
+	var archive struct {
+		Servers []biz.RetiredServer `json:"servers"`
+	}
+	if resp.StatusCode != http.StatusOK || json.Unmarshal(body, &archive) != nil ||
+		len(archive.Servers) != 1 || archive.Servers[0].ID != second.ID || archive.Servers[0].RetiredAt == "" {
+		t.Fatalf("expected retired server in archive: %d %s", resp.StatusCode, body)
+	}
+	resp, body = ts.RequestJSON(http.MethodGet, "/api/v1/servers/"+second.ID+"/audit-events", nil, cookie)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "server.retired") {
+		t.Fatalf("expected retirement to remain in audit history: %d %s", resp.StatusCode, body)
+	}
 
 	// 9. PATCH disabling query pool on first server removes query connection record cleanly
 	resp, body = ts.RequestJSON(http.MethodPatch, "/api/v1/servers/"+created.ID, map[string]any{

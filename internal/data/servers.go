@@ -77,6 +77,36 @@ func (s *ServerStore) ListActive(ctx context.Context) ([]ServerRecord, error) {
 	return result, rows.Err()
 }
 
+type RetiredServer struct {
+	ID        string
+	Name      string
+	RetiredAt time.Time
+}
+
+func (s *ServerStore) ListRetired(ctx context.Context) ([]RetiredServer, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name, retired_at FROM servers
+		WHERE retired_at IS NOT NULL
+		ORDER BY retired_at DESC, id DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var servers []RetiredServer
+	for rows.Next() {
+		var server RetiredServer
+		var retiredAt int64
+		if err := rows.Scan(&server.ID, &server.Name, &retiredAt); err != nil {
+			return nil, err
+		}
+		server.RetiredAt = time.UnixMilli(retiredAt).UTC()
+		servers = append(servers, server)
+	}
+	return servers, rows.Err()
+}
+
 func (s *ServerStore) GetActive(ctx context.Context, id string) (ServerRecord, bool, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT

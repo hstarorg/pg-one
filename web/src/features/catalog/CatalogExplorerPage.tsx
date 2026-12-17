@@ -102,6 +102,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
     if (!autoExpandedInitial && allDatabases.length > 0) {
       const targetId =
         databaseId ??
+        allDatabases.find((d) => d.name === server.maintenanceDatabase && d.connectable)?.id ??
         allDatabases.find((d) => !d.isTemplate && d.connectable)?.id ??
         allDatabases.find((d) => d.connectable)?.id;
       if (targetId) {
@@ -109,7 +110,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
       }
       setAutoExpandedInitial(true);
     }
-  }, [autoExpandedInitial, allDatabases, databaseId]);
+  }, [autoExpandedInitial, allDatabases, databaseId, server.maintenanceDatabase]);
 
   useEffect(() => {
     if (activeDb?.connectable) {
@@ -117,11 +118,13 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
     }
   }, [activeDb]);
 
-  // 2. Load Schemas & Relations for all connectable visible databases (so tree + cluster cards show real counts & objects)
+  // Load objects for expanded databases and the selected database inspector.
   const query = treeFilter.trim().toLowerCase();
   const connectableDbs = useMemo(
-    () => visibleDatabases.filter((db) => db.connectable),
-    [visibleDatabases],
+    () => allDatabases.filter((db) => db.connectable && (
+      db.id === activeDb?.id || (expandedDbs[db.id] && (showTemplates || !db.isTemplate))
+    )),
+    [allDatabases, activeDb?.id, expandedDbs, showTemplates],
   );
 
   const schemaQueries = useQueries({
@@ -143,7 +146,8 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
   const schemasByDb = useMemo(() => {
     const map: Record<string, CatalogSchema[]> = {};
     connectableDbs.forEach((db, idx) => {
-      map[db.id] = schemaQueries[idx]?.data ?? [];
+      const schemas = schemaQueries[idx]?.data;
+      if (schemas) map[db.id] = schemas;
     });
     return map;
   }, [connectableDbs, schemaQueries]);
@@ -151,7 +155,8 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
   const relationsByDb = useMemo(() => {
     const map: Record<string, CatalogRelationSummary[]> = {};
     connectableDbs.forEach((db, idx) => {
-      map[db.id] = relationQueries[idx]?.data ?? [];
+      const relations = relationQueries[idx]?.data;
+      if (relations) map[db.id] = relations;
     });
     return map;
   }, [connectableDbs, relationQueries]);
@@ -257,17 +262,8 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
   }
 
   function expandAll() {
-    const nextDbs: Record<string, boolean> = {};
-    const nextSchemas: Record<string, boolean> = {};
-    for (const db of connectableDbs) {
-      nextDbs[db.id] = true;
-      for (const s of schemasByDb[db.id] ?? []) {
-        if (!showSystemSchemas && s.isSystem) continue;
-        nextSchemas[`${db.id}:${s.name}`] = true;
-      }
-    }
-    setExpandedDbs(nextDbs);
-    setExpandedSchemas(nextSchemas);
+    setExpandedDbs(Object.fromEntries(visibleDatabases.filter((db) => db.connectable).map((db) => [db.id, true])));
+    setExpandedSchemas({});
   }
 
   function collapseAll() {
@@ -555,7 +551,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
               <span className="text-xs font-semibold text-muted-foreground">Object Explorer</span>
               <div className="flex items-center gap-1.5 text-[11px]">
                 <button type="button" onClick={expandAll} className="text-primary hover:underline">
-                  Expand
+                  Expand all
                 </button>
                 <span className="text-muted-foreground">·</span>
                 <button type="button" onClick={collapseAll} className="text-primary hover:underline">
@@ -567,9 +563,9 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
             <Input
               value={treeFilter}
               onChange={(e) => setTreeFilter(e.target.value)}
-              placeholder="Search db, schema, table, view…"
+              placeholder="Search databases and expanded objects…"
               className="h-8 bg-[#fcfcfa] font-mono text-xs"
-              aria-label="Search cluster objects"
+              aria-label="Search databases and expanded objects"
             />
 
             <div className="mt-2.5 flex flex-wrap items-center gap-x-3.5 gap-y-1.5">
@@ -620,7 +616,10 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
 
                 if (!dbMatchesQuery) return null;
 
-                const isDbOpen = query ? true : Boolean(expandedDbs[db.id]);
+                const isDbOpen = Boolean(expandedDbs[db.id] || (query && db.id === activeDb?.id));
+                const dbIndex = connectableDbs.findIndex((candidate) => candidate.id === db.id);
+                const schemaQuery = schemaQueries[dbIndex];
+                const relationQuery = relationQueries[dbIndex];
                 const isDbSelected = activeDb?.id === db.id && !relationOid;
 
                 return (
@@ -697,6 +696,18 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                     {/* Level 2: Schemas inside Database */}
                     {db.connectable && isDbOpen && (
                       <div className="ml-3.5 border-l border-border pl-2 pt-0.5">
+                        {(schemaQuery?.isPending || relationQuery?.isPending) && (
+                          <p role="status" className="px-2 py-1 text-muted-foreground">Loading database objects…</p>
+                        )}
+                        {(schemaQuery?.isError || relationQuery?.isError) && (
+                          <button type="button" className="px-2 py-1 text-destructive hover:underline"
+                            onClick={() => {
+                              void schemaQuery?.refetch();
+                              void relationQuery?.refetch();
+                            }}>
+                            Retry loading database objects
+                          </button>
+                        )}
                         {dbSchemas.map((schema) => {
                           const schemaRels = (query ? matchingRelsInDb : allDbRels).filter(
                             (r) => r.schema === schema.name,
@@ -1538,34 +1549,15 @@ function ClusterCatalogPanel({
   onNewDatabase: () => void;
   onNewSchema: (db: CatalogDatabase) => void;
 }) {
-  const connectableDbs = databases.filter((d) => d.connectable);
-  const totalSchemas = connectableDbs.reduce(
-    (acc, db) => acc + (schemasByDb[db.id] ?? []).filter((s) => !s.isSystem).length,
-    0,
-  );
-  const userRelations = relations.filter(
-    (r) => r.schema !== "pg_catalog" && r.schema !== "information_schema",
-  );
-  const totalTables = userRelations.filter((r) => r.kind === "table").length;
-  const totalViews = userRelations.filter((r) => r.kind === "view").length;
-
   return (
     <div className="grid gap-5">
-      {/* Summary Strip */}
-      <div className="grid gap-3 sm:grid-cols-4">
-        <MetricCard label="Databases" value={String(connectableDbs.length)} sub="Connectable in cluster" />
-        <MetricCard label="User schemas" value={String(totalSchemas)} sub="Across active databases" />
-        <MetricCard label="Tables" value={String(totalTables)} sub="Browsable structures & rows" />
-        <MetricCard label="Views" value={String(totalViews)} sub="Read-only query definitions" />
-      </div>
-
       {/* Database Cards with Quick Schema & Object Chips */}
       <div className="rounded-lg border border-border bg-card">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-5 py-4">
           <div>
             <h1 className="text-lg font-bold">Databases on {serverName}</h1>
             <p className="text-xs text-muted-foreground">
-              Expand any database in the left object tree or pick an object below to inspect structure and data.
+              Expand a database in the object tree to load its schemas, tables, and views.
             </p>
           </div>
           <Button type="button" size="sm" onClick={onNewDatabase}>
@@ -1604,8 +1596,8 @@ function ClusterCatalogPanel({
                       {!db.connectable && <Badge variant="warn">Restricted</Badge>}
                     </div>
                     <p className="mt-1 text-xs text-muted-foreground">
-                      Owner: <span className="font-mono text-foreground">{db.owner}</span> · {userSchemas.length} user
-                      schemas · {dbRels.length} tables/views
+                      Owner: <span className="font-mono text-foreground">{db.owner}</span>
+                      {schemasByDb[db.id] && ` · ${userSchemas.length} user schemas`}
                       {db.restrictedReason ? ` · ${db.restrictedReason}` : ""}
                     </p>
                   </div>
@@ -1644,16 +1636,6 @@ function ClusterCatalogPanel({
           })}
         </ul>
       </div>
-    </div>
-  );
-}
-
-function MetricCard({ label, value, sub }: { label: string; value: string; sub: string }) {
-  return (
-    <div className="rounded-lg border border-border bg-card px-4 py-3.5">
-      <span className="text-xs font-semibold text-muted-foreground">{label}</span>
-      <p className="mt-1 font-mono text-2xl font-bold">{value}</p>
-      <p className="mt-0.5 text-[11px] text-muted-foreground">{sub}</p>
     </div>
   );
 }

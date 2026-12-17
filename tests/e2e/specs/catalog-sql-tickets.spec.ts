@@ -116,3 +116,28 @@ test("keeps a SQL tab and its ticket on the original server after switching", as
   await expect(page).toHaveURL(appURL + "/servers/" + workspace.serverId + "/tickets/new");
   await expect(page.getByLabel("Change SQL")).toHaveValue(query);
 });
+
+test("loads catalog objects only when a database is expanded or opened", async ({ page, appURL, workspace }) => {
+  const base = appURL + "/api/v1/servers/" + workspace.serverId + "/databases";
+  const name = "collapsed_" + uniqueSuffix();
+  const response = await page.request.post(base, { headers: { Origin: appURL }, data: { name } });
+  expect(response.status(), await response.text()).toBe(201);
+  const { id } = (await response.json()) as { id: string };
+
+  const requests: string[] = [];
+  page.on("request", (request) => requests.push(request.url()));
+  const openRelations = page.waitForResponse((res) =>
+    res.url().startsWith(base + "/") && res.url().endsWith("/relations"),
+  );
+  await page.goto(appURL + "/servers/" + workspace.serverId + "/databases");
+  expect((await openRelations).ok()).toBe(true);
+  const expand = page.getByRole("button", { name: "Expand database " + name });
+  await expect(expand).toBeVisible();
+  expect(requests.some((url) => url.startsWith(base + "/" + id + "/"))).toBe(false);
+
+  const loadSchemas = page.waitForResponse(base + "/" + id + "/schemas");
+  const loadRelations = page.waitForResponse(base + "/" + id + "/relations");
+  await expand.click();
+  expect((await loadSchemas).ok()).toBe(true);
+  expect((await loadRelations).ok()).toBe(true);
+});

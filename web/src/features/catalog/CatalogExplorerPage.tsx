@@ -377,13 +377,15 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
 
   function openRelationInSqlWorkbench(db: CatalogDatabase, rel: CatalogRelationDetail) {
     const sqlText = buildGeneratedSelect(rel);
-    setSqlDraft({ databaseId: db.id, sqlText });
+    setSqlDraft({ serverId: server.id, databaseId: db.id, databaseName: db.name, sqlText });
     navigate(`${base}/sql`);
   }
 
   function openDatabaseInSqlWorkbench(db: CatalogDatabase) {
     setSqlDraft({
+      serverId: server.id,
       databaseId: db.id,
+      databaseName: db.name,
       sqlText: `-- Connected to ${server.name} / ${db.name}\nSELECT table_schema, table_name\n  FROM information_schema.tables\n WHERE table_schema NOT IN ('pg_catalog', 'information_schema')\n ORDER BY 1, 2;`,
     });
     navigate(`${base}/sql`);

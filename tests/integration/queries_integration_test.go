@@ -59,6 +59,42 @@ func TestSqlWorkbenchQueriesCancelAndHistoryIntegration(t *testing.T) {
 
 	queriesPath := fmt.Sprintf("/api/v1/servers/%s/databases/%s/queries", srv.ID, maintDBID)
 
+	t.Run("same-name database replacement requires reselection", func(t *testing.T) {
+		dbName := fmt.Sprintf("workbench_target_%d", time.Now().UnixNano())
+		recreateDatabaseDirect(t, pg, dbName)
+		t.Cleanup(func() { dropDatabaseDirect(t, pg, dbName) })
+		listPath := "/api/v1/servers/" + srv.ID + "/databases"
+		listResp, listBody := ts.RequestJSON(http.MethodGet, listPath, nil, cookie)
+		var databases biz.DatabaseListResult
+		if listResp.StatusCode != http.StatusOK || json.Unmarshal(listBody, &databases) != nil {
+			t.Fatalf("list databases: %d %s", listResp.StatusCode, listBody)
+		}
+		var targetID string
+		for _, db := range databases.Databases {
+			if db.Name == dbName {
+				targetID = db.ID
+				break
+			}
+		}
+		if targetID == "" {
+			t.Fatalf("database %q is missing from catalog", dbName)
+		}
+
+		dropDatabaseDirect(t, pg, dbName)
+		recreateDatabaseDirect(t, pg, dbName)
+
+		// Run before refreshing the catalog so the old ID is still active in SQLite.
+		queryPath := fmt.Sprintf("%s/%s/queries", listPath, targetID)
+		queryResp, queryBody := ts.RequestJSON(http.MethodPost, queryPath, map[string]any{
+			"sql": "SELECT current_database()",
+		}, cookie)
+		var result biz.QueryResponse
+		if queryResp.StatusCode != http.StatusOK || json.Unmarshal(queryBody, &result) != nil ||
+			result.Status != "failed" || result.Error == nil || result.Error.Code != "target_changed" {
+			t.Fatalf("expected the stale target to be rejected: %d %s", queryResp.StatusCode, queryBody)
+		}
+	})
+
 	// Without dedicated query role configured, valid SELECT runs seamlessly via AdminConn inside a strict READ ONLY transaction!
 	resp, body = ts.RequestJSON(http.MethodPost, queriesPath, map[string]any{
 		"queryId": "qry_admin_readonly_fallback",

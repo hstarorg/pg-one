@@ -368,7 +368,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
     }
   }, [ticketSeed, setTicketSeed]);
 
-  const targetDb = userDbs.find((d) => d.id === targetDbId) ?? userDbs[0];
+  const targetDb = userDbs.find((d) => d.id === targetDbId);
 
   // Live cluster roles & target DB schemas for Execution Role picker and schema-owner smart recommendation
   const rolesQuery = useQuery({

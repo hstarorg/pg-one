@@ -21,7 +21,7 @@ var (
 )
 
 type PostgresQueryRunner interface {
-	ExecuteReadOnly(ctx context.Context, ep postgres.Endpoint, cleanedSQL string) (postgres.QueryExecutionResult, *postgres.QueryErrorDetail, error)
+	ExecuteReadOnly(ctx context.Context, ep postgres.Endpoint, expectedDatabaseOID int64, cleanedSQL string) (postgres.QueryExecutionResult, *postgres.QueryErrorDetail, error)
 }
 
 type RunQueryRequest struct {
@@ -246,7 +246,7 @@ func (q *Queries) Execute(
 	}()
 
 	// 4. Execute inside PostgreSQL READ ONLY transaction
-	execRes, errDetail, execErr := q.runner.ExecuteReadOnly(runCtx, ep, guardRes.CleanedSQL)
+	execRes, errDetail, execErr := q.runner.ExecuteReadOnly(runCtx, ep, dbRef.PostgresOID, guardRes.CleanedSQL)
 	finishedAt := time.Now().UTC()
 	durationMs := max(1, finishedAt.Sub(startedAt).Milliseconds())
 

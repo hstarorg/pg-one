@@ -8,6 +8,7 @@ import { useSession, useUpdateSession } from "../features/auth/session";
 import { NewServerPage } from "../features/servers/NewServerPage";
 import { ServerHomePage } from "../features/servers/ServerHomePage";
 import { ServersPage } from "../features/servers/ServersPage";
+import { WorkspaceDraftProvider } from "../features/workspace/draftContext";
 import { serverPath, useServers, type ManagedServer } from "../features/servers/api";
 import { APIError, errorMessage } from "../shared/api/client";
 import { Panel } from "../shared/ui/Panel";
@@ -139,7 +140,7 @@ export function AppRouter() {
             element={home === "/login" ? <AuthPage mode="login" /> : <Navigate to={home} replace />}
           />
 
-          <Route element={current.authenticated ? <Outlet /> : <Navigate to={home} replace />}>
+          <Route element={current.authenticated ? <WorkspaceDraftProvider><Outlet /></WorkspaceDraftProvider> : <Navigate to={home} replace />}>
             <Route index element={<Navigate to={defaultSignedInHome} replace />} />
             <Route path="/account" element={<AccountPage username={current.username ?? ""} />} />
             <Route path="/servers" element={<ServersPage servers={servers} currentServerId={currentServer?.id} />} />
@@ -178,7 +179,7 @@ export function AppRouter() {
             />
             <Route
               path="/servers/:serverId/sql"
-              element={routeServer ? <SqlWorkbenchPage server={routeServer} /> : <Navigate to="/servers" replace />}
+              element={routeServer ? <SqlWorkbenchPage server={routeServer} servers={servers} /> : <Navigate to="/servers" replace />}
             />
             <Route
               path="/servers/:serverId/tickets"

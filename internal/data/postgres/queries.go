@@ -59,6 +59,7 @@ func NewQueryRunner() *QueryRunner {
 func (r *QueryRunner) ExecuteReadOnly(
 	ctx context.Context,
 	ep Endpoint,
+	expectedDatabaseOID int64,
 	cleanedSQL string,
 ) (QueryExecutionResult, *QueryErrorDetail, error) {
 	maxRows := r.MaxRows
@@ -103,6 +104,14 @@ func (r *QueryRunner) ExecuteReadOnly(
 	timeoutMs := max(100, stmtTimeout.Milliseconds())
 	if _, err := tx.Exec(execCtx, fmt.Sprintf("SET LOCAL statement_timeout = '%dms'", timeoutMs)); err != nil {
 		return QueryExecutionResult{}, extractQueryError(err), err
+	}
+	var databaseOID int64
+	if err := tx.QueryRow(execCtx, `SELECT oid::bigint FROM pg_catalog.pg_database WHERE datname = current_database()`).Scan(&databaseOID); err != nil {
+		return QueryExecutionResult{}, extractQueryError(err), err
+	}
+	if databaseOID != expectedDatabaseOID {
+		err := fmt.Errorf("database %q was replaced; select the target database again", ep.Database)
+		return QueryExecutionResult{}, &QueryErrorDetail{Code: "target_changed", Message: err.Error()}, err
 	}
 
 	// Use SimpleProtocol so user SQL without $1 placeholders executes cleanly including multi-column expressions

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
-import { errorMessage } from "@/shared/api/client";
+import { APIError, errorMessage } from "@/shared/api/client";
 import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogTitle } from "@/shared/ui/dialog";
@@ -9,148 +9,96 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Textarea } from "@/shared/ui/textarea";
 import { listDatabaseRelations, listServerDatabases } from "../catalog/api";
 import { serverPath, type ManagedServer } from "../servers/api";
-import { useWorkspaceDrafts } from "../workspace/draftContext";
+import { useWorkspaceDrafts, type SqlTab } from "../workspace/draftContext";
 import {
   cancelRunningQuery,
   listServerQueryHistory,
   runReadOnlyQuery,
-  type QueryColumn,
-  type QueryErrorDetail,
   type QuerySessionMode,
 } from "./api";
-
-interface SqlTabResult {
-  status: "succeeded" | "rejected" | "failed" | "cancelled";
-  columns?: QueryColumn[];
-  rows?: unknown[][];
-  durationMs: number;
-  truncated?: boolean;
-  truncatedReason?: "row_limit" | "byte_limit";
-  executedRole?: string;
-  error?: QueryErrorDetail;
-  rejectedSql?: string;
-}
-
-interface SqlTab {
-  id: string;
-  title: string;
-  serverId: string;
-  serverName: string;
-  databaseId: string;
-  databaseName: string;
-  sql: string;
-  result?: SqlTabResult;
-}
 
 function quoteIdent(ident: string) {
   return /^[a-z_][a-z0-9_]*$/.test(ident) ? ident : `"${ident.replace(/"/g, '""')}"`;
 }
 
-export function SqlWorkbenchPage({ server }: { server: ManagedServer }) {
+export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; servers: ManagedServer[] }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { sqlDraft, setSqlDraft, setTicketSeed } = useWorkspaceDrafts();
-  const base = serverPath(server.id);
+  const { sqlDraft, setSqlDraft, setTicketSeed, tabs, setTabs, activeTabId, setActiveTabId,
+    runningQueryInfo, setRunningQueryInfo } = useWorkspaceDrafts();
 
-  // 1. Live Databases for target selection
   const dbsQuery = useQuery({
     queryKey: ["catalog", server.id, "databases"] as const,
     queryFn: ({ signal }) => listServerDatabases(server.id, signal),
     staleTime: 10_000,
   });
-
   const userDbs = useMemo(
     () => (dbsQuery.data?.databases ?? []).filter((d) => !d.isTemplate && d.connectable),
     [dbsQuery.data?.databases],
   );
-  const defaultDb = userDbs[0];
+  const defaultDb = userDbs.find((db) => db.name === server.maintenanceDatabase) ?? userDbs[0];
 
-  const [tabs, setTabs] = useState<SqlTab[]>(() => [
-    {
-      id: "tab_1",
-      title: "Query 1",
-      serverId: server.id,
-      serverName: server.name,
-      databaseId: "",
-      databaseName: server.maintenanceDatabase || "postgres",
-      sql: "SELECT current_database(), current_user, current_setting('transaction_read_only') AS read_only, now();",
-    },
-  ]);
-  const [activeTabId, setActiveTabId] = useState("tab_1");
-  const [runningQueryInfo, setRunningQueryInfo] = useState<{
-    tabId: string;
-    serverId: string;
-    databaseId: string;
-    queryId: string;
-    abort: AbortController;
-  } | null>(null);
-  const hasDedicatedQueryRole = Boolean(server.queryConnectionEnabled && server.queryUsername);
-  // Recommended default: Admin + SET TRANSACTION READ ONLY (works across all isolated DBs/schemas without extra CONNECT/SELECT grants)
+  const initialTab = useMemo<SqlTab>(() => ({
+    id: "tab_1",
+    title: "Query 1",
+    serverId: server.id,
+    serverName: server.name,
+    databaseId: defaultDb?.id ?? "",
+    databaseName: defaultDb?.name ?? server.maintenanceDatabase,
+    sql: "SELECT current_database(), current_user, current_setting('transaction_read_only') AS read_only, now();",
+  }), [server.id, server.name, server.maintenanceDatabase, defaultDb]);
+
+  useEffect(() => {
+    if (dbsQuery.isPending) return;
+    setTabs((current) => current.length ? current : [initialTab]);
+  }, [dbsQuery.isPending, initialTab, setTabs]);
+
   const [sessionMode, setSessionMode] = useState<QuerySessionMode>("admin_ro");
-  const effectiveSessionMode: QuerySessionMode =
-    sessionMode === "query_role" && hasDedicatedQueryRole ? "query_role" : "admin_ro";
-
   const [historyDbFilter, setHistoryDbFilter] = useState<string>("__all__");
   const [expandedCell, setExpandedCell] = useState<{ title: string; content: string } | null>(null);
   const [copiedNotice, setCopiedNotice] = useState("");
-
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
   const consumedDraftRef = useRef<object | null>(null);
 
-  const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0]!;
-  const resolvedDatabase =
-    userDbs.find((d) => d.id === activeTab.databaseId) ??
-    userDbs.find((d) => d.name === activeTab.databaseName) ??
-    defaultDb;
-  const effectiveDatabaseId = activeTab.databaseId || resolvedDatabase?.id || "";
+  const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0] ?? initialTab;
+  const targetServer = servers.find((item) => item.id === activeTab.serverId);
+  const targetDatabasesQuery = useQuery({
+    queryKey: ["catalog", activeTab.serverId, "databases"] as const,
+    queryFn: ({ signal }) => listServerDatabases(activeTab.serverId, signal),
+    enabled: Boolean(targetServer),
+    staleTime: 10_000,
+  });
+  const targetDatabases = (targetDatabasesQuery.data?.databases ?? []).filter((db) => !db.isTemplate && db.connectable);
+  const resolvedDatabase = targetDatabases.find((db) => db.id === activeTab.databaseId);
+  const effectiveDatabaseId = activeTab.databaseId;
   const effectiveDatabaseName = resolvedDatabase?.name ?? activeTab.databaseName;
+  const targetAvailable = Boolean(targetServer && resolvedDatabase && !targetDatabasesQuery.isError);
+  const hasDedicatedQueryRole = Boolean(targetServer?.queryConnectionEnabled && targetServer.queryUsername);
+  const effectiveSessionMode = hasDedicatedQueryRole ? sessionMode : "admin_ro";
 
-  // Populate initial tab's databaseId once live databases finish loading
   useEffect(() => {
-    if (!defaultDb) return;
-    setTabs((prev) => {
-      let changed = false;
-      const next = prev.map((tab) => {
-        if (tab.serverId === server.id && (!tab.databaseId || !userDbs.some((d) => d.id === tab.databaseId))) {
-          const byMaint = userDbs.find((d) => d.name === tab.databaseName) ?? defaultDb;
-          changed = true;
-          return { ...tab, databaseId: byMaint.id, databaseName: byMaint.name };
-        }
-        return tab;
-      });
-      return changed ? next : prev;
-    });
-  }, [defaultDb, server.id, userDbs]);
-
-  // Consume incoming draft from "Open in SQL workbench"
-  useEffect(() => {
-    if (!sqlDraft || consumedDraftRef.current === sqlDraft) return;
-    if (dbsQuery.isLoading) return; // wait so databaseId resolves accurately
-
+    if (!sqlDraft || sqlDraft.serverId !== server.id || consumedDraftRef.current === sqlDraft) return;
     consumedDraftRef.current = sqlDraft;
-    const targetDb = userDbs.find((d) => d.id === sqlDraft.databaseId) ?? defaultDb;
     const newId = makeClientId("tab");
-    setTabs((prev) => [
-      ...prev,
-      {
-        id: newId,
-        title: `Preview · ${targetDb?.name ?? server.maintenanceDatabase}`,
-        serverId: server.id,
-        serverName: server.name,
-        databaseId: targetDb?.id ?? sqlDraft.databaseId ?? "",
-        databaseName: targetDb?.name ?? server.maintenanceDatabase,
-        sql: sqlDraft.sqlText,
-      },
-    ]);
+    const tab: SqlTab = {
+      id: newId,
+      title: "Preview · " + sqlDraft.databaseName,
+      serverId: sqlDraft.serverId,
+      serverName: server.name,
+      databaseId: sqlDraft.databaseId,
+      databaseName: sqlDraft.databaseName,
+      sql: sqlDraft.sqlText,
+    };
+    setTabs((current) => [...current, tab]);
     setActiveTabId(newId);
     setSqlDraft(null);
-  }, [sqlDraft, setSqlDraft, server.id, server.name, server.maintenanceDatabase, userDbs, defaultDb, dbsQuery.isLoading]);
+  }, [sqlDraft, setSqlDraft, setTabs, setActiveTabId, server.id, server.name]);
 
   // 2. Live Relations in active tab's target database for Schema Quick Reference
   const relationsQuery = useQuery({
     queryKey: ["catalog", activeTab.serverId, "db", effectiveDatabaseId, "relations"] as const,
     queryFn: ({ signal }) => listDatabaseRelations(activeTab.serverId, effectiveDatabaseId, signal),
-    enabled: Boolean(effectiveDatabaseId),
+    enabled: targetAvailable,
     staleTime: 10_000,
   });
 
@@ -234,7 +182,8 @@ export function SqlWorkbenchPage({ server }: { server: ManagedServer }) {
     const sqlToRun = getSelectedOrFullSql();
     const tabId = activeTab.id;
     const targetServerId = activeTab.serverId;
-    let targetDbId = effectiveDatabaseId;
+    const targetDbId = effectiveDatabaseId;
+    if (!targetAvailable || runningQueryInfo) return;
 
     if (!sqlToRun) {
       updateTabById(tabId, {
@@ -242,42 +191,6 @@ export function SqlWorkbenchPage({ server }: { server: ManagedServer }) {
           status: "failed",
           durationMs: 0,
           error: { code: "empty_query", message: "Enter a read-only SELECT query to run." },
-        },
-      });
-      return;
-    }
-
-    if (!targetDbId) {
-      try {
-        const fresh = await queryClient.fetchQuery({
-          queryKey: ["catalog", targetServerId, "databases"] as const,
-          queryFn: ({ signal }) => listServerDatabases(targetServerId, signal),
-        });
-        const candidate =
-          fresh.databases.find((d) => d.name === activeTab.databaseName && d.connectable) ??
-          fresh.databases.find((d) => !d.isTemplate && d.connectable);
-        if (candidate) {
-          targetDbId = candidate.id;
-          updateTabById(tabId, { databaseId: candidate.id, databaseName: candidate.name });
-        }
-      } catch (cause) {
-        updateTabById(tabId, {
-          result: {
-            status: "failed",
-            durationMs: 0,
-            error: { code: "database_load_failed", message: errorMessage(cause) },
-          },
-        });
-        return;
-      }
-    }
-
-    if (!targetDbId) {
-      updateTabById(tabId, {
-        result: {
-          status: "failed",
-          durationMs: 0,
-          error: { code: "no_database", message: "No connectable PostgreSQL database is selected." },
         },
       });
       return;
@@ -296,6 +209,9 @@ export function SqlWorkbenchPage({ server }: { server: ManagedServer }) {
         abort.signal,
       );
 
+      if (res.error?.code === "target_changed" || res.error?.code === "3D000") {
+        void queryClient.invalidateQueries({ queryKey: ["catalog", targetServerId, "databases"] });
+      }
       updateTabById(tabId, {
         result: {
           status: res.status,
@@ -310,6 +226,9 @@ export function SqlWorkbenchPage({ server }: { server: ManagedServer }) {
         },
       });
     } catch (cause) {
+      if (cause instanceof APIError && cause.status === 404) {
+        void queryClient.invalidateQueries({ queryKey: ["catalog", targetServerId, "databases"] });
+      }
       if (abort.signal.aborted) {
         updateTabById(tabId, {
           result: {
@@ -354,6 +273,7 @@ export function SqlWorkbenchPage({ server }: { server: ManagedServer }) {
   }
 
   function convertToTicket(sqlText: string) {
+    if (!targetAvailable) return;
     const upper = sqlText.trim().toUpperCase();
     const isDdl = /^(CREATE|ALTER|DROP|TRUNCATE|COMMENT|RENAME|REINDEX)\b/.test(upper);
     setTicketSeed({
@@ -362,7 +282,7 @@ export function SqlWorkbenchPage({ server }: { server: ManagedServer }) {
       title: `${isDdl ? "Schema change" : "Data update"} on ${effectiveDatabaseName}`,
       sqlText,
     });
-    navigate(`${base}/tickets/new`);
+    navigate(`${serverPath(activeTab.serverId)}/tickets/new`);
   }
 
   function copyCellText(raw: unknown) {
@@ -406,24 +326,24 @@ export function SqlWorkbenchPage({ server }: { server: ManagedServer }) {
                 <SelectValue>
                   {(v: QuerySessionMode | null) =>
                     v === "query_role"
-                      ? `${server.queryUsername} · Dedicated query role`
-                      : `${server.adminUsername} · READ ONLY tx (Recommended)`
+                      ? `${targetServer?.queryUsername} · Dedicated query role`
+                      : `${targetServer?.adminUsername} · READ ONLY tx (Recommended)`
                   }
                 </SelectValue>
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="admin_ro">
-                  <span className="font-mono font-semibold">{server.adminUsername}</span>
+                  <span className="font-mono font-semibold">{targetServer?.adminUsername}</span>
                   <span className="ml-2 text-xs text-muted-foreground">READ ONLY tx (Recommended)</span>
                 </SelectItem>
                 <SelectItem value="query_role">
-                  <span className="font-mono font-semibold">{server.queryUsername}</span>
+                  <span className="font-mono font-semibold">{targetServer?.queryUsername}</span>
                   <span className="ml-2 text-xs text-muted-foreground">Dedicated query role</span>
                 </SelectItem>
               </SelectContent>
             </Select>
           ) : (
-            <Badge variant="ok">{server.adminUsername} · READ ONLY tx</Badge>
+            <Badge variant="ok">{targetServer?.adminUsername} · READ ONLY tx</Badge>
           )}
         </div>
       </div>
@@ -474,19 +394,20 @@ export function SqlWorkbenchPage({ server }: { server: ManagedServer }) {
             <div className="flex items-center gap-2 text-xs">
               <span className="text-muted-foreground">Target:</span>
               <Badge variant="mono">{activeTab.serverName}</Badge>
-              {activeTab.serverId === server.id && userDbs.length > 0 ? (
+              {targetDatabases.length > 0 ? (
                 <Select
-                  value={effectiveDatabaseId}
+                  value={resolvedDatabase?.id ?? null}
+                  disabled={isRunningActiveTab}
                   onValueChange={(val) => {
-                    const found = userDbs.find((d) => d.id === val);
-                    if (found) updateActiveTab({ databaseId: found.id, databaseName: found.name });
+                    const found = targetDatabases.find((d) => d.id === val);
+                    if (found) updateActiveTab({ databaseId: found.id, databaseName: found.name, result: undefined });
                   }}
                 >
                   <SelectTrigger className="h-7 w-40 bg-card font-mono text-xs" aria-label="Target database">
-                    <SelectValue>{() => effectiveDatabaseName}</SelectValue>
+                    <SelectValue>{() => resolvedDatabase?.name ?? "Select database"}</SelectValue>
                   </SelectTrigger>
                   <SelectContent>
-                    {userDbs.map((d) => (
+                    {targetDatabases.map((d) => (
                       <SelectItem key={d.id} value={d.id}>
                         <span className="font-mono">{d.name}</span>
                       </SelectItem>
@@ -501,6 +422,19 @@ export function SqlWorkbenchPage({ server }: { server: ManagedServer }) {
 
           {/* SQL Editor */}
           <div className="p-4">
+            {!targetAvailable && (!targetServer || !targetDatabasesQuery.isPending) && (
+              <p role="alert" className="mb-3 text-xs text-destructive">
+                {targetDatabasesQuery.isError
+                  ? "Could not verify the target database. Refresh the database list to continue."
+                  : `Database ${activeTab.serverName} / ${activeTab.databaseName} is unavailable. Select a database to continue.`}
+              </p>
+            )}
+            {targetDatabasesQuery.isError && (
+              <Button type="button" variant="outline" size="xs" className="mb-3"
+                onClick={() => void targetDatabasesQuery.refetch()}>
+                Refresh databases
+              </Button>
+            )}
             <Textarea
               ref={editorRef}
               value={activeTab.sql}
@@ -517,7 +451,7 @@ export function SqlWorkbenchPage({ server }: { server: ManagedServer }) {
                 <Button
                   type="button"
                   onClick={() => void executeQuery()}
-                  disabled={isAnyRunning}
+                  disabled={isAnyRunning || !targetAvailable}
                   className="min-h-9 px-4"
                 >
                   {isRunningActiveTab ? "Running SELECT…" : "Run read-only query"}
@@ -537,6 +471,7 @@ export function SqlWorkbenchPage({ server }: { server: ManagedServer }) {
                   variant="outline"
                   className="min-h-9"
                   onClick={() => convertToTicket(activeTab.sql)}
+                  disabled={!targetAvailable}
                 >
                   Send to DDL/DML ticket
                 </Button>
@@ -563,6 +498,7 @@ export function SqlWorkbenchPage({ server }: { server: ManagedServer }) {
                     type="button"
                     size="xs"
                     onClick={() => convertToTicket(activeTab.result?.rejectedSql ?? activeTab.sql)}
+                    disabled={!targetAvailable}
                   >
                     Carry into new Ticket
                   </Button>
@@ -766,11 +702,17 @@ export function SqlWorkbenchPage({ server }: { server: ManagedServer }) {
                     <button
                       type="button"
                       onClick={() => {
-                        const matchedDb = userDbs.find((d) => d.id === item.databaseId);
-                        updateActiveTab({
+                        const id = makeClientId("tab");
+                        setTabs((current) => [...current, {
+                          id,
+                          title: "History · " + item.databaseName,
+                          serverId: server.id,
+                          serverName: server.name,
+                          databaseId: item.databaseId,
+                          databaseName: item.databaseName,
                           sql: item.sqlText,
-                          ...(matchedDb ? { databaseId: matchedDb.id, databaseName: matchedDb.name } : {}),
-                        });
+                        }]);
+                        setActiveTabId(id);
                       }}
                       className="mt-1 text-[11px] font-semibold text-primary hover:underline"
                     >

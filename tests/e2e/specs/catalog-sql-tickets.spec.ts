@@ -64,3 +64,49 @@ test("create database and schema, preview rows, run read-only SQL workbench, and
   await expect(page).toHaveURL(/\/tickets$/);
   await expect(page.getByText("Catalog UI").first()).toBeVisible();
 });
+
+test("keeps a SQL tab and its ticket on the original server after switching", async ({
+  page,
+  appURL,
+  workspace,
+}) => {
+  const { pg } = workspace;
+  const response = await page.request.post(appURL + "/api/v1/servers", {
+    headers: { Origin: appURL },
+    data: {
+      name: "Second PGOne server",
+      host: pg.host,
+      port: pg.port,
+      maintenanceDatabase: pg.database,
+      tlsMode: "disable",
+      adminUsername: pg.adminUsername,
+      adminPassword: pg.adminPassword,
+      queryConnectionEnabled: false,
+    },
+  });
+  expect(response.status(), await response.text()).toBe(201);
+  const { id: secondServerId } = (await response.json()) as { id: string };
+
+  await page.goto(appURL + "/servers/" + workspace.serverId + "/sql");
+  const run = page.getByRole("button", { name: "Run read-only query" });
+  const query = "SELECT 'first server tab' AS marker";
+  await expect(run).toBeEnabled();
+  await page.getByLabel("SQL query editor").fill(query);
+
+  await page.getByRole("link", { name: /Switch server/ }).click();
+  await page.getByRole("link", { name: /Second PGOne server/ }).click();
+  await page.getByRole("link", { name: "SQL Workbench" }).click();
+  expect(page.url()).toBe(appURL + "/servers/" + secondServerId + "/sql");
+  await expect(page.getByLabel("SQL query editor")).toHaveValue(query);
+
+  const firstServerQuery = page.waitForResponse((res) =>
+    res.request().method() === "POST" &&
+    res.url().includes("/api/v1/servers/" + workspace.serverId + "/databases/") &&
+    res.url().endsWith("/queries"),
+  );
+  await run.click();
+  expect((await firstServerQuery).ok()).toBe(true);
+  await page.getByRole("button", { name: "Send to DDL/DML ticket" }).click();
+  await expect(page).toHaveURL(appURL + "/servers/" + workspace.serverId + "/tickets/new");
+  await expect(page.getByLabel("Change SQL")).toHaveValue(query);
+});

@@ -35,23 +35,25 @@ func runAgentCommand(ctx context.Context, args []string) error {
 	pollWait := fs.Int("poll-wait", 20, "Long-poll wait duration in seconds (1..25)")
 	heartbeatSec := fs.Int("heartbeat-sec", 15, "Lease heartbeat interval in seconds")
 	once := fs.Bool("once", false, "Run a single claim/execute cycle and exit")
+	restoreDrills := fs.Bool("allow-restore-drills", false, "Allow restoring into temporary isolated instances in the agent work directory")
 
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
 	agent, err := pgbackrest.NewAgent(pgbackrest.AgentConfig{
-		ServerURL:         *serverURL,
-		Token:             *token,
-		WorkDir:           *workDir,
-		PGDataPath:        *pgData,
-		PGPort:            *pgPort,
-		PGUser:            *pgUser,
-		PGSocket:          *pgSocket,
-		BinaryPath:        *pgbackrestBin,
-		ControldataBinary: *controldataBin,
-		PollWaitSeconds:   *pollWait,
-		HeartbeatInterval: time.Duration(*heartbeatSec) * time.Second,
+		ServerURL:          *serverURL,
+		Token:              *token,
+		WorkDir:            *workDir,
+		PGDataPath:         *pgData,
+		PGPort:             *pgPort,
+		PGUser:             *pgUser,
+		PGSocket:           *pgSocket,
+		BinaryPath:         *pgbackrestBin,
+		ControldataBinary:  *controldataBin,
+		PollWaitSeconds:    *pollWait,
+		HeartbeatInterval:  time.Duration(*heartbeatSec) * time.Second,
+		AllowRestoreDrills: *restoreDrills,
 	})
 	if err != nil {
 		return err

@@ -18,13 +18,13 @@ import (
 )
 
 var (
-	ErrAgentUnauthorized        = errors.New("backup agent token invalid")
-	ErrBackupRepoNotConfigured  = errors.New("backup repository is not configured")
-	ErrBackupRepoNotReady       = errors.New("backup repository must pass verification before running backups")
-	ErrFullBackupRequiredFirst  = errors.New("run a Full backup before triggering a Differential backup")
-	ErrBackupNeedsReconcile     = errors.New("previous backup outcome awaits reconciliation; reconcile or sync info before starting a new backup")
-	ErrBackupSetNotFound        = errors.New("backup set not found")
-	ErrBackupLeaseConflict      = errors.New("backup job lease is no longer active")
+	ErrAgentUnauthorized       = errors.New("backup agent token invalid")
+	ErrBackupRepoNotConfigured = errors.New("backup repository is not configured")
+	ErrBackupRepoNotReady      = errors.New("backup repository must pass verification before running backups")
+	ErrFullBackupRequiredFirst = errors.New("run a Full backup before triggering a Differential backup")
+	ErrBackupNeedsReconcile    = errors.New("previous backup outcome awaits reconciliation; reconcile or sync info before starting a new backup")
+	ErrBackupSetNotFound       = errors.New("backup set not found")
+	ErrBackupLeaseConflict     = errors.New("backup job lease is no longer active")
 )
 
 const (
@@ -146,43 +146,44 @@ type BackupSetDTO struct {
 }
 
 type RestoreGuideDTO struct {
-	BackupLabel      string   `json:"backupLabel"`
-	Stanza           string   `json:"stanza"`
-	RepositorySummary string  `json:"repositorySummary"`
-	PGCompatibility  string   `json:"pgCompatibility"`
-	Steps            []string `json:"steps"`
-	CommandSnippet   string   `json:"commandSnippet"`
+	BackupLabel       string   `json:"backupLabel"`
+	Stanza            string   `json:"stanza"`
+	RepositorySummary string   `json:"repositorySummary"`
+	PGCompatibility   string   `json:"pgCompatibility"`
+	Steps             []string `json:"steps"`
+	CommandSnippet    string   `json:"commandSnippet"`
 }
 
 type TriggerBackupRunRequest struct {
-	Action     string `json:"action"`               // "backup" (default) | "sync_info"
-	BackupType string `json:"backupType,omitempty"` // "full" | "diff"
+	Action      string `json:"action"`               // "backup" (default) | "sync_info"
+	BackupType  string `json:"backupType,omitempty"` // "full" | "diff"
+	BackupSetID string `json:"backupSetId,omitempty"`
 }
 
 type BackupRunDTO struct {
-	ID                 string  `json:"id"`
-	JobID              string  `json:"jobId"`
-	ServerID           string  `json:"serverId"`
-	RepositoryID       string  `json:"repositoryId"`
-	Source             string  `json:"source"`
-	Action             string  `json:"action"`
-	RequestedType      string  `json:"requestedType,omitempty"`
-	ActualType         string  `json:"actualType,omitempty"`
-	BackupSetID        string  `json:"backupSetId,omitempty"`
-	BackupSetLabel     string  `json:"backupSetLabel,omitempty"`
-	Status             string  `json:"status"`
-	LogExcerpt         string  `json:"logExcerpt,omitempty"`
-	SkipReason         string  `json:"skipReason,omitempty"`
-	ErrorCode          string  `json:"errorCode,omitempty"`
-	ErrorMessage       string  `json:"errorMessage,omitempty"`
-	ScheduledFor       string  `json:"scheduledFor,omitempty"`
-	ClaimedAt          string  `json:"claimedAt,omitempty"`
-	FinishedAt         string  `json:"finishedAt,omitempty"`
-	DurationMs         *int64  `json:"durationMs,omitempty"`
-	ReconciledBy       string  `json:"reconciledBy,omitempty"`
-	ReconciledAt       string  `json:"reconciledAt,omitempty"`
-	ReconciliationNote string  `json:"reconciliationNote,omitempty"`
-	CreatedAt          string  `json:"createdAt"`
+	ID                 string `json:"id"`
+	JobID              string `json:"jobId"`
+	ServerID           string `json:"serverId"`
+	RepositoryID       string `json:"repositoryId"`
+	Source             string `json:"source"`
+	Action             string `json:"action"`
+	RequestedType      string `json:"requestedType,omitempty"`
+	ActualType         string `json:"actualType,omitempty"`
+	BackupSetID        string `json:"backupSetId,omitempty"`
+	BackupSetLabel     string `json:"backupSetLabel,omitempty"`
+	Status             string `json:"status"`
+	LogExcerpt         string `json:"logExcerpt,omitempty"`
+	SkipReason         string `json:"skipReason,omitempty"`
+	ErrorCode          string `json:"errorCode,omitempty"`
+	ErrorMessage       string `json:"errorMessage,omitempty"`
+	ScheduledFor       string `json:"scheduledFor,omitempty"`
+	ClaimedAt          string `json:"claimedAt,omitempty"`
+	FinishedAt         string `json:"finishedAt,omitempty"`
+	DurationMs         *int64 `json:"durationMs,omitempty"`
+	ReconciledBy       string `json:"reconciledBy,omitempty"`
+	ReconciledAt       string `json:"reconciledAt,omitempty"`
+	ReconciliationNote string `json:"reconciliationNote,omitempty"`
+	CreatedAt          string `json:"createdAt"`
 }
 
 type RecordRestoreDrillRequest struct {
@@ -219,9 +220,10 @@ type BackupTargetSnapshot struct {
 }
 
 type BackupJobPayload struct {
-	Action     string                      `json:"action"` // "verify_and_init" | "backup" | "sync_info"
-	BackupType string                      `json:"backupType,omitempty"`
-	Repository pgbackrest.RepositoryConfig `json:"repository"`
+	Action      string                      `json:"action"` // "verify_and_init" | "backup" | "sync_info"
+	BackupType  string                      `json:"backupType,omitempty"`
+	BackupLabel string                      `json:"backupLabel,omitempty"`
+	Repository  pgbackrest.RepositoryConfig `json:"repository"`
 }
 
 type AgentClaimRequest struct {
@@ -240,6 +242,7 @@ type AgentClaimedJobDTO struct {
 	LeaseExpiresAt   string                      `json:"leaseExpiresAt"`
 	Action           string                      `json:"action"`
 	BackupType       string                      `json:"backupType,omitempty"`
+	BackupLabel      string                      `json:"backupLabel,omitempty"`
 	SystemIdentifier string                      `json:"systemIdentifier,omitempty"`
 	Repository       pgbackrest.RepositoryConfig `json:"repository"`
 }
@@ -255,16 +258,16 @@ type AgentHeartbeatResponse struct {
 }
 
 type AgentCompleteRequest struct {
-	LeaseID        string                     `json:"leaseId"`
-	CommandOK      bool                       `json:"commandOk"`
-	WALArchiveOK   bool                       `json:"walArchiveOk"`
-	Cancelled      bool                       `json:"cancelled,omitempty"`
-	FailedStage    string                     `json:"failedStage,omitempty"`
-	ErrorCode      string                     `json:"errorCode,omitempty"`
-	ErrorSummary   string                     `json:"errorSummary,omitempty"`
-	LogExcerpt     string                     `json:"logExcerpt,omitempty"`
-	ProducedLabel  string                     `json:"producedLabel,omitempty"`
-	Snapshot       *pgbackrest.StanzaSnapshot `json:"snapshot,omitempty"`
+	LeaseID       string                     `json:"leaseId"`
+	CommandOK     bool                       `json:"commandOk"`
+	WALArchiveOK  bool                       `json:"walArchiveOk"`
+	Cancelled     bool                       `json:"cancelled,omitempty"`
+	FailedStage   string                     `json:"failedStage,omitempty"`
+	ErrorCode     string                     `json:"errorCode,omitempty"`
+	ErrorSummary  string                     `json:"errorSummary,omitempty"`
+	LogExcerpt    string                     `json:"logExcerpt,omitempty"`
+	ProducedLabel string                     `json:"producedLabel,omitempty"`
+	Snapshot      *pgbackrest.StanzaSnapshot `json:"snapshot,omitempty"`
 }
 
 // ============================================================================
@@ -812,11 +815,25 @@ func (b *Backups) TriggerManualRun(
 	if action == "" {
 		action = "backup"
 	}
-	if action != "backup" && action != "sync_info" {
-		return BackupRunDTO{}, &FieldError{Field: "action", Message: "Action must be 'backup' or 'sync_info'."}
+	if action != "backup" && action != "sync_info" && action != "restore_drill" {
+		return BackupRunDTO{}, &FieldError{Field: "action", Message: "Select backup, repository refresh, or restore drill."}
 	}
 
 	var backupType string
+	var backupSetID, backupLabel string
+	if action == "restore_drill" {
+		if repo.Status != "active" {
+			return BackupRunDTO{}, ErrBackupRepoNotReady
+		}
+		backupSetID = strings.TrimSpace(req.BackupSetID)
+		backupLabel, err = b.store.AvailableSetLabel(ctx, srv.ID, repo.ID, backupSetID)
+		if errors.Is(err, data.ErrBackupSetNotFound) {
+			return BackupRunDTO{}, ErrBackupSetNotFound
+		}
+		if err != nil {
+			return BackupRunDTO{}, err
+		}
+	}
 	if action == "backup" {
 		if repo.Status != "active" {
 			return BackupRunDTO{}, ErrBackupRepoNotReady
@@ -854,12 +871,13 @@ func (b *Backups) TriggerManualRun(
 	if opKey == "" {
 		opKey = fmt.Sprintf("run_%s_%s_%d", action, backupType, now.UnixNano())
 	}
-	reqHash := hashBackupRequest(srv.ID, repo.ID, action, backupType)
+	reqHash := hashBackupRequest(srv.ID, repo.ID, action, backupType+backupSetID)
 
 	payloadBytes, _ := json.Marshal(BackupJobPayload{
-		Action:     action,
-		BackupType: backupType,
-		Repository: repoCfg,
+		Action:      action,
+		BackupType:  backupType,
+		BackupLabel: backupLabel,
+		Repository:  repoCfg,
 	})
 	snapBytes, _ := json.Marshal(BackupTargetSnapshot{
 		ServerID:         srv.ID,
@@ -876,6 +894,10 @@ func (b *Backups) TriggerManualRun(
 		evtAction = "backup.sync_info_requested"
 		evtDetail = fmt.Sprintf("Queued pgBackRest repository info synchronization for stanza %q", repo.Stanza)
 	}
+	if action == "restore_drill" {
+		evtAction = "backup.restore_drill_requested"
+		evtDetail = fmt.Sprintf("Queued isolated restore drill for backup set %q", backupLabel)
+	}
 
 	runRec, _, err := b.store.EnqueueRun(
 		ctx,
@@ -885,6 +907,7 @@ func (b *Backups) TriggerManualRun(
 			Source:             "manual",
 			Action:             action,
 			RequestedType:      backupType,
+			BackupSetID:        backupSetID,
 			RepositorySnapshot: repo.ConfigJSON,
 		},
 		data.JobRecord{
@@ -1096,6 +1119,7 @@ func (b *Backups) tryClaimForAgent(ctx context.Context, serverID, owner string) 
 		LeaseExpiresAt:   expStr,
 		Action:           payload.Action,
 		BackupType:       payload.BackupType,
+		BackupLabel:      payload.BackupLabel,
 		SystemIdentifier: targetSnap.SystemIdentifier,
 		Repository:       payload.Repository,
 	}, true, nil

@@ -16,19 +16,20 @@ import (
 )
 
 type AgentConfig struct {
-	ServerURL         string
-	Token             string
-	WorkDir           string
-	PGDataPath        string
-	PGPort            int
-	PGUser            string
-	PGSocket          string
-	BinaryPath        string
-	ControldataBinary string
-	PollWaitSeconds   int
-	HeartbeatInterval time.Duration
-	HTTPClient        *http.Client
-	EnvLookup         func(string) string
+	ServerURL          string
+	Token              string
+	WorkDir            string
+	PGDataPath         string
+	PGPort             int
+	PGUser             string
+	PGSocket           string
+	BinaryPath         string
+	ControldataBinary  string
+	PollWaitSeconds    int
+	HeartbeatInterval  time.Duration
+	HTTPClient         *http.Client
+	EnvLookup          func(string) string
+	AllowRestoreDrills bool
 }
 
 type claimedJobPayload struct {
@@ -39,6 +40,7 @@ type claimedJobPayload struct {
 	LeaseExpiresAt   string           `json:"leaseExpiresAt"`
 	Action           string           `json:"action"`
 	BackupType       string           `json:"backupType"`
+	BackupLabel      string           `json:"backupLabel"`
 	SystemIdentifier string           `json:"systemIdentifier"`
 	Repository       RepositoryConfig `json:"repository"`
 }
@@ -251,6 +253,9 @@ func (a *Agent) executeAndReport(parentCtx context.Context, job claimedJobPayloa
 }
 
 func (a *Agent) runLocalCommand(ctx context.Context, job claimedJobPayload, localSysID string) map[string]any {
+	if job.Action == "restore_drill" && !a.cfg.AllowRestoreDrills {
+		return failureMap("restore_drill", "restore_drills_disabled", errors.New("Start the agent with --allow-restore-drills to run an isolated restore."), nil)
+	}
 	// 1. Verify PostgreSQL cluster system_identifier matches expected server identity when known.
 	if job.SystemIdentifier != "" {
 		if localSysID == "" {
@@ -322,6 +327,12 @@ func (a *Agent) runLocalCommand(ctx context.Context, job claimedJobPayload, loca
 	walArchiveOK := false
 
 	switch job.Action {
+	case "restore_drill":
+		if err := a.restoreDrill(ctx, confPath, job, secrets); err != nil {
+			return failureMap("restore_drill", "restore_drill_failed", err, secrets)
+		}
+		return map[string]any{"commandOk": true}
+
 	case "verify_and_init":
 		if _, verErr := a.runner.Version(ctx); verErr != nil {
 			return failureMap("binary_check", "pgbackrest_unavailable", verErr, secrets)

@@ -76,6 +76,8 @@ archive_command = 'pgbackrest --config=/var/lib/pg-one-agent/pgbackrest.conf --s
 
 4. 在隔离实例中准备同大版本的 PostgreSQL、空数据目录和仓库读权限。按备份详情的标签恢复，启动时设置 `archive_mode=off`，抽样查询应用数据，并在 Web 记录演练结果。 [pgBackRest 恢复指南](https://pgbackrest.org/user-guide.html#restore)
 
+也可为 Agent 添加 `--allow-restore-drills`，在备份详情触发自动隔离演练。Agent 主机的 PATH 需包含与源集群同大版本的 `postgres` 和 `psql`，工作目录需位于源 `PGDATA` 之外，并有容纳一份恢复副本的空间。任务用私有 Unix socket 启动恢复实例，关闭归档，访问 `postgres` 数据库确认恢复完成，然后关闭实例并清理临时文件。演练会记录这个核对结果，业务抽样可另行记录。
+
 以下验收使用临时 PostgreSQL、真实 pgBackRest 和本地 HTTPS S3 服务，分别验证磁盘和 S3 的全量、定时差异、隔离恢复及保留策略。当前已验证 PostgreSQL 17、pgBackRest 2.60.1 和 VersityGW 1.7.0。运行需要 Docker、Go、OpenSSL 和支持 SigV4 的 curl。
 
 ```sh
@@ -274,9 +276,9 @@ Server 接入是 Biz 用例。添加、测试和停用实例，选择连接身�
 | Server | `GET/POST /servers`、`GET /servers/retired`、`POST /server-connection-tests`、`GET/PATCH/DELETE /servers/{serverId}` |
 | 目录 | Server 下 `GET/POST /databases`。Database 下 `GET/POST /schemas`、`GET /relations`（`columns=true` 返回用于编辑器补全的列名）、`GET /relations/{oid}`、`POST /relations/{oid}/preview` |
 | 角色与授权 | Server 下 `GET/POST /roles`、`GET/PATCH /roles/{oid}`，显式成员关系、密码重置、授权与撤权动作路径 |
-| 查询 | Database 下 `POST /queries` 同步返回限定结果，`POST /queries/{queryId}/cancel` 请求取消；Server 下 `GET /query-history` |
+| 查询 | Database 下 `POST /queries` 返回限定结果（`explain: true` 返回估算计划），`POST /queries/{queryId}/cancel` 请求取消。Server 下 `GET /query-history`、`GET/POST /saved-queries`、`DELETE /saved-queries/{queryId}` |
 | 工单与任务 | Server 下 `GET/POST /tickets`、`GET/PATCH /tickets/{ticketId}`、`POST /tickets/{ticketId}/execute`、`GET /jobs/{jobId}`、`POST /jobs/{jobId}/cancel`、`GET /audit-events` |
-| 备份（Web 端） | Server 下 `GET/POST /backup/agent-token`（查看 Agent 状态、生成或轮换令牌）、`GET/PUT /backup/repository`、`POST /backup/repository/verify`、`GET/PUT /backup/schedules`、`GET/POST /backup/runs`、`GET /backup/sets`、`POST /backup/sets/{setId}/drills` |
+| 备份（Web 端） | Server 下 `GET/POST /backup/agent-token`、`GET/PUT /backup/repository`、`POST /backup/repository/verify`、`GET/PUT /backup/schedules`、`GET/POST /backup/runs`（`restore_drill` 支持自动隔离演练）、`GET /backup/sets`、`POST /backup/sets/{setId}/drills`（记录人工演练） |
 | 备份（Agent Pull） | `/api/v1/agent` 下（Bearer Token 鉴权）：`POST /heartbeat`、`POST /jobs/claim`（长轮询最多 25s）、`POST /jobs/{jobId}/heartbeat`、`POST /jobs/{jobId}/complete` |
 
 表中路径均位于 `/api/v1`，Server 下指 `/servers/{serverId}`，Database 下再拼接 `/databases/{databaseId}`。任务提交返回 `202 Accepted`，附 `jobId` 和 `Location`。示例错误字段为 `code, message, requestId, fieldErrors?`，常见错误码包括 `target_changed`、`connection_failed`、`insufficient_privilege`、`idempotency_conflict`。响应保持脱敏。

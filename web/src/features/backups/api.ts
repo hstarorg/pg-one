@@ -145,7 +145,7 @@ export interface BackupRunItem {
   serverId: string;
   repositoryId: string;
   source: "manual" | "schedule" | "system";
-  action: "verify_and_init" | "backup" | "sync_info";
+  action: "verify_and_init" | "backup" | "sync_info" | "restore_drill";
   requestedType?: string;
   actualType?: string;
   backupSetId?: string;
@@ -217,7 +217,7 @@ export function saveBackupSchedules(serverId: string, input: SaveSchedulesInput)
 
 export function triggerManualBackupRun(
   serverId: string,
-  input: { action: "backup" | "sync_info"; backupType?: "full" | "diff" },
+  input: { action: "backup" | "sync_info" | "restore_drill"; backupType?: "full" | "diff"; backupSetId?: string },
   idempotencyKey?: string,
 ) {
   return request<BackupRunItem>(`/servers/${encodeURIComponent(serverId)}/backup/runs`, {

@@ -707,14 +707,14 @@ func (s *BackupStore) EnqueueRun(
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO backup_runs (
 			id, server_id, repository_id, job_id, schedule_id, scheduled_for,
-			source, action, requested_type, actual_type, repository_snapshot,
+			source, action, requested_type, actual_type, backup_set_id, repository_snapshot,
 			skip_reason, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		run.ID, run.ServerID, run.RepositoryID, run.JobID,
 		nullableString(run.ScheduleID), schedForMs,
 		run.Source, run.Action, nullableString(run.RequestedType), nullableString(run.ActualType),
-		run.RepositorySnapshot, nullableString(run.SkipReason), nowUTC.UnixMilli(),
+		nullableString(run.BackupSetID), run.RepositorySnapshot, nullableString(run.SkipReason), nowUTC.UnixMilli(),
 	)
 	if err != nil {
 		return BackupRunRecord{}, false, err
@@ -1363,6 +1363,10 @@ func (s *BackupStore) CompleteBackupJob(ctx context.Context, p CompleteBackupJob
 					errSummary = "Repository info snapshot was not returned by the backup agent."
 				}
 			}
+		case "restore_drill":
+			finalStatus = "succeeded"
+			errCode = ""
+			errSummary = ""
 		}
 	} else {
 		if errCode == "" {
@@ -1438,6 +1442,23 @@ func (s *BackupStore) CompleteBackupJob(ctx context.Context, p CompleteBackupJob
 	}
 
 	// 4. Update backup_runs & jobs + write audit event.
+	if run.Action == "restore_drill" && finalStatus != "cancelled" {
+		drillID, err := newRandomPrefixedID("drl_")
+		if err != nil {
+			return BackupRunRecord{}, err
+		}
+		notes := errSummary
+		if finalStatus == "succeeded" {
+			notes = "PGOne restored the selected backup and queried the recovered instance through a private socket."
+		}
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO restore_drills (id, server_id, backup_set_id, verified_by, verified_at, outcome, notes, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		`, drillID, run.ServerID, run.BackupSetID, run.Job.ActorName, nowMs, finalStatus, notes, nowMs)
+		if err != nil {
+			return BackupRunRecord{}, err
+		}
+	}
 	_, err = tx.ExecContext(ctx, `
 		UPDATE backup_runs
 		SET actual_type = COALESCE(?, actual_type),
@@ -1514,10 +1535,10 @@ func autoReconcileFromInfoTx(ctx context.Context, tx *sql.Tx, serverID, repoID s
 		return err
 	}
 	type uncertain struct {
-		jobID    string
-		claimed  int64
-		runID    string
-		action   string
+		jobID   string
+		claimed int64
+		runID   string
+		action  string
 	}
 	var items []uncertain
 	for rows.Next() {
@@ -1584,22 +1605,22 @@ func (s *BackupStore) ExpireStaleBackupLeases(ctx context.Context, now time.Time
 
 	nowMs := now.UTC().UnixMilli()
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, server_id, target_snapshot
-		FROM jobs
-		WHERE kind = 'backup'
-		  AND status = 'running'
-		  AND (lease_expires_at IS NULL OR lease_expires_at < ?)
+		SELECT j.id, j.server_id, j.target_snapshot, br.action
+		FROM jobs j JOIN backup_runs br ON br.job_id = j.id
+		WHERE j.kind = 'backup'
+		  AND j.status = 'running'
+		  AND (j.lease_expires_at IS NULL OR j.lease_expires_at < ?)
 	`, nowMs)
 	if err != nil {
 		return 0, err
 	}
 	type stale struct {
-		id, serverID, snapshot string
+		id, serverID, snapshot, action string
 	}
 	var expired []stale
 	for rows.Next() {
 		var item stale
-		if err := rows.Scan(&item.id, &item.serverID, &item.snapshot); err != nil {
+		if err := rows.Scan(&item.id, &item.serverID, &item.snapshot, &item.action); err != nil {
 			rows.Close()
 			return 0, err
 		}
@@ -1608,15 +1629,20 @@ func (s *BackupStore) ExpireStaleBackupLeases(ctx context.Context, now time.Time
 	rows.Close()
 
 	for _, item := range expired {
+		status := "needs_reconciliation"
 		msg := "Backup agent lease expired while command was running. Automatic backups on this server are paused until repository info is synchronized or an administrator reconciles the outcome."
+		if item.action == "restore_drill" {
+			status = "failed"
+			msg = "The agent disconnected before reporting the isolated restore result."
+		}
 		_, err := tx.ExecContext(ctx, `
 			UPDATE jobs
-			SET status = 'needs_reconciliation',
+			SET status = ?,
 			    finished_at = COALESCE(finished_at, ?),
 			    error_code = 'agent_lease_expired',
 			    error_summary = ?
 			WHERE id = ? AND status = 'running'
-		`, nowMs, msg, item.id)
+		`, status, nowMs, msg, item.id)
 		if err != nil {
 			return 0, err
 		}
@@ -1625,7 +1651,7 @@ func (s *BackupStore) ExpireStaleBackupLeases(ctx context.Context, now time.Time
 			JobID:          item.id,
 			ActorType:      "system",
 			ActorName:      "lease-monitor",
-			Action:         "backup.needs_reconciliation",
+			Action:         "backup." + status,
 			Outcome:        "failed",
 			Target:         item.serverID,
 			TargetSnapshot: item.snapshot,
@@ -1773,6 +1799,18 @@ func (s *BackupStore) ListSets(ctx context.Context, serverID, repositoryID strin
 		}
 	}
 	return sets, nil
+}
+
+func (s *BackupStore) AvailableSetLabel(ctx context.Context, serverID, repositoryID, setID string) (string, error) {
+	var label string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT label FROM backup_sets
+		WHERE server_id = ? AND repository_id = ? AND id = ? AND availability = 'available'
+	`, serverID, repositoryID, setID).Scan(&label)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrBackupSetNotFound
+	}
+	return label, err
 }
 
 func (s *BackupStore) RecordRestoreDrill(

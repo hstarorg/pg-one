@@ -59,4 +59,8 @@ test("onboard outbound pg-one agent, verify Disk repository, schedule backups, r
   await page.getByRole("button", { name: "Record restore drill" }).click();
   await expect(page.getByText("Restore verified")).toBeVisible();
   await expect(page.getByText("Drill verified")).toBeVisible();
+
+  await page.getByRole("button", { name: "Restore guide & drill" }).first().click();
+  await page.getByRole("button", { name: "Run isolated restore drill" }).click();
+  await expect(page.getByText("Start the agent with --allow-restore-drills to run an isolated restore.", { exact: true })).toBeVisible();
 });

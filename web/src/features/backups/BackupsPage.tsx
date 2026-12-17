@@ -302,6 +302,21 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
     }
   }
 
+  async function handleRunDrill() {
+    if (!guideSet) return;
+    setBusyAction("run-drill");
+    setDrillError("");
+    try {
+      await triggerManualBackupRun(server.id, { action: "restore_drill", backupSetId: guideSet.id });
+      setGuideSet(null);
+      await refreshOverview();
+    } catch (cause) {
+      setDrillError(errorMessage(cause));
+    } finally {
+      setBusyAction("");
+    }
+  }
+
   async function handleReconcileSubmit(event: FormEvent) {
     event.preventDefault();
     if (!reconcileRun || !reconcileNote.trim()) return;
@@ -1184,8 +1199,8 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
           <div>
             <DialogTitle>Isolated restore guide · {guideSet?.label}</DialogTitle>
             <DialogDescription className="mt-1">
-              In-place web overwrite is intentionally excluded in P0. Restore onto an isolated host matching the source
-              PostgreSQL major version, verify business data, and record the drill outcome below.
+              Restore onto an isolated host matching the source PostgreSQL major version and record the result, or run
+              an automated drill on an agent started with <code>--allow-restore-drills</code>.
             </DialogDescription>
           </div>
 
@@ -1209,6 +1224,18 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
               <pre className="overflow-x-auto rounded-md border border-border bg-[#fbfbf9] p-3.5 font-mono text-[11px] leading-relaxed">
                 {guideSet.restoreGuide.commandSnippet}
               </pre>
+
+              {guideSet.availability === "available" && guideSet.repositoryId === repo?.id && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="max-w-sm text-muted-foreground">
+                    The agent restores to a temporary directory and verifies recovery over a private socket.
+                  </p>
+                  <Button type="button" variant="outline" onClick={() => void handleRunDrill()}
+                    disabled={!agent?.online || overview?.awaitingReconcile || Boolean(busyAction)}>
+                    {busyAction === "run-drill" ? "Queuing…" : "Run isolated restore drill"}
+                  </Button>
+                </div>
+              )}
 
               <form onSubmit={(e) => void handleSaveDrill(e)} className="grid gap-3 border-t border-border pt-3">
                 {drillError && (
@@ -1316,6 +1343,8 @@ function formatRunTitle(run: BackupRunItem): string {
       return "VERIFY & STANZA INIT";
     case "sync_info":
       return "SYNC REPO INFO";
+    case "restore_drill":
+      return "RESTORE DRILL";
     case "backup":
       return `${(run.actualType || run.requestedType || "backup").toUpperCase()} BACKUP`;
   }

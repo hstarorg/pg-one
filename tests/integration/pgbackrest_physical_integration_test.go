@@ -101,7 +101,7 @@ func testPhysicalBackup(t *testing.T, image, binary, network, cert string, repo 
 		"-e", "PGONE_AGENT_TOKEN="+token.Token, "-e", "AWS_ACCESS_KEY_ID="+physicalS3User,
 		"-e", "AWS_SECRET_ACCESS_KEY="+physicalS3Password, container,
 		"/tmp/pg-one", "agent", "--pg-data="+pgdata, "--work-dir=/tmp/pgone-agent",
-		"--pg-user=postgres", "--pg-socket=/var/run/postgresql", "--poll-wait=1")
+		"--pg-user=postgres", "--pg-socket=/var/run/postgresql", "--poll-wait=1", "--allow-restore-drills")
 
 	overview := func() biz.BackupOverviewDTO {
 		var result biz.BackupOverviewDTO
@@ -177,6 +177,27 @@ func testPhysicalBackup(t *testing.T, image, binary, network, cert string, repo 
 	physicalAPI(t, ts, cookie, "POST", base+"/sets/"+diff.BackupSetID+"/drills", biz.RecordRestoreDrillRequest{
 		Outcome: "succeeded", Notes: "Restored and verified rows 1 and 2 on isolated port 55432.",
 	}, http.StatusCreated, nil)
+
+	drill := run(base+"/runs", biz.TriggerBackupRunRequest{Action: "restore_drill", BackupSetID: diff.BackupSetID})
+	if drill.BackupSetID != diff.BackupSetID {
+		t.Fatalf("restore drill used unexpected backup set: %+v", drill)
+	}
+	recorded := false
+	for _, set := range overview().Sets {
+		if set.ID == diff.BackupSetID && set.LatestDrill != nil &&
+			set.LatestDrill.Outcome == "succeeded" && strings.Contains(set.LatestDrill.Notes, "private socket") {
+			recorded = true
+		}
+	}
+	if !recorded {
+		t.Fatal("automated restore outcome was not recorded")
+	}
+	if leftovers := physicalDocker(t, "exec", container, "find", "/tmp/pgone-agent", "-maxdepth", "1", "-type", "d", "-name", "restore-*"); leftovers != "" {
+		t.Fatalf("restore drill left a temporary cluster in %s", leftovers)
+	}
+	if count := psql("5432", "SELECT count(*) FROM backup_drill"); count != "2" {
+		t.Fatalf("original database has %s test rows after the isolated drill", count)
+	}
 
 	latest := run(base+"/runs", biz.TriggerBackupRunRequest{Action: "backup", BackupType: "full"})
 	availability := map[string]string{}

@@ -31,7 +31,7 @@ type PostgresCatalog interface {
 	ListDatabases(ctx context.Context, ep postgres.Endpoint) ([]postgres.DatabaseMeta, error)
 	ListRoleNames(ctx context.Context, ep postgres.Endpoint) ([]string, error)
 	ListSchemas(ctx context.Context, ep postgres.Endpoint) ([]postgres.SchemaMeta, error)
-	ListRelations(ctx context.Context, ep postgres.Endpoint) ([]postgres.RelationSummary, error)
+	ListRelations(ctx context.Context, ep postgres.Endpoint, includeColumns bool) ([]postgres.RelationSummary, error)
 	GetRelationDetail(ctx context.Context, ep postgres.Endpoint, relationOID int64) (postgres.RelationDetail, error)
 	PreviewRelation(ctx context.Context, adminEndpoint, previewEndpoint postgres.Endpoint, relationOID int64, req postgres.PreviewRequest) (postgres.PreviewResult, error)
 }
@@ -345,7 +345,7 @@ func (c *Catalog) CreateSchema(ctx context.Context, actor, serverID, databaseID 
 	return postgres.SchemaMeta{Name: name, Owner: ownerLabel}, nil
 }
 
-func (c *Catalog) ListRelations(ctx context.Context, serverID, databaseID string) ([]RelationSummaryDTO, error) {
+func (c *Catalog) ListRelations(ctx context.Context, serverID, databaseID string, includeColumns bool) ([]RelationSummaryDTO, error) {
 	srv, dbRef, err := c.requireActiveDatabase(ctx, serverID, databaseID)
 	if err != nil {
 		return nil, err
@@ -354,7 +354,7 @@ func (c *Catalog) ListRelations(ctx context.Context, serverID, databaseID string
 	if err != nil {
 		return nil, err
 	}
-	rels, err := c.pg.ListRelations(ctx, adminEP)
+	rels, err := c.pg.ListRelations(ctx, adminEP, includeColumns)
 	if err != nil {
 		return nil, wrapPgError(err)
 	}

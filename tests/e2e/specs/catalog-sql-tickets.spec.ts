@@ -37,9 +37,15 @@ test("create database and schema, preview rows, run read-only SQL workbench, and
   await expect(page.getByText("lin.mei@acme.io")).toBeVisible();
   await expect(page.getByText(`role: ${workspace.pg.adminUsername}`)).toBeVisible();
 
-  await page
-    .getByLabel("SQL query editor")
-    .fill("UPDATE public.customers SET plan = 'pro' WHERE email = 'lin.mei@acme.io';");
+  const sqlEditor = page.getByRole("textbox", { name: "SQL query editor" });
+  await sqlEditor.fill("SELECT public.customers.em");
+  await sqlEditor.press("End");
+  await sqlEditor.press("Control+Space");
+  await expect(page.getByRole("option", { name: "email" })).toBeVisible();
+  await sqlEditor.press("Escape");
+  await expect(sqlEditor.locator(".cm-line span").filter({ hasText: "SELECT" }).first()).toBeVisible();
+
+  await sqlEditor.fill("UPDATE public.customers SET plan = 'pro' WHERE email = 'lin.mei@acme.io';");
   await page.getByRole("button", { name: "Run read-only query" }).click();
   await expect(page.getByText(/blocked in read-only workbench/)).toBeVisible();
   await expect(page.getByText("rejected", { exact: true }).first()).toBeVisible();
@@ -97,7 +103,7 @@ test("keeps a SQL tab and its ticket on the original server after switching", as
   await page.getByRole("link", { name: /Second PGOne server/ }).click();
   await page.getByRole("link", { name: "SQL Workbench" }).click();
   expect(page.url()).toBe(appURL + "/servers/" + secondServerId + "/sql");
-  await expect(page.getByLabel("SQL query editor")).toHaveValue(query);
+  await expect(page.getByRole("textbox", { name: "SQL query editor" })).toHaveText(query);
 
   const firstServerQuery = page.waitForResponse((res) =>
     res.request().method() === "POST" &&

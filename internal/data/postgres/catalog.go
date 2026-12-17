@@ -47,14 +47,15 @@ type SchemaMeta struct {
 }
 
 type RelationSummary struct {
-	OID           int64  `json:"oid"`
-	Schema        string `json:"schema"`
-	Name          string `json:"name"`
-	Kind          string `json:"kind"` // "table" | "view"
-	Owner         string `json:"owner"`
-	EstimatedRows int64  `json:"estimatedRows"`
-	SizeLabel     string `json:"sizeLabel"`
-	ColumnCount   int    `json:"columnCount"`
+	OID           int64    `json:"oid"`
+	Schema        string   `json:"schema"`
+	Name          string   `json:"name"`
+	Kind          string   `json:"kind"` // "table" | "view"
+	Owner         string   `json:"owner"`
+	EstimatedRows int64    `json:"estimatedRows"`
+	SizeLabel     string   `json:"sizeLabel"`
+	ColumnCount   int      `json:"columnCount"`
+	ColumnNames   []string `json:"columnNames,omitempty"`
 }
 
 type ColumnMeta struct {
@@ -270,7 +271,7 @@ func (c *Catalog) ListSchemas(ctx context.Context, ep Endpoint) ([]SchemaMeta, e
 	return result, rows.Err()
 }
 
-func (c *Catalog) ListRelations(ctx context.Context, ep Endpoint) ([]RelationSummary, error) {
+func (c *Catalog) ListRelations(ctx context.Context, ep Endpoint, includeColumns bool) ([]RelationSummary, error) {
 	qCtx, cancel := context.WithTimeout(ctx, c.QueryTimeout)
 	defer cancel()
 
@@ -296,7 +297,12 @@ func (c *Catalog) ListRelations(ctx context.Context, ep Endpoint) ([]RelationSum
 				SELECT COUNT(*)::int
 				FROM pg_catalog.pg_attribute a
 				WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-			) AS col_count
+			) AS col_count,
+			CASE WHEN $1 THEN ARRAY(
+				SELECT a.attname::text FROM pg_catalog.pg_attribute a
+				WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+				ORDER BY a.attnum
+			) END AS col_names
 		FROM pg_catalog.pg_class c
 		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 		WHERE c.relkind IN ('r', 'p', 'v', 'm')
@@ -307,7 +313,7 @@ func (c *Catalog) ListRelations(ctx context.Context, ep Endpoint) ([]RelationSum
 			n.nspname ASC,
 			(c.relkind IN ('v', 'm')) ASC,
 			c.relname ASC
-	`)
+	`, includeColumns)
 	if err != nil {
 		return nil, err
 	}
@@ -325,6 +331,7 @@ func (c *Catalog) ListRelations(ctx context.Context, ep Endpoint) ([]RelationSum
 			&r.EstimatedRows,
 			&r.SizeLabel,
 			&r.ColumnCount,
+			&r.ColumnNames,
 		); err != nil {
 			return nil, err
 		}

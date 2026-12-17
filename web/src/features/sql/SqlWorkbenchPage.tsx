@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import type { EditorView } from "@codemirror/view";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
 import { APIError, errorMessage } from "@/shared/api/client";
@@ -6,10 +7,10 @@ import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogTitle } from "@/shared/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/select";
-import { Textarea } from "@/shared/ui/textarea";
 import { listDatabaseRelations, listServerDatabases } from "../catalog/api";
 import { serverPath, type ManagedServer } from "../servers/api";
 import { useWorkspaceDrafts, type SqlTab } from "../workspace/draftContext";
+import { SqlEditor } from "./SqlEditor";
 import {
   cancelRunningQuery,
   listServerQueryHistory,
@@ -57,7 +58,7 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
   const [historyDbFilter, setHistoryDbFilter] = useState<string>("__all__");
   const [expandedCell, setExpandedCell] = useState<{ title: string; content: string } | null>(null);
   const [copiedNotice, setCopiedNotice] = useState("");
-  const editorRef = useRef<HTMLTextAreaElement | null>(null);
+  const editorRef = useRef<EditorView | null>(null);
   const consumedDraftRef = useRef<object | null>(null);
 
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0] ?? initialTab;
@@ -96,8 +97,8 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
 
   // 2. Live Relations in active tab's target database for Schema Quick Reference
   const relationsQuery = useQuery({
-    queryKey: ["catalog", activeTab.serverId, "db", effectiveDatabaseId, "relations"] as const,
-    queryFn: ({ signal }) => listDatabaseRelations(activeTab.serverId, effectiveDatabaseId, signal),
+    queryKey: ["catalog", activeTab.serverId, "db", effectiveDatabaseId, "sql-relations"] as const,
+    queryFn: ({ signal }) => listDatabaseRelations(activeTab.serverId, effectiveDatabaseId, signal, true),
     enabled: targetAvailable,
     staleTime: 10_000,
   });
@@ -109,6 +110,19 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
       ),
     [relationsQuery.data],
   );
+
+  const editorSchema = useMemo(() => {
+    const schemas = new Map<string, Record<string, string[]>>();
+    for (const relation of dbRelations) {
+      let tables = schemas.get(relation.schema);
+      if (!tables) {
+        tables = Object.create(null) as Record<string, string[]>;
+        schemas.set(relation.schema, tables);
+      }
+      tables[relation.name] = relation.columnNames ?? [];
+    }
+    return Object.fromEntries(schemas);
+  }, [dbRelations]);
 
   // 3. Live Persisted Query History (30-day retention in SQLite)
   const historyQueryKey = ["queries", server.id, "history", historyDbFilter] as const;
@@ -170,12 +184,10 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
   }
 
   function getSelectedOrFullSql(): string {
-    const el = editorRef.current;
-    if (el && el.selectionStart !== el.selectionEnd) {
-      const selected = activeTab.sql.slice(el.selectionStart, el.selectionEnd).trim();
-      if (selected) return selected;
-    }
-    return activeTab.sql.trim();
+    const state = editorRef.current?.state;
+    const selection = state?.selection.main;
+    const selected = selection && state?.sliceDoc(selection.from, selection.to).trim();
+    return selected || (state ? state.doc.toString() : activeTab.sql).trim();
   }
 
   async function executeQuery() {
@@ -260,15 +272,6 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
     } catch {
       // Fallback to aborting client fetch if server already finished
       abort.abort();
-    }
-  }
-
-  function handleEditorKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
-    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-      e.preventDefault();
-      if (!runningQueryInfo) {
-        void executeQuery();
-      }
     }
   }
 
@@ -435,15 +438,13 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                 Refresh databases
               </Button>
             )}
-            <Textarea
-              ref={editorRef}
+            <SqlEditor
+              key={activeTab.id}
+              editorRef={editorRef}
               value={activeTab.sql}
-              onChange={(e) => updateActiveTab({ sql: e.target.value })}
-              onKeyDown={handleEditorKeyDown}
-              rows={8}
-              className="font-mono text-xs leading-relaxed"
-              aria-label="SQL query editor"
-              placeholder="SELECT * FROM public.customers LIMIT 50;"
+              schema={editorSchema}
+              onChange={(sql) => updateActiveTab({ sql })}
+              onRun={() => void executeQuery()}
             />
 
             <div className="mt-3 flex flex-wrap items-center justify-between gap-2">

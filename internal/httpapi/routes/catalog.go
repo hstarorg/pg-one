@@ -68,7 +68,7 @@ func (r catalogRoutes) createSchema(c *echo.Context, session biz.Session) error 
 }
 
 func (r catalogRoutes) listRelations(c *echo.Context, _ biz.Session) error {
-	rels, err := r.catalog.ListRelations(c.Request().Context(), c.Param("serverId"), c.Param("databaseId"))
+	rels, err := r.catalog.ListRelations(c.Request().Context(), c.Param("serverId"), c.Param("databaseId"), c.QueryParam("columns") == "true")
 	if err != nil {
 		return err
 	}

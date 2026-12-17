@@ -34,6 +34,7 @@ export interface CatalogRelationSummary {
   estimatedRows: number;
   sizeLabel: string;
   columnCount: number;
+  columnNames?: string[];
 }
 
 export interface CatalogColumn {
@@ -129,9 +130,11 @@ export function createDatabaseSchema(
   );
 }
 
-export async function listDatabaseRelations(serverId: string, databaseId: string, signal?: AbortSignal) {
+export async function listDatabaseRelations(
+  serverId: string, databaseId: string, signal?: AbortSignal, includeColumns = false,
+) {
   const res = await request<{ relations: CatalogRelationSummary[] }>(
-    `/servers/${encodeURIComponent(serverId)}/databases/${encodeURIComponent(databaseId)}/relations`,
+    `/servers/${encodeURIComponent(serverId)}/databases/${encodeURIComponent(databaseId)}/relations${includeColumns ? "?columns=true" : ""}`,
     { signal },
   );
   return res.relations ?? [];

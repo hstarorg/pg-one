@@ -1,5 +1,7 @@
-FROM node:26-bookworm-slim AS frontend
-COPY --from=ghcr.io/pnpm/pnpm:12.28.0 /opt/pnpm/ /opt/pnpm/
+FROM --platform=$BUILDPLATFORM ghcr.io/pnpm/pnpm:12.28.0 AS pnpm
+
+FROM --platform=$BUILDPLATFORM node:26-bookworm-slim AS frontend
+COPY --from=pnpm /opt/pnpm/ /opt/pnpm/
 ENV PATH="/opt/pnpm:${PATH}"
 WORKDIR /app/web
 COPY web/package.json web/pnpm-lock.yaml ./
@@ -8,7 +10,7 @@ RUN --mount=type=cache,id=pg-one-pnpm,target=/pnpm/store \
 COPY web/ ./
 RUN pnpm build
 
-FROM golang:1.27.4-bookworm AS backend
+FROM --platform=$BUILDPLATFORM golang:1.27.4-bookworm AS backend
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
@@ -16,8 +18,10 @@ COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 COPY web/*.go ./web/
 COPY --from=frontend /app/web/dist ./web/dist
+ARG TARGETOS
+ARG TARGETARCH
 RUN --mount=type=cache,id=pg-one-go-build,target=/root/.cache/go-build \
-    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -tags embedweb -o /out/pg-one ./cmd/pg-one
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -tags embedweb -o /out/pg-one ./cmd/pg-one
 
 FROM ubuntu:26.04
 # ca-certificates and its dependencies are in main. Restore the default sources after installing.

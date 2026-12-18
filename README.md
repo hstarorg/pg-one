@@ -2,6 +2,18 @@
 
 Self-hosted PostgreSQL management for individual developers.
 
+## Quick Start
+
+```sh
+docker run -d --name pg-one --restart unless-stopped \
+  -p 127.0.0.1:5000:8080 -v pg-one-data:/data \
+  ghcr.io/hstarorg/pg-one:latest
+```
+
+Open `http://localhost:5000`, create an administrator, and connect a PostgreSQL server.
+
+For deployment and backups, see the [technical specification](docs/spec.md#11-部署控制面和保存应用数据).
+
 ## Development
 
 Requires Go 1.27.4, Node.js 26, and pnpm 12.28.0.
@@ -42,5 +54,3 @@ go build -tags embedweb -o pg-one ./cmd/pg-one
 ```
 
 Open `http://127.0.0.1:5000`.
-
-[Docker deployment, pgBackRest setup, and recovery](docs/spec.md#12-部署-agent-与验证恢复)

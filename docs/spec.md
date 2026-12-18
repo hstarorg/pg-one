@@ -36,15 +36,21 @@
 ### 1.1 部署控制面和保存应用数据
 
 ```sh
-docker build -t pg-one .
-docker run -d --name pg-one \
+docker run -d --name pg-one --restart unless-stopped \
   -p 127.0.0.1:5000:8080 \
   -v pg-one-data:/data \
-  -e PGONE_PUBLIC_ORIGIN=https://pg-one.example.com \
-  pg-one
+  ghcr.io/hstarorg/pg-one:latest
 ```
 
-将 HTTPS 反向代理指向 `127.0.0.1:5000`，并将 `PGONE_PUBLIC_ORIGIN` 设为浏览器访问的实际地址。本机直接访问时可将值设为 `http://127.0.0.1:5000`。首次访问后创建管理员，再登记 PostgreSQL Server。
+镜像基于标准 Ubuntu 26.04，包含嵌入 Web 产物的 PGOne 二进制程序与 CA 证书，使用 UID 10001 运行。`/data` 持久化 SQLite 和自动生成的加密密钥。首次访问 `http://localhost:5000` 时创建管理员，再登记 PostgreSQL Server。本机已有 PostgreSQL 时，Docker Desktop 可连接 `host.docker.internal`，Linux 可以在启动容器时添加 `--add-host=host.docker.internal:host-gateway`。连接同一 Docker 网络中的 PostgreSQL 时可使用其容器名。
+
+在 GitHub Actions 的 Release 工作流中手动选择发布分支，输入版本号（如 `v0.1.0` 或 `0.1.0`）。运行标题显示输入的版本号，已存在的 Git 标签会拒绝重复发布。镜像通过启动、管理员初始化和持久化验证后发布到 GHCR，包含 `v0.1.0` 和 `sha-<commit>` 标签，正式版本同时更新 `latest`，预发布版本使用自己的版本标签。镜像发布成功后自动为此次构建的 Git 提交创建并推送 `v0.1.0` 标签。
+
+镜像支持 `linux/amd64` 和 `linux/arm64`，前端使用构建机原生架构，Go 使用交叉编译，构建缓存由 GitHub Actions 复用。GHCR 首次创建的包默认为私有，需要在 Package settings 中将可见性设置为 Public，才能匿名拉取。 [GitHub Container Registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
+
+升级时拉取所需标签的最新镜像，停止并删除旧容器，再执行上面的启动命令，复用 `pg-one-data` 数据卷。也可以使用 `docker build -t pg-one .` 从源码构建，将启动命令中的镜像名替换为 `pg-one`。
+
+远程部署时将 HTTPS 反向代理指向 `127.0.0.1:5000`，并在启动命令中增加 `-e PGONE_PUBLIC_ORIGIN=https://pg-one.example.com`，设置为浏览器实际访问的地址。
 
 在可访问持久化卷的环境中，用 SQLite 的在线备份命令生成一致性快照。下面的路径以应用数据卷挂载到 `/data`、快照目标挂载到 `/backup` 为例。 [SQLite 在线备份](https://www.sqlite.org/backup.html)
 

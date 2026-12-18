@@ -1,5 +1,14 @@
-import { useEffect, useMemo, useState, type CSSProperties, type FormEvent, type MouseEvent as ReactMouseEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
+import { errorMessage } from "@/shared/api/client";
 import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
 import { Checkbox } from "@/shared/ui/checkbox";
@@ -8,16 +17,28 @@ import { Input } from "@/shared/ui/input";
 import { Label } from "@/shared/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/shared/ui/tabs";
-import { serverPath, type MockServer } from "../servers/mockServers";
-import { useMockWorkspace, type MockDatabase, type MockRelation } from "../workspace/mockWorkspace";
+import { serverPath, type ManagedServer } from "../servers/api";
+import { useWorkspaceDrafts } from "../workspace/draftContext";
+import {
+  createDatabaseSchema,
+  createServerDatabase,
+  getRelationDetail,
+  listDatabaseRelations,
+  listDatabaseSchemas,
+  listServerDatabases,
+  previewRelationRows,
+  type CatalogDatabase,
+  type CatalogRelationDetail,
+  type CatalogRelationSummary,
+  type CatalogSchema,
+} from "./api";
 
-export function CatalogExplorerPage({ server }: { server: MockServer }) {
+export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
   const { databaseId, relationOid } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
-  const { getWorkspace, createDatabase, createSchema, setSqlDraft, setTicketSeed, recordQueryHistory } =
-    useMockWorkspace();
-  const ws = getWorkspace(server);
+  const queryClient = useQueryClient();
+  const { setSqlDraft, setTicketSeed } = useWorkspaceDrafts();
   const base = serverPath(server.id);
 
   // Tree visibility & filter controls
@@ -43,43 +64,117 @@ export function CatalogExplorerPage({ server }: { server: MockServer }) {
     window.addEventListener("mouseup", onUp);
   }
 
+  // 1. Live Databases + Roles list for this Server
+  const dbsQueryKey = ["catalog", server.id, "databases"] as const;
+  const dbsQuery = useQuery({
+    queryKey: dbsQueryKey,
+    queryFn: ({ signal }) => listServerDatabases(server.id, signal),
+    staleTime: 10_000,
+  });
+
+  const allDatabases = dbsQuery.data?.databases ?? [];
+  const roleNames = useMemo(() => {
+    const list = dbsQuery.data?.roleNames ?? [];
+    return list.includes(server.adminUsername) ? list : [server.adminUsername, ...list];
+  }, [dbsQuery.data?.roleNames, server.adminUsername]);
+
   const visibleDatabases = useMemo(
-    () => ws.databases.filter((db) => showTemplates || !db.isTemplate),
-    [ws.databases, showTemplates]
+    () => allDatabases.filter((db) => showTemplates || !db.isTemplate),
+    [allDatabases, showTemplates],
   );
 
-  const activeDb: MockDatabase | undefined = databaseId
-    ? ws.databases.find((d) => d.id === databaseId)
+  const activeDb: CatalogDatabase | undefined = databaseId
+    ? allDatabases.find((d) => d.id === databaseId)
     : undefined;
 
-  const selectedRelation: MockRelation | undefined =
-    activeDb && relationOid
-      ? ws.relations.find((r) => r.databaseId === activeDb.id && String(r.oid) === relationOid)
-      : undefined;
-
-  // Expanded tree node states: default expand first connectable DB (or route DB) and its non-system schemas
-  const [expandedDbs, setExpandedDbs] = useState<Record<string, boolean>>(() => {
-    const initialId = databaseId ?? ws.databases.find((d) => !d.isTemplate)?.id;
-    return initialId ? { [initialId]: true } : {};
-  });
+  // Expanded tree node states
+  const [expandedDbs, setExpandedDbs] = useState<Record<string, boolean>>({});
   const [expandedSchemas, setExpandedSchemas] = useState<Record<string, boolean>>({});
+  const [autoExpandedInitial, setAutoExpandedInitial] = useState(false);
 
   useEffect(() => {
-    if (activeDb) {
+    setAutoExpandedInitial(false);
+    setExpandedDbs({});
+    setExpandedSchemas({});
+  }, [server.id]);
+
+  useEffect(() => {
+    if (!autoExpandedInitial && allDatabases.length > 0) {
+      const targetId =
+        databaseId ??
+        allDatabases.find((d) => d.name === server.maintenanceDatabase && d.connectable)?.id ??
+        allDatabases.find((d) => !d.isTemplate && d.connectable)?.id ??
+        allDatabases.find((d) => d.connectable)?.id;
+      if (targetId) {
+        setExpandedDbs((prev) => ({ ...prev, [targetId]: true }));
+      }
+      setAutoExpandedInitial(true);
+    }
+  }, [autoExpandedInitial, allDatabases, databaseId, server.maintenanceDatabase]);
+
+  useEffect(() => {
+    if (activeDb?.connectable) {
       setExpandedDbs((prev) => (prev[activeDb.id] ? prev : { ...prev, [activeDb.id]: true }));
     }
   }, [activeDb]);
 
-  // Create Database modal state
-  const [dbModalOpen, setDbModalOpen] = useState(false);
-  const [newDbName, setNewDbName] = useState("");
-  const [newDbOwner, setNewDbOwner] = useState(server.adminUsername);
-  const [dbError, setDbError] = useState("");
+  // Load objects for expanded databases and the selected database inspector.
+  const query = treeFilter.trim().toLowerCase();
+  const connectableDbs = useMemo(
+    () => allDatabases.filter((db) => db.connectable && (
+      db.id === activeDb?.id || (expandedDbs[db.id] && (showTemplates || !db.isTemplate))
+    )),
+    [allDatabases, activeDb?.id, expandedDbs, showTemplates],
+  );
 
-  // Create Schema modal state
-  const [schemaModalDb, setSchemaModalDb] = useState<MockDatabase | null>(null);
-  const [newSchemaName, setNewSchemaName] = useState("");
-  const [newSchemaOwner, setNewSchemaOwner] = useState(server.adminUsername);
+  const schemaQueries = useQueries({
+    queries: connectableDbs.map((db) => ({
+      queryKey: ["catalog", server.id, "db", db.id, "schemas"] as const,
+      queryFn: ({ signal }: { signal: AbortSignal }) => listDatabaseSchemas(server.id, db.id, signal),
+      staleTime: 10_000,
+    })),
+  });
+
+  const relationQueries = useQueries({
+    queries: connectableDbs.map((db) => ({
+      queryKey: ["catalog", server.id, "db", db.id, "relations"] as const,
+      queryFn: ({ signal }: { signal: AbortSignal }) => listDatabaseRelations(server.id, db.id, signal),
+      staleTime: 10_000,
+    })),
+  });
+
+  const schemasByDb = useMemo(() => {
+    const map: Record<string, CatalogSchema[]> = {};
+    connectableDbs.forEach((db, idx) => {
+      const schemas = schemaQueries[idx]?.data;
+      if (schemas) map[db.id] = schemas;
+    });
+    return map;
+  }, [connectableDbs, schemaQueries]);
+
+  const relationsByDb = useMemo(() => {
+    const map: Record<string, CatalogRelationSummary[]> = {};
+    connectableDbs.forEach((db, idx) => {
+      const relations = relationQueries[idx]?.data;
+      if (relations) map[db.id] = relations;
+    });
+    return map;
+  }, [connectableDbs, relationQueries]);
+
+  const allLoadedRelations = useMemo(
+    () => Object.values(relationsByDb).flat(),
+    [relationsByDb],
+  );
+
+  // 3. Selected Relation Structure Detail
+  const relationDetailQuery = useQuery({
+    queryKey: ["catalog", server.id, "db", databaseId, "relation", relationOid] as const,
+    queryFn: ({ signal }) => getRelationDetail(server.id, databaseId!, relationOid!, signal),
+    enabled: Boolean(activeDb?.connectable && databaseId && relationOid),
+    staleTime: 10_000,
+  });
+
+  const selectedRelation: CatalogRelationDetail | undefined = relationDetailQuery.data;
 
   // Relation tab & data preview controls
   const activeTab = searchParams.get("tab") === "data" ? "data" : "structure";
@@ -90,16 +185,66 @@ export function CatalogExplorerPage({ server }: { server: MockServer }) {
   const [sortCol, setSortCol] = useState<string>("__pk__");
   const [sortDir, setSortDir] = useState<"ASC" | "DESC">("ASC");
   const [pageSize, setPageSize] = useState<"50" | "100" | "200">("50");
+  const [pageIndex, setPageIndex] = useState(0);
   const [expandedCell, setExpandedCell] = useState<{ title: string; content: string } | null>(null);
 
-  // Reset column filter/sort when switching relation
+  // Reset column filter/sort/page when switching relation
   useEffect(() => {
     setFilterCol("__all__");
     setFilterVal("");
     setSortCol("__pk__");
-  }, [selectedRelation?.oid]);
+    setPageIndex(0);
+  }, [relationOid, databaseId]);
 
-  const query = treeFilter.trim().toLowerCase();
+  useEffect(() => {
+    setPageIndex(0);
+  }, [filterCol, filterOp, filterVal, sortCol, sortDir, pageSize]);
+
+  // 4. Live Parameterized READ ONLY Data Preview
+  const numericLimit = Number(pageSize) || 50;
+  const previewQuery = useQuery({
+    queryKey: [
+      "catalog",
+      server.id,
+      "db",
+      databaseId,
+      "relation",
+      relationOid,
+      "preview",
+      { filterCol, filterOp, filterVal, sortCol, sortDir, limit: numericLimit, offset: pageIndex * numericLimit },
+    ] as const,
+    queryFn: ({ signal }) =>
+      previewRelationRows(
+        server.id,
+        databaseId!,
+        relationOid!,
+        {
+          filterColumn: filterCol,
+          filterOperator: filterOp,
+          filterValue: filterVal,
+          sortColumn: sortCol,
+          sortDirection: sortDir,
+          limit: numericLimit,
+          offset: pageIndex * numericLimit,
+        },
+        signal,
+      ),
+    enabled: Boolean(activeTab === "data" && activeDb?.connectable && databaseId && relationOid),
+  });
+
+  // Create Database modal state
+  const [dbModalOpen, setDbModalOpen] = useState(false);
+  const [newDbName, setNewDbName] = useState("");
+  const [newDbOwner, setNewDbOwner] = useState(server.adminUsername);
+  const [creatingDb, setCreatingDb] = useState(false);
+  const [dbError, setDbError] = useState("");
+
+  // Create Schema modal state
+  const [schemaModalDb, setSchemaModalDb] = useState<CatalogDatabase | null>(null);
+  const [newSchemaName, setNewSchemaName] = useState("");
+  const [newSchemaOwner, setNewSchemaOwner] = useState(server.adminUsername);
+  const [creatingSchema, setCreatingSchema] = useState(false);
+  const [schemaError, setSchemaError] = useState("");
 
   function isSchemaExpanded(dbId: string, schemaName: string, hasMatches: boolean) {
     if (query && hasMatches) return true;
@@ -117,61 +262,77 @@ export function CatalogExplorerPage({ server }: { server: MockServer }) {
   }
 
   function expandAll() {
-    const nextDbs: Record<string, boolean> = {};
-    const nextSchemas: Record<string, boolean> = {};
-    for (const db of visibleDatabases) {
-      if (!db.connectable) continue;
-      nextDbs[db.id] = true;
-      for (const s of db.schemas) {
-        if (!showSystemSchemas && s.isSystem) continue;
-        nextSchemas[`${db.id}:${s.name}`] = true;
-      }
-    }
-    setExpandedDbs(nextDbs);
-    setExpandedSchemas(nextSchemas);
+    setExpandedDbs(Object.fromEntries(visibleDatabases.filter((db) => db.connectable).map((db) => [db.id, true])));
+    setExpandedSchemas({});
   }
 
   function collapseAll() {
     setExpandedDbs({});
   }
 
-  function handleCreateDatabase(event: FormEvent<HTMLFormElement>) {
+  async function refreshAllCatalog() {
+    await queryClient.invalidateQueries({ queryKey: ["catalog", server.id] });
+  }
+
+  async function handleCreateDatabase(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const trimmed = newDbName.trim();
     if (!trimmed) {
       setDbError("Enter a database name.");
       return;
     }
-    if (ws.databases.some((d) => d.name.toLowerCase() === trimmed.toLowerCase())) {
-      setDbError(`Database "${trimmed}" already exists on ${server.name}.`);
-      return;
-    }
-    const created = createDatabase(server, trimmed, newDbOwner);
-    setDbModalOpen(false);
-    setNewDbName("");
     setDbError("");
-    setExpandedDbs((prev) => ({ ...prev, [created.id]: true }));
-    navigate(`${base}/databases/${created.id}`);
+    setCreatingDb(true);
+    try {
+      const created = await createServerDatabase(server.id, {
+        name: trimmed,
+        owner: newDbOwner,
+      });
+      await queryClient.invalidateQueries({ queryKey: dbsQueryKey });
+      setDbModalOpen(false);
+      setNewDbName("");
+      setExpandedDbs((prev) => ({ ...prev, [created.id]: true }));
+      navigate(`${base}/databases/${created.id}`);
+    } catch (cause) {
+      setDbError(errorMessage(cause));
+    } finally {
+      setCreatingDb(false);
+    }
   }
 
-  function handleCreateSchema(e: FormEvent) {
+  async function handleCreateSchema(e: FormEvent) {
     e.preventDefault();
     const trimmed = newSchemaName.trim();
     if (!trimmed || !schemaModalDb) return;
-    createSchema(server, schemaModalDb.id, trimmed, newSchemaOwner);
-    setExpandedDbs((prev) => ({ ...prev, [schemaModalDb.id]: true }));
-    setExpandedSchemas((prev) => ({ ...prev, [`${schemaModalDb.id}:${trimmed}`]: true }));
-    setNewSchemaName("");
-    const targetId = schemaModalDb.id;
-    setSchemaModalDb(null);
-    navigate(`${base}/databases/${targetId}`);
+    setSchemaError("");
+    setCreatingSchema(true);
+    try {
+      await createDatabaseSchema(server.id, schemaModalDb.id, {
+        name: trimmed,
+        owner: newSchemaOwner,
+      });
+      const targetId = schemaModalDb.id;
+      await queryClient.invalidateQueries({ queryKey: ["catalog", server.id, "db", targetId, "schemas"] });
+      setExpandedDbs((prev) => ({ ...prev, [targetId]: true }));
+      setExpandedSchemas((prev) => ({ ...prev, [`${targetId}:${trimmed}`]: true }));
+      setNewSchemaName("");
+      setSchemaModalDb(null);
+      navigate(`${base}/databases/${targetId}`);
+    } catch (cause) {
+      setSchemaError(errorMessage(cause));
+    } finally {
+      setCreatingSchema(false);
+    }
   }
 
   function quoteIdent(ident: string) {
     return /^[a-z_][a-z0-9_]*$/.test(ident) ? ident : `"${ident.replace(/"/g, '""')}"`;
   }
 
-  function buildGeneratedSelect(rel: MockRelation) {
+  function buildGeneratedSelect(rel: CatalogRelationDetail) {
+    if (previewQuery.data?.generatedSql) {
+      return previewQuery.data.generatedSql;
+    }
     const qualified = `${quoteIdent(rel.schema)}.${quoteIdent(rel.name)}`;
     const pkCols = rel.columns.filter((c) => c.isPrimaryKey).map((c) => quoteIdent(c.name));
     let whereClause = "";
@@ -203,38 +364,30 @@ export function CatalogExplorerPage({ server }: { server: MockServer }) {
     return `SELECT *\n  FROM ${qualified}${whereClause}${orderClause}\n LIMIT ${pageSize};`;
   }
 
-  function handleCopyQualified(rel: MockRelation) {
+  function handleCopyQualified(rel: CatalogRelationDetail) {
     const qualified = `"${rel.schema}"."${rel.name}"`;
     void navigator.clipboard?.writeText(qualified);
     setCopiedNotice(`Copied ${qualified}`);
     window.setTimeout(() => setCopiedNotice(""), 1800);
   }
 
-  function openRelationInSqlWorkbench(db: MockDatabase, rel: MockRelation) {
+  function openRelationInSqlWorkbench(db: CatalogDatabase, rel: CatalogRelationDetail) {
     const sqlText = buildGeneratedSelect(rel);
-    setSqlDraft({ databaseId: db.id, sqlText });
-    recordQueryHistory(server, {
-      databaseId: db.id,
-      databaseName: db.name,
-      kind: "preview",
-      sqlText: sqlText.replace(/\s+/g, " "),
-      status: "succeeded",
-      durationMs: 7,
-      returnedRows: rel.rows.length,
-      truncated: false,
-    });
+    setSqlDraft({ serverId: server.id, databaseId: db.id, databaseName: db.name, sqlText });
     navigate(`${base}/sql`);
   }
 
-  function openDatabaseInSqlWorkbench(db: MockDatabase) {
+  function openDatabaseInSqlWorkbench(db: CatalogDatabase) {
     setSqlDraft({
+      serverId: server.id,
       databaseId: db.id,
+      databaseName: db.name,
       sqlText: `-- Connected to ${server.name} / ${db.name}\nSELECT table_schema, table_name\n  FROM information_schema.tables\n WHERE table_schema NOT IN ('pg_catalog', 'information_schema')\n ORDER BY 1, 2;`,
     });
     navigate(`${base}/sql`);
   }
 
-  function openDdlTicketForRelation(db: MockDatabase, rel: MockRelation) {
+  function openDdlTicketForRelation(db: CatalogDatabase, rel: CatalogRelationDetail) {
     setTicketSeed({
       databaseId: db.id,
       kind: "DDL",
@@ -244,7 +397,7 @@ export function CatalogExplorerPage({ server }: { server: MockServer }) {
     navigate(`${base}/tickets/new`);
   }
 
-  function openDdlTicketForDatabase(db: MockDatabase, schemaName = "public") {
+  function openDdlTicketForDatabase(db: CatalogDatabase, schemaName = "public") {
     setTicketSeed({
       databaseId: db.id,
       kind: "DDL",
@@ -254,40 +407,7 @@ export function CatalogExplorerPage({ server }: { server: MockServer }) {
     navigate(`${base}/tickets/new`);
   }
 
-  const previewRows = useMemo(() => {
-    if (!selectedRelation) return [];
-    let list = [...selectedRelation.rows];
-    if (filterCol !== "__all__") {
-      list = list.filter((row) => {
-        const val = row[filterCol];
-        if (filterOp === "is_null") return val === null || val === undefined;
-        if (filterOp === "not_null") return val !== null && val !== undefined;
-        if (!filterVal.trim()) return true;
-        if (val === null || val === undefined) return false;
-        const str = typeof val === "object" ? JSON.stringify(val) : String(val);
-        return filterOp === "eq"
-          ? str.toLowerCase() === filterVal.trim().toLowerCase()
-          : str.toLowerCase().includes(filterVal.trim().toLowerCase());
-      });
-    }
-    const effectiveSortCol =
-      sortCol === "__pk__"
-        ? selectedRelation.columns.find((c) => c.isPrimaryKey)?.name
-        : sortCol;
-    if (effectiveSortCol) {
-      list.sort((a, b) => {
-        const av = a[effectiveSortCol];
-        const bv = b[effectiveSortCol];
-        if (av === bv) return 0;
-        if (av === null || av === undefined) return 1;
-        if (bv === null || bv === undefined) return -1;
-        const cmp = String(av).localeCompare(String(bv), undefined, { numeric: true });
-        return sortDir === "ASC" ? cmp : -cmp;
-      });
-    }
-    return list.slice(0, Number(pageSize));
-  }, [selectedRelation, filterCol, filterOp, filterVal, sortCol, sortDir, pageSize]);
-
+  const previewRows = previewQuery.data?.rows ?? [];
   const hasPrimaryKey = Boolean(selectedRelation?.columns.some((c) => c.isPrimaryKey));
   const safeDbIdent = newDbName.trim() ? `"${newDbName.trim().replace(/"/g, '""')}"` : '"app_db"';
   const safeDbOwner = `"${newDbOwner.replace(/"/g, '""')}"`;
@@ -297,10 +417,7 @@ export function CatalogExplorerPage({ server }: { server: MockServer }) {
       {/* Top Breadcrumb & Quick Actions */}
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2 text-sm">
-          <Link
-            to={`${base}/databases`}
-            className={!activeDb ? "font-bold text-foreground" : "text-link"}
-          >
+          <Link to={`${base}/databases`} className={!activeDb ? "font-bold text-foreground" : "text-link"}>
             Cluster Catalog
           </Link>
           {activeDb && (
@@ -309,7 +426,7 @@ export function CatalogExplorerPage({ server }: { server: MockServer }) {
               <Link
                 to={`${base}/databases/${activeDb.id}`}
                 className={
-                  !selectedRelation
+                  !relationOid
                     ? "font-mono font-bold text-foreground"
                     : "font-mono font-semibold text-primary hover:underline"
                 }
@@ -330,11 +447,36 @@ export function CatalogExplorerPage({ server }: { server: MockServer }) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button type="button" variant="outline" size="sm" onClick={() => setDbModalOpen(true)}>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => void refreshAllCatalog()}
+            disabled={dbsQuery.isFetching}
+          >
+            {dbsQuery.isFetching ? "Refreshing…" : "Refresh"}
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              setDbError("");
+              setDbModalOpen(true);
+            }}
+          >
             + New database
           </Button>
           {activeDb && activeDb.connectable && (
-            <Button type="button" variant="outline" size="sm" onClick={() => setSchemaModalDb(activeDb)}>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setSchemaError("");
+                setSchemaModalDb(activeDb);
+              }}
+            >
               + New schema
             </Button>
           )}
@@ -366,17 +508,22 @@ export function CatalogExplorerPage({ server }: { server: MockServer }) {
               >
                 Query database
               </Button>
-              <Button
-                type="button"
-                size="sm"
-                onClick={() => openDdlTicketForDatabase(activeDb)}
-              >
+              <Button type="button" size="sm" onClick={() => openDdlTicketForDatabase(activeDb)}>
                 DDL ticket
               </Button>
             </>
           ) : null}
         </div>
       </div>
+
+      {dbsQuery.isError && (
+        <div
+          className="mb-4 rounded-r-md border-l-[3px] border-destructive bg-[#fcf0f1] px-4 py-3 text-xs text-[#812231]"
+          role="alert"
+        >
+          {errorMessage(dbsQuery.error)}
+        </div>
+      )}
 
       {/* Main Split Workspace: Left Multi-Level Object Tree (resizable) + Right Context View */}
       <div
@@ -404,7 +551,7 @@ export function CatalogExplorerPage({ server }: { server: MockServer }) {
               <span className="text-xs font-semibold text-muted-foreground">Object Explorer</span>
               <div className="flex items-center gap-1.5 text-[11px]">
                 <button type="button" onClick={expandAll} className="text-primary hover:underline">
-                  Expand
+                  Expand all
                 </button>
                 <span className="text-muted-foreground">·</span>
                 <button type="button" onClick={collapseAll} className="text-primary hover:underline">
@@ -416,9 +563,9 @@ export function CatalogExplorerPage({ server }: { server: MockServer }) {
             <Input
               value={treeFilter}
               onChange={(e) => setTreeFilter(e.target.value)}
-              placeholder="Search db, schema, table, column…"
+              placeholder="Search databases and expanded objects…"
               className="h-8 bg-[#fcfcfa] font-mono text-xs"
-              aria-label="Search cluster objects"
+              aria-label="Search databases and expanded objects"
             />
 
             <div className="mt-2.5 flex flex-wrap items-center gap-x-3.5 gap-y-1.5">
@@ -443,534 +590,642 @@ export function CatalogExplorerPage({ server }: { server: MockServer }) {
 
           {/* Hierarchical Tree Body */}
           <div className="max-h-[calc(100svh-245px)] overflow-y-auto p-2 text-xs" role="tree">
-            {visibleDatabases.map((db) => {
-              const allDbRels = ws.relations.filter((r) => r.databaseId === db.id);
-              const dbSchemas = db.schemas.filter((s) => showSystemSchemas || !s.isSystem);
+            {dbsQuery.isLoading ? (
+              <p className="px-2 py-4 text-xs text-muted-foreground">Discovering cluster databases…</p>
+            ) : (
+              visibleDatabases.map((db) => {
+                const allDbRels = relationsByDb[db.id] ?? [];
+                const rawDbSchemas = schemasByDb[db.id] ?? [];
+                const dbSchemas = rawDbSchemas.filter((s) => showSystemSchemas || !s.isSystem);
 
-              const matchingRelsInDb = query
-                ? allDbRels.filter(
-                    (r) =>
-                      r.name.toLowerCase().includes(query) ||
-                      r.schema.toLowerCase().includes(query) ||
-                      db.name.toLowerCase().includes(query) ||
-                      r.columns.some((c) => c.name.toLowerCase().includes(query))
-                  )
-                : allDbRels;
+                const matchingRelsInDb = query
+                  ? allDbRels.filter(
+                      (r) =>
+                        r.name.toLowerCase().includes(query) ||
+                        r.schema.toLowerCase().includes(query) ||
+                        `${r.schema}.${r.name}`.toLowerCase().includes(query) ||
+                        db.name.toLowerCase().includes(query),
+                    )
+                  : allDbRels;
 
-              const dbMatchesQuery =
-                !query ||
-                db.name.toLowerCase().includes(query) ||
-                dbSchemas.some((s) => s.name.toLowerCase().includes(query)) ||
-                matchingRelsInDb.length > 0;
+                const dbMatchesQuery =
+                  !query ||
+                  db.name.toLowerCase().includes(query) ||
+                  dbSchemas.some((s) => s.name.toLowerCase().includes(query)) ||
+                  matchingRelsInDb.length > 0;
 
-              if (!dbMatchesQuery) return null;
+                if (!dbMatchesQuery) return null;
 
-              const isDbOpen = query ? true : Boolean(expandedDbs[db.id]);
-              const isDbSelected = activeDb?.id === db.id && !selectedRelation;
+                const isDbOpen = Boolean(expandedDbs[db.id] || (query && db.id === activeDb?.id));
+                const dbIndex = connectableDbs.findIndex((candidate) => candidate.id === db.id);
+                const schemaQuery = schemaQueries[dbIndex];
+                const relationQuery = relationQueries[dbIndex];
+                const isDbSelected = activeDb?.id === db.id && !relationOid;
 
-              return (
-                <div key={db.id} className="mb-1 last:mb-0" role="treeitem" aria-expanded={isDbOpen}>
-                  {/* Level 1: Database Row */}
-                  <div
-                    className={`group flex items-center justify-between gap-1 rounded-md px-1.5 py-1.5 ${
-                      isDbSelected ? "bg-accent text-primary" : "hover:bg-muted/65"
-                    }`}
-                  >
-                    <div className="flex min-w-0 flex-1 items-center gap-1">
-                      {db.connectable ? (
-                        <button
-                          type="button"
-                          onClick={() => toggleDbExpand(db.id)}
-                          aria-label={`${isDbOpen ? "Collapse" : "Expand"} database ${db.name}`}
-                          className="flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
-                        >
-                          <ChevronIcon open={isDbOpen} />
-                        </button>
-                      ) : (
-                        <span className="size-5 shrink-0" />
-                      )}
+                return (
+                  <div key={db.id} className="mb-1 last:mb-0" role="treeitem" aria-expanded={isDbOpen}>
+                    {/* Level 1: Database Row */}
+                    <div
+                      className={`group flex items-center justify-between gap-1 rounded-md px-1.5 py-1.5 ${
+                        isDbSelected ? "bg-accent text-primary" : "hover:bg-muted/65"
+                      }`}
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-1">
+                        {db.connectable ? (
+                          <button
+                            type="button"
+                            onClick={() => toggleDbExpand(db.id)}
+                            aria-label={`${isDbOpen ? "Collapse" : "Expand"} database ${db.name}`}
+                            className="flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                          >
+                            <ChevronIcon open={isDbOpen} />
+                          </button>
+                        ) : (
+                          <span className="size-5 shrink-0" />
+                        )}
 
-                      {db.connectable ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setExpandedDbs((prev) => ({ ...prev, [db.id]: true }));
-                            navigate(`${base}/databases/${db.id}`);
-                          }}
-                          className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-                        >
-                          <DbIcon />
-                          <span className={`truncate font-mono ${isDbSelected ? "font-bold" : "font-semibold"}`}>
-                            {db.name}
+                        {db.connectable ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setExpandedDbs((prev) => ({ ...prev, [db.id]: true }));
+                              navigate(`${base}/databases/${db.id}`);
+                            }}
+                            className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                          >
+                            <DbIcon />
+                            <span className={`truncate font-mono ${isDbSelected ? "font-bold" : "font-semibold"}`}>
+                              {db.name}
+                            </span>
+                          </button>
+                        ) : (
+                          <span
+                            className="flex min-w-0 flex-1 items-center gap-1.5 text-muted-foreground"
+                            title={db.restrictedReason}
+                          >
+                            <DbIcon />
+                            <span className="truncate font-mono">{db.name}</span>
                           </span>
-                        </button>
-                      ) : (
-                        <span className="flex min-w-0 flex-1 items-center gap-1.5 text-muted-foreground">
-                          <DbIcon />
-                          <span className="truncate font-mono">{db.name}</span>
-                        </span>
-                      )}
+                        )}
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1">
+                        {db.isTemplate ? (
+                          <span className="rounded bg-muted px-1 font-mono text-[10px] text-muted-foreground">
+                            tpl
+                          </span>
+                        ) : (
+                          <span className="font-mono text-[10px] text-muted-foreground">{db.sizeLabel}</span>
+                        )}
+                        {db.connectable && (
+                          <button
+                            type="button"
+                            title={`New schema in ${db.name}`}
+                            onClick={() => {
+                              setSchemaError("");
+                              setSchemaModalDb(db);
+                            }}
+                            className="hidden size-5 items-center justify-center rounded text-muted-foreground hover:bg-card hover:text-primary group-hover:inline-flex"
+                          >
+                            +
+                          </button>
+                        )}
+                      </div>
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-1">
-                      {db.isTemplate ? (
-                        <span className="rounded bg-muted px-1 font-mono text-[10px] text-muted-foreground">tpl</span>
-                      ) : (
-                        <span className="font-mono text-[10px] text-muted-foreground">{db.sizeLabel}</span>
-                      )}
-                      {db.connectable && (
-                        <button
-                          type="button"
-                          title={`New schema in ${db.name}`}
-                          onClick={() => setSchemaModalDb(db)}
-                          className="hidden size-5 items-center justify-center rounded text-muted-foreground hover:bg-card hover:text-primary group-hover:inline-flex"
-                        >
-                          +
-                        </button>
-                      )}
-                    </div>
+                    {/* Level 2: Schemas inside Database */}
+                    {db.connectable && isDbOpen && (
+                      <div className="ml-3.5 border-l border-border pl-2 pt-0.5">
+                        {(schemaQuery?.isPending || relationQuery?.isPending) && (
+                          <p role="status" className="px-2 py-1 text-muted-foreground">Loading database objects…</p>
+                        )}
+                        {(schemaQuery?.isError || relationQuery?.isError) && (
+                          <button type="button" className="px-2 py-1 text-destructive hover:underline"
+                            onClick={() => {
+                              void schemaQuery?.refetch();
+                              void relationQuery?.refetch();
+                            }}>
+                            Retry loading database objects
+                          </button>
+                        )}
+                        {dbSchemas.map((schema) => {
+                          const schemaRels = (query ? matchingRelsInDb : allDbRels).filter(
+                            (r) => r.schema === schema.name,
+                          );
+                          if (
+                            query &&
+                            schemaRels.length === 0 &&
+                            !schema.name.toLowerCase().includes(query) &&
+                            !db.name.toLowerCase().includes(query)
+                          ) {
+                            return null;
+                          }
+
+                          const schemaOpen = isSchemaExpanded(db.id, schema.name, schemaRels.length > 0);
+                          const tables = schemaRels.filter((r) => r.kind === "table");
+                          const views = schemaRels.filter((r) => r.kind === "view");
+
+                          return (
+                            <div key={schema.name} className="mt-0.5">
+                              <button
+                                type="button"
+                                onClick={() => toggleSchemaExpand(db.id, schema.name)}
+                                className="flex w-full items-center justify-between gap-1.5 rounded px-1.5 py-1 text-left text-muted-foreground hover:bg-muted/55 hover:text-foreground"
+                              >
+                                <span className="flex min-w-0 items-center gap-1.5">
+                                  <ChevronIcon open={schemaOpen} />
+                                  <SchemaIcon />
+                                  <span className="truncate font-mono font-medium text-foreground">{schema.name}</span>
+                                  {schema.isSystem && (
+                                    <span className="rounded bg-muted px-1 text-[9px] uppercase">sys</span>
+                                  )}
+                                </span>
+                                <span className="shrink-0 font-mono text-[10px]">{schemaRels.length}</span>
+                              </button>
+
+                              {/* Level 3: Tables & Views inside Schema */}
+                              {schemaOpen && (
+                                <div className="ml-3.5 border-l border-border/70 pl-2">
+                                  {schemaRels.length === 0 ? (
+                                    <p className="px-2 py-1 text-[11px] text-muted-foreground/70">Empty schema</p>
+                                  ) : (
+                                    <ul className="grid gap-0.5 py-0.5">
+                                      {[...tables, ...views].map((rel) => {
+                                        const isSelected = String(rel.oid) === relationOid && activeDb?.id === db.id;
+                                        return (
+                                          <li key={rel.oid}>
+                                            <Link
+                                              to={`${base}/databases/${db.id}/relations/${rel.oid}?tab=${activeTab}`}
+                                              className={`flex items-center justify-between gap-1.5 rounded px-2 py-1 ${
+                                                isSelected
+                                                  ? "bg-accent font-semibold text-primary"
+                                                  : "text-foreground hover:bg-muted/60"
+                                              }`}
+                                            >
+                                              <span className="flex min-w-0 items-center gap-1.5">
+                                                {rel.kind === "view" ? <ViewIcon /> : <TableIcon />}
+                                                <span className="truncate font-mono">{rel.name}</span>
+                                              </span>
+                                              <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                                                {rel.kind === "view" ? "view" : `${rel.columnCount}c`}
+                                              </span>
+                                            </Link>
+                                          </li>
+                                        );
+                                      })}
+                                    </ul>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
-
-                  {/* Level 2: Schemas inside Database */}
-                  {db.connectable && isDbOpen && (
-                    <div className="ml-3.5 border-l border-border pl-2 pt-0.5">
-                      {dbSchemas.map((schema) => {
-                        const schemaRels = (query ? matchingRelsInDb : allDbRels).filter(
-                          (r) => r.schema === schema.name
-                        );
-                        if (
-                          query &&
-                          schemaRels.length === 0 &&
-                          !schema.name.toLowerCase().includes(query) &&
-                          !db.name.toLowerCase().includes(query)
-                        ) {
-                          return null;
-                        }
-
-                        const schemaOpen = isSchemaExpanded(db.id, schema.name, schemaRels.length > 0);
-                        const tables = schemaRels.filter((r) => r.kind === "table");
-                        const views = schemaRels.filter((r) => r.kind === "view");
-
-                        return (
-                          <div key={schema.name} className="mt-0.5">
-                            <button
-                              type="button"
-                              onClick={() => toggleSchemaExpand(db.id, schema.name)}
-                              className="flex w-full items-center justify-between gap-1.5 rounded px-1.5 py-1 text-left text-muted-foreground hover:bg-muted/55 hover:text-foreground"
-                            >
-                              <span className="flex min-w-0 items-center gap-1.5">
-                                <ChevronIcon open={schemaOpen} />
-                                <SchemaIcon />
-                                <span className="truncate font-mono font-medium text-foreground">{schema.name}</span>
-                                {schema.isSystem && (
-                                  <span className="rounded bg-muted px-1 text-[9px] uppercase">sys</span>
-                                )}
-                              </span>
-                              <span className="shrink-0 font-mono text-[10px]">{schemaRels.length}</span>
-                            </button>
-
-                            {/* Level 3: Tables & Views inside Schema */}
-                            {schemaOpen && (
-                              <div className="ml-3.5 border-l border-border/70 pl-2">
-                                {schemaRels.length === 0 ? (
-                                  <p className="px-2 py-1 text-[11px] text-muted-foreground/70">Empty schema</p>
-                                ) : (
-                                  <ul className="grid gap-0.5 py-0.5">
-                                    {[...tables, ...views].map((rel) => {
-                                      const isSelected = selectedRelation?.oid === rel.oid;
-                                      return (
-                                        <li key={rel.oid}>
-                                          <Link
-                                            to={`${base}/databases/${db.id}/relations/${rel.oid}?tab=${activeTab}`}
-                                            className={`flex items-center justify-between gap-1.5 rounded px-2 py-1 ${
-                                              isSelected
-                                                ? "bg-accent font-semibold text-primary"
-                                                : "text-foreground hover:bg-muted/60"
-                                            }`}
-                                          >
-                                            <span className="flex min-w-0 items-center gap-1.5">
-                                              {rel.kind === "view" ? <ViewIcon /> : <TableIcon />}
-                                              <span className="truncate font-mono">{rel.name}</span>
-                                            </span>
-                                            <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                                              {rel.kind === "view" ? "view" : `${rel.columns.length}c`}
-                                            </span>
-                                          </Link>
-                                        </li>
-                                      );
-                                    })}
-                                  </ul>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+                );
+              })
+            )}
           </div>
         </aside>
 
         {/* =================================================================== */}
         {/* RIGHT PANE: Context-aware Detail Inspector */}
-        {/* State 1: Selected Relation (Table / View) -> Structure & Data Preview */}
-        {/* State 2: Selected Database -> Schemas & Relations Catalog Cards */}
-        {/* State 3: Cluster Root (/databases) -> Cluster Databases Summary & Objects */}
         {/* =================================================================== */}
         <div className="min-w-0">
-          {selectedRelation && activeDb ? (
-            <div className="rounded-lg border border-border bg-card p-5">
-              {/* Relation Header */}
-              <div className="mb-4 flex flex-wrap items-start justify-between gap-3 border-b border-border pb-4">
-                <div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h1 className="font-mono text-xl font-bold">
-                      {selectedRelation.schema}.{selectedRelation.name}
-                    </h1>
-                    <Badge variant="default">{selectedRelation.kind === "view" ? "View" : "Table"}</Badge>
-                    <Badge variant="mono">OID {selectedRelation.oid}</Badge>
-                  </div>
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    Database: <span className="font-mono font-semibold text-foreground">{activeDb.name}</span> · Owner:{" "}
-                    <span className="font-mono">{selectedRelation.owner}</span> · Size:{" "}
-                    <span className="font-mono">{selectedRelation.sizeLabel}</span>
-                    {selectedRelation.kind === "table" && (
-                      <>
-                        {" "}
-                        · Est. rows: <span className="font-mono">~{selectedRelation.estimatedRows.toLocaleString()}</span>
-                      </>
-                    )}
-                  </p>
-                </div>
-                <div className="flex items-center gap-2">
-                  {copiedNotice && <span className="text-xs font-medium text-[#1b6539]">{copiedNotice}</span>}
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => handleCopyQualified(selectedRelation)}
-                  >
-                    Copy identifier
+          {relationOid && activeDb ? (
+            relationDetailQuery.isLoading ? (
+              <div className="rounded-lg border border-border bg-card p-6 text-sm text-muted-foreground">
+                Loading relation metadata…
+              </div>
+            ) : relationDetailQuery.isError || !selectedRelation ? (
+              <div className="rounded-lg border border-border bg-card p-6">
+                <h1 className="text-lg font-bold">Object unavailable</h1>
+                <p className="mt-1.5 text-sm text-muted-foreground">
+                  {relationDetailQuery.isError
+                    ? errorMessage(relationDetailQuery.error)
+                    : "This table or view may have been dropped or you lack privileges to inspect it."}
+                </p>
+                <div className="mt-4">
+                  <Button render={<Link to={`${base}/databases/${activeDb.id}`} />} variant="outline" size="sm">
+                    Back to {activeDb.name}
                   </Button>
                 </div>
               </div>
-
-              <Tabs
-                value={activeTab}
-                onValueChange={(val) => {
-                  setSearchParams({ tab: String(val) });
-                }}
-              >
-                <TabsList>
-                  <TabsTrigger value="structure">Structure ({selectedRelation.columns.length} columns)</TabsTrigger>
-                  <TabsTrigger value="data">Data preview</TabsTrigger>
-                </TabsList>
-
-                {/* TAB 1: STRUCTURE */}
-                <TabsContent value="structure" className="grid gap-6">
+            ) : (
+              <div className="rounded-lg border border-border bg-card p-5">
+                {/* Relation Header */}
+                <div className="mb-4 flex flex-wrap items-start justify-between gap-3 border-b border-border pb-4">
                   <div>
-                    <h2 className="mb-2.5 text-sm font-semibold">Columns</h2>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h1 className="font-mono text-xl font-bold">
+                        {selectedRelation.schema}.{selectedRelation.name}
+                      </h1>
+                      <Badge variant="default">{selectedRelation.kind === "view" ? "View" : "Table"}</Badge>
+                      <Badge variant="mono">OID {selectedRelation.oid}</Badge>
+                    </div>
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      Database: <span className="font-mono font-semibold text-foreground">{activeDb.name}</span> ·
+                      Owner: <span className="font-mono">{selectedRelation.owner}</span> · Size:{" "}
+                      <span className="font-mono">{selectedRelation.sizeLabel}</span>
+                      {selectedRelation.kind === "table" && (
+                        <>
+                          {" "}
+                          · Est. rows:{" "}
+                          <span className="font-mono">~{selectedRelation.estimatedRows.toLocaleString()}</span>
+                        </>
+                      )}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {copiedNotice && <span className="text-xs font-medium text-[#1b6539]">{copiedNotice}</span>}
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => handleCopyQualified(selectedRelation)}
+                    >
+                      Copy identifier
+                    </Button>
+                  </div>
+                </div>
+
+                <Tabs
+                  value={activeTab}
+                  onValueChange={(val) => {
+                    setSearchParams({ tab: String(val) });
+                  }}
+                >
+                  <TabsList>
+                    <TabsTrigger value="structure">Structure ({selectedRelation.columns.length} columns)</TabsTrigger>
+                    <TabsTrigger value="data">Data preview</TabsTrigger>
+                  </TabsList>
+
+                  {/* TAB 1: STRUCTURE */}
+                  <TabsContent value="structure" className="grid gap-6">
+                    <div>
+                      <h2 className="mb-2.5 text-sm font-semibold">Columns</h2>
+                      <div className="overflow-x-auto rounded-md border border-border">
+                        <table className="w-full border-collapse text-left text-xs">
+                          <thead>
+                            <tr className="border-b border-border bg-[#fbfbf9] text-muted-foreground">
+                              <th className="px-3 py-2.5">#</th>
+                              <th className="px-3 py-2.5">Column</th>
+                              <th className="px-3 py-2.5">Data type</th>
+                              <th className="px-3 py-2.5">Nullable</th>
+                              <th className="px-3 py-2.5">Default</th>
+                              <th className="px-3 py-2.5">Comment</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-border">
+                            {selectedRelation.columns.map((col) => (
+                              <tr key={col.ordinal} className="hover:bg-accent/30">
+                                <td className="px-3 py-2.5 font-mono text-muted-foreground">{col.ordinal}</td>
+                                <td className="px-3 py-2.5 font-mono font-semibold">
+                                  {col.name}
+                                  {col.isPrimaryKey && (
+                                    <Badge variant="default" className="ml-2">
+                                      PK
+                                    </Badge>
+                                  )}
+                                </td>
+                                <td className="px-3 py-2.5 font-mono text-primary">{col.type}</td>
+                                <td className="px-3 py-2.5 font-mono">
+                                  {col.nullable ? (
+                                    <span className="text-muted-foreground">NULL</span>
+                                  ) : (
+                                    <span className="font-semibold">NOT NULL</span>
+                                  )}
+                                </td>
+                                <td className="px-3 py-2.5 font-mono text-muted-foreground">
+                                  {col.defaultValue || "—"}
+                                </td>
+                                <td className="px-3 py-2.5 text-muted-foreground">{col.comment || "—"}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+
+                    {selectedRelation.constraints.length > 0 && (
+                      <div>
+                        <h2 className="mb-2.5 text-sm font-semibold">Constraints &amp; foreign keys</h2>
+                        <ul className="grid gap-2 text-xs">
+                          {selectedRelation.constraints.map((c) => (
+                            <li
+                              key={c.name}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-[#fbfbf9] px-3.5 py-2.5"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-mono font-semibold">{c.name}</span>
+                                  <Badge variant="mono">{c.kind}</Badge>
+                                </div>
+                                <p className="mt-1 font-mono text-muted-foreground wrap-anywhere">{c.definition}</p>
+                              </div>
+                              {Boolean(c.referencedRelationOid) && (
+                                <Button
+                                  render={
+                                    <Link
+                                      to={`${base}/databases/${activeDb.id}/relations/${c.referencedRelationOid}?tab=structure`}
+                                    />
+                                  }
+                                  variant="outline"
+                                  size="xs"
+                                >
+                                  Jump to {c.referencedLabel}
+                                </Button>
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {selectedRelation.indexes.length > 0 && (
+                      <div>
+                        <h2 className="mb-2.5 text-sm font-semibold">Indexes</h2>
+                        <ul className="grid gap-2 text-xs">
+                          {selectedRelation.indexes.map((idx) => (
+                            <li key={idx.name} className="rounded-md border border-border bg-[#fbfbf9] px-3.5 py-2.5">
+                              <div className="flex items-center gap-2">
+                                <span className="font-mono font-semibold">{idx.name}</span>
+                                <Badge variant="mono">{idx.method}</Badge>
+                                {idx.unique && <Badge variant="ok">UNIQUE</Badge>}
+                              </div>
+                              <p className="mt-1 font-mono text-muted-foreground wrap-anywhere">{idx.definition}</p>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {selectedRelation.viewDefinition && (
+                      <div>
+                        <h2 className="mb-2.5 text-sm font-semibold">View definition</h2>
+                        <pre className="overflow-x-auto rounded-md border border-border bg-[#fbfbf9] p-3.5 font-mono text-xs leading-relaxed">
+                          {selectedRelation.viewDefinition}
+                        </pre>
+                      </div>
+                    )}
+                  </TabsContent>
+
+                  {/* TAB 2: DATA PREVIEW */}
+                  <TabsContent value="data" className="grid gap-4">
+                    {!server.queryConnectionEnabled && (
+                      <div className="rounded-md border border-[#d9c99e] bg-[#fdf9ec] px-3.5 py-2.5 text-xs text-[#6e5314]">
+                        No dedicated query role is configured on this server. Configure a read-only query role in{" "}
+                        <Link to={`${base}/settings`} className="font-semibold underline">
+                          Server Settings
+                        </Link>{" "}
+                        to isolate data browsing from the admin pool.
+                      </div>
+                    )}
+
+                    {!hasPrimaryKey && (
+                      <div className="rounded-md border border-border bg-muted/50 px-3.5 py-2 text-xs text-muted-foreground">
+                        This relation has no primary key. Pagination across large batches may repeat or skip rows if
+                        concurrent writes occur.
+                      </div>
+                    )}
+
+                    {/* Filter & Sort Toolbar */}
+                    <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-[#fbfbf9] p-2.5 text-xs">
+                      <span className="font-semibold text-muted-foreground">Filter:</span>
+                      <Select
+                        value={filterCol}
+                        onValueChange={(v) => {
+                          if (v) setFilterCol(v);
+                        }}
+                      >
+                        <SelectTrigger className="h-7 w-36 bg-card font-mono text-xs" aria-label="Filter column">
+                          <SelectValue>
+                            {(val: string | null) => (!val || val === "__all__" ? "All columns" : val)}
+                          </SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="__all__">All columns</SelectItem>
+                          {selectedRelation.columns.map((c) => (
+                            <SelectItem key={c.name} value={c.name}>
+                              <span className="font-mono">{c.name}</span>
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+
+                      {filterCol !== "__all__" && (
+                        <>
+                          <Select
+                            value={filterOp}
+                            onValueChange={(v) => {
+                              if (v) setFilterOp(v as typeof filterOp);
+                            }}
+                          >
+                            <SelectTrigger className="h-7 w-28 bg-card font-mono text-xs" aria-label="Filter operator">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="contains">ILIKE %…%</SelectItem>
+                              <SelectItem value="eq">= equals</SelectItem>
+                              <SelectItem value="is_null">IS NULL</SelectItem>
+                              <SelectItem value="not_null">IS NOT NULL</SelectItem>
+                            </SelectContent>
+                          </Select>
+
+                          {filterOp !== "is_null" && filterOp !== "not_null" && (
+                            <Input
+                              value={filterVal}
+                              onChange={(e) => setFilterVal(e.target.value)}
+                              placeholder="Parameter value…"
+                              className="h-7 w-40 bg-card font-mono text-xs"
+                            />
+                          )}
+                        </>
+                      )}
+
+                      <span className="ml-auto font-semibold text-muted-foreground">Sort:</span>
+                      <Select
+                        value={sortCol}
+                        onValueChange={(v) => {
+                          if (v) setSortCol(v);
+                        }}
+                      >
+                        <SelectTrigger className="h-7 w-36 bg-card font-mono text-xs" aria-label="Sort column">
+                          <SelectValue>
+                            {(val: string | null) => (!val || val === "__pk__" ? "Primary key" : val)}
+                          </SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="__pk__">Primary key</SelectItem>
+                          {selectedRelation.columns.map((c) => (
+                            <SelectItem key={c.name} value={c.name}>
+                              <span className="font-mono">{c.name}</span>
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={() => setSortDir((d) => (d === "ASC" ? "DESC" : "ASC"))}
+                        className="font-mono"
+                      >
+                        {sortDir}
+                      </Button>
+
+                      <Select
+                        value={pageSize}
+                        onValueChange={(v) => {
+                          if (v) setPageSize(v as typeof pageSize);
+                        }}
+                      >
+                        <SelectTrigger className="h-7 w-24 bg-card font-mono text-xs" aria-label="Batch size">
+                          <SelectValue>{(v: string | null) => `${v ?? "50"} rows`}</SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="50">50 rows</SelectItem>
+                          <SelectItem value="100">100 rows</SelectItem>
+                          <SelectItem value="200">200 rows</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    {previewQuery.isError && (
+                      <div
+                        className="rounded-r-md border-l-[3px] border-destructive bg-[#fcf0f1] px-3.5 py-2.5 text-xs text-[#812231]"
+                        role="alert"
+                      >
+                        {errorMessage(previewQuery.error)}
+                      </div>
+                    )}
+
+                    {/* Data Grid */}
                     <div className="overflow-x-auto rounded-md border border-border">
                       <table className="w-full border-collapse text-left text-xs">
                         <thead>
                           <tr className="border-b border-border bg-[#fbfbf9] text-muted-foreground">
-                            <th className="px-3 py-2.5">#</th>
-                            <th className="px-3 py-2.5">Column</th>
-                            <th className="px-3 py-2.5">Data type</th>
-                            <th className="px-3 py-2.5">Nullable</th>
-                            <th className="px-3 py-2.5">Default</th>
-                            <th className="px-3 py-2.5">Comment</th>
+                            {selectedRelation.columns.map((col) => (
+                              <th key={col.name} className="px-3 py-2.5 whitespace-nowrap">
+                                <span className="font-mono font-semibold text-foreground">{col.name}</span>
+                                <span className="ml-1.5 font-mono text-[10px] font-normal text-muted-foreground">
+                                  {col.type}
+                                </span>
+                              </th>
+                            ))}
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-border">
-                          {selectedRelation.columns.map((col) => (
-                            <tr key={col.ordinal} className="hover:bg-accent/30">
-                              <td className="px-3 py-2.5 font-mono text-muted-foreground">{col.ordinal}</td>
-                              <td className="px-3 py-2.5 font-mono font-semibold">
-                                {col.name}
-                                {col.isPrimaryKey && (
-                                  <Badge variant="default" className="ml-2">
-                                    PK
-                                  </Badge>
-                                )}
+                        <tbody className="divide-y divide-border font-mono">
+                          {previewQuery.isLoading ? (
+                            <tr>
+                              <td
+                                colSpan={Math.max(1, selectedRelation.columns.length)}
+                                className="px-4 py-8 text-center font-sans text-muted-foreground"
+                              >
+                                Running READ ONLY preview query…
                               </td>
-                              <td className="px-3 py-2.5 font-mono text-primary">{col.type}</td>
-                              <td className="px-3 py-2.5 font-mono">
-                                {col.nullable ? (
-                                  <span className="text-muted-foreground">NULL</span>
-                                ) : (
-                                  <span className="font-semibold">NOT NULL</span>
-                                )}
-                              </td>
-                              <td className="px-3 py-2.5 font-mono text-muted-foreground">{col.defaultValue ?? "—"}</td>
-                              <td className="px-3 py-2.5 text-muted-foreground">{col.comment ?? "—"}</td>
                             </tr>
-                          ))}
+                          ) : previewRows.length === 0 ? (
+                            <tr>
+                              <td
+                                colSpan={Math.max(1, selectedRelation.columns.length)}
+                                className="px-4 py-8 text-center font-sans text-muted-foreground"
+                              >
+                                0 rows matched the current filter criteria.
+                              </td>
+                            </tr>
+                          ) : (
+                            previewRows.map((row, rIdx) => (
+                              <tr key={rIdx} className="hover:bg-accent/30">
+                                {selectedRelation.columns.map((col) => {
+                                  const raw = row[col.name];
+                                  return (
+                                    <td key={col.name} className="max-w-[240px] px-3 py-2 align-top">
+                                      <CellValue
+                                        column={col.name}
+                                        value={raw}
+                                        onExpand={(title, content) => setExpandedCell({ title, content })}
+                                      />
+                                    </td>
+                                  );
+                                })}
+                              </tr>
+                            ))
+                          )}
                         </tbody>
                       </table>
                     </div>
-                  </div>
 
-                  {selectedRelation.constraints.length > 0 && (
-                    <div>
-                      <h2 className="mb-2.5 text-sm font-semibold">Constraints &amp; foreign keys</h2>
-                      <ul className="grid gap-2 text-xs">
-                        {selectedRelation.constraints.map((c) => (
-                          <li
-                            key={c.name}
-                            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-[#fbfbf9] px-3.5 py-2.5"
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                      <span>
+                        Showing {previewRows.length} row(s)
+                        {pageIndex > 0 ? ` (offset ${pageIndex * numericLimit})` : ""}
+                        {previewQuery.data
+                          ? ` · role="${previewQuery.data.executedRole}" · ${previewQuery.data.durationMs} ms`
+                          : ""}{" "}
+                        · <code className="font-mono">READ ONLY</code> transaction
+                      </span>
+                      <div className="flex items-center gap-2">
+                        {pageIndex > 0 && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="xs"
+                            onClick={() => setPageIndex((p) => Math.max(0, p - 1))}
                           >
-                            <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className="font-mono font-semibold">{c.name}</span>
-                                <Badge variant="mono">{c.kind}</Badge>
-                              </div>
-                              <p className="mt-1 font-mono text-muted-foreground wrap-anywhere">{c.definition}</p>
-                            </div>
-                            {c.referencedRelationOid && (
-                              <Button
-                                render={
-                                  <Link
-                                    to={`${base}/databases/${activeDb.id}/relations/${c.referencedRelationOid}?tab=structure`}
-                                  />
-                                }
-                                variant="outline"
-                                size="xs"
-                              >
-                                Jump to {c.referencedLabel}
-                              </Button>
-                            )}
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
-
-                  {selectedRelation.indexes.length > 0 && (
-                    <div>
-                      <h2 className="mb-2.5 text-sm font-semibold">Indexes</h2>
-                      <ul className="grid gap-2 text-xs">
-                        {selectedRelation.indexes.map((idx) => (
-                          <li key={idx.name} className="rounded-md border border-border bg-[#fbfbf9] px-3.5 py-2.5">
-                            <div className="flex items-center gap-2">
-                              <span className="font-mono font-semibold">{idx.name}</span>
-                              <Badge variant="mono">{idx.method}</Badge>
-                              {idx.unique && <Badge variant="ok">UNIQUE</Badge>}
-                            </div>
-                            <p className="mt-1 font-mono text-muted-foreground wrap-anywhere">{idx.definition}</p>
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
-
-                  {selectedRelation.viewDefinition && (
-                    <div>
-                      <h2 className="mb-2.5 text-sm font-semibold">View definition</h2>
-                      <pre className="overflow-x-auto rounded-md border border-border bg-[#fbfbf9] p-3.5 font-mono text-xs leading-relaxed">
-                        {selectedRelation.viewDefinition}
-                      </pre>
-                    </div>
-                  )}
-                </TabsContent>
-
-                {/* TAB 2: DATA PREVIEW */}
-                <TabsContent value="data" className="grid gap-4">
-                  {!server.queryConnectionEnabled && (
-                    <div className="rounded-md border border-[#d9c99e] bg-[#fdf9ec] px-3.5 py-2.5 text-xs text-[#6e5314]">
-                      No dedicated query role is configured on this server. Configure a read-only query role in{" "}
-                      <Link to={`${base}/settings`} className="font-semibold underline">
-                        Server Settings
-                      </Link>{" "}
-                      to isolate data browsing from the admin pool.
-                    </div>
-                  )}
-
-                  {!hasPrimaryKey && (
-                    <div className="rounded-md border border-border bg-muted/50 px-3.5 py-2 text-xs text-muted-foreground">
-                      This relation has no primary key. Pagination across large batches may repeat or skip rows if
-                      concurrent writes occur.
-                    </div>
-                  )}
-
-                  {/* Filter & Sort Toolbar */}
-                  <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-[#fbfbf9] p-2.5 text-xs">
-                    <span className="font-semibold text-muted-foreground">Filter:</span>
-                    <Select
-                      value={filterCol}
-                      onValueChange={(v) => {
-                        if (v) setFilterCol(v);
-                      }}
-                    >
-                      <SelectTrigger className="h-7 w-36 bg-card font-mono text-xs" aria-label="Filter column">
-                        <SelectValue>
-                          {(val: string | null) => (!val || val === "__all__" ? "All columns" : val)}
-                        </SelectValue>
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="__all__">All columns</SelectItem>
-                        {selectedRelation.columns.map((c) => (
-                          <SelectItem key={c.name} value={c.name}>
-                            <span className="font-mono">{c.name}</span>
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-
-                    {filterCol !== "__all__" && (
-                      <>
-                        <Select
-                          value={filterOp}
-                          onValueChange={(v) => {
-                            if (v) setFilterOp(v as typeof filterOp);
-                          }}
+                            Previous
+                          </Button>
+                        )}
+                        {previewQuery.data?.hasMore && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="xs"
+                            onClick={() => setPageIndex((p) => p + 1)}
+                          >
+                            Next batch
+                          </Button>
+                        )}
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          onClick={() => openRelationInSqlWorkbench(activeDb, selectedRelation)}
                         >
-                          <SelectTrigger className="h-7 w-28 bg-card font-mono text-xs" aria-label="Filter operator">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="contains">ILIKE %…%</SelectItem>
-                            <SelectItem value="eq">= equals</SelectItem>
-                            <SelectItem value="is_null">IS NULL</SelectItem>
-                            <SelectItem value="not_null">IS NOT NULL</SelectItem>
-                          </SelectContent>
-                        </Select>
-
-                        {filterOp !== "is_null" && filterOp !== "not_null" && (
-                          <Input
-                            value={filterVal}
-                            onChange={(e) => setFilterVal(e.target.value)}
-                            placeholder="Parameter value…"
-                            className="h-7 w-40 bg-card font-mono text-xs"
-                          />
-                        )}
-                      </>
-                    )}
-
-                    <span className="ml-auto font-semibold text-muted-foreground">Sort:</span>
-                    <Select
-                      value={sortCol}
-                      onValueChange={(v) => {
-                        if (v) setSortCol(v);
-                      }}
-                    >
-                      <SelectTrigger className="h-7 w-36 bg-card font-mono text-xs" aria-label="Sort column">
-                        <SelectValue>
-                          {(val: string | null) => (!val || val === "__pk__" ? "Primary key" : val)}
-                        </SelectValue>
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="__pk__">Primary key</SelectItem>
-                        {selectedRelation.columns.map((c) => (
-                          <SelectItem key={c.name} value={c.name}>
-                            <span className="font-mono">{c.name}</span>
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="xs"
-                      onClick={() => setSortDir((d) => (d === "ASC" ? "DESC" : "ASC"))}
-                      className="font-mono"
-                    >
-                      {sortDir}
-                    </Button>
-
-                    <Select
-                      value={pageSize}
-                      onValueChange={(v) => {
-                        if (v) setPageSize(v as typeof pageSize);
-                      }}
-                    >
-                      <SelectTrigger className="h-7 w-24 bg-card font-mono text-xs" aria-label="Batch size">
-                        <SelectValue>{(v: string | null) => `${v ?? "50"} rows`}</SelectValue>
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="50">50 rows</SelectItem>
-                        <SelectItem value="100">100 rows</SelectItem>
-                        <SelectItem value="200">200 rows</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-
-                  {/* Data Grid */}
-                  <div className="overflow-x-auto rounded-md border border-border">
-                    <table className="w-full border-collapse text-left text-xs">
-                      <thead>
-                        <tr className="border-b border-border bg-[#fbfbf9] text-muted-foreground">
-                          {selectedRelation.columns.map((col) => (
-                            <th key={col.name} className="px-3 py-2.5 whitespace-nowrap">
-                              <span className="font-mono font-semibold text-foreground">{col.name}</span>
-                              <span className="ml-1.5 font-mono text-[10px] font-normal text-muted-foreground">
-                                {col.type}
-                              </span>
-                            </th>
-                          ))}
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-border font-mono">
-                        {previewRows.length === 0 ? (
-                          <tr>
-                            <td
-                              colSpan={selectedRelation.columns.length}
-                              className="px-4 py-8 text-center font-sans text-muted-foreground"
-                            >
-                              0 rows matched the current filter criteria.
-                            </td>
-                          </tr>
-                        ) : (
-                          previewRows.map((row, rIdx) => (
-                            <tr key={rIdx} className="hover:bg-accent/30">
-                              {selectedRelation.columns.map((col) => {
-                                const raw = row[col.name];
-                                return (
-                                  <td key={col.name} className="max-w-[240px] px-3 py-2 align-top">
-                                    <CellValue
-                                      column={col.name}
-                                      value={raw}
-                                      onExpand={(title, content) => setExpandedCell({ title, content })}
-                                    />
-                                  </td>
-                                );
-                              })}
-                            </tr>
-                          ))
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-                    <span>
-                      Showing {previewRows.length} row(s) · <code className="font-mono">READ ONLY</code> transaction ·
-                      Data edits run through Tickets
-                    </span>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="xs"
-                      onClick={() => openRelationInSqlWorkbench(activeDb, selectedRelation)}
-                    >
-                      Edit generated SELECT in SQL workbench
-                    </Button>
-                  </div>
-                </TabsContent>
-              </Tabs>
+                          Edit generated SELECT in SQL workbench
+                        </Button>
+                      </div>
+                    </div>
+                  </TabsContent>
+                </Tabs>
+              </div>
+            )
+          ) : databaseId && !dbsQuery.isLoading && !activeDb ? (
+            <div className="rounded-lg border border-border bg-card p-6">
+              <h1 className="text-lg font-bold">Database not found</h1>
+              <p className="mt-1 text-sm text-muted-foreground">
+                The requested database does not exist on <strong>{server.name}</strong> or was dropped.
+              </p>
+              <div className="mt-4">
+                <Button render={<Link to={`${base}/databases`} />} variant="outline" size="sm">
+                  Back to Cluster Catalog
+                </Button>
+              </div>
             </div>
           ) : activeDb ? (
             /* STATE 2: Database-level Inspector */
             <DatabaseOverviewPanel
               base={base}
               db={activeDb}
-              relations={ws.relations.filter((r) => r.databaseId === activeDb.id)}
+              schemas={schemasByDb[activeDb.id] ?? []}
+              relations={relationsByDb[activeDb.id] ?? []}
               showSystemSchemas={showSystemSchemas}
-              onNewSchema={() => setSchemaModalDb(activeDb)}
+              onNewSchema={() => {
+                setSchemaError("");
+                setSchemaModalDb(activeDb);
+              }}
               onNewTable={(schemaName) => openDdlTicketForDatabase(activeDb, schemaName)}
             />
           ) : (
@@ -979,9 +1234,16 @@ export function CatalogExplorerPage({ server }: { server: MockServer }) {
               base={base}
               serverName={server.name}
               databases={visibleDatabases}
-              relations={ws.relations}
-              onNewDatabase={() => setDbModalOpen(true)}
-              onNewSchema={(db) => setSchemaModalDb(db)}
+              schemasByDb={schemasByDb}
+              relations={allLoadedRelations}
+              onNewDatabase={() => {
+                setDbError("");
+                setDbModalOpen(true);
+              }}
+              onNewSchema={(db) => {
+                setSchemaError("");
+                setSchemaModalDb(db);
+              }}
             />
           )}
         </div>
@@ -993,11 +1255,10 @@ export function CatalogExplorerPage({ server }: { server: MockServer }) {
           <div>
             <DialogTitle>Create database</DialogTitle>
             <DialogDescription className="mt-1">
-              Runs as a dedicated non-transactional admin action on <strong>{server.name}</strong> and records an audit
-              event.
+              Runs as a dedicated non-transactional admin action on <strong>{server.name}</strong>.
             </DialogDescription>
           </div>
-          <form onSubmit={handleCreateDatabase} className="grid gap-4">
+          <form onSubmit={(e) => void handleCreateDatabase(e)} className="grid gap-4">
             <div className="field">
               <Label htmlFor="new-db-name">Database name</Label>
               <Input
@@ -1022,9 +1283,9 @@ export function CatalogExplorerPage({ server }: { server: MockServer }) {
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {ws.roles.map((r) => (
-                    <SelectItem key={r.oid} value={r.name}>
-                      <span className="font-mono">{r.name}</span>
+                  {roleNames.map((roleName) => (
+                    <SelectItem key={roleName} value={roleName}>
+                      <span className="font-mono">{roleName}</span>
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -1037,13 +1298,18 @@ export function CatalogExplorerPage({ server }: { server: MockServer }) {
               </pre>
             </div>
             {dbError && (
-              <p className="rounded-r border-l-[3px] border-destructive bg-[#fcf0f1] px-3 py-2 text-xs text-[#812231]">
+              <p
+                className="rounded-r border-l-[3px] border-destructive bg-[#fcf0f1] px-3 py-2 text-xs text-[#812231]"
+                role="alert"
+              >
                 {dbError}
               </p>
             )}
             <div className="flex justify-end gap-2 pt-2">
               <DialogClose render={<Button type="button" variant="ghost" />}>Cancel</DialogClose>
-              <Button type="submit">Create database</Button>
+              <Button type="submit" disabled={creatingDb}>
+                {creatingDb ? "Creating…" : "Create database"}
+              </Button>
             </div>
           </form>
         </DialogContent>
@@ -1058,7 +1324,7 @@ export function CatalogExplorerPage({ server }: { server: MockServer }) {
               Creates a new namespace inside database <strong className="font-mono">{schemaModalDb?.name}</strong>.
             </DialogDescription>
           </div>
-          <form onSubmit={handleCreateSchema} className="grid gap-4">
+          <form onSubmit={(e) => void handleCreateSchema(e)} className="grid gap-4">
             <div className="field">
               <Label htmlFor="schema-name">Schema name</Label>
               <Input
@@ -1067,6 +1333,7 @@ export function CatalogExplorerPage({ server }: { server: MockServer }) {
                 onChange={(e) => setNewSchemaName(e.target.value)}
                 placeholder="analytics_staging"
                 className="font-mono"
+                maxLength={63}
                 required
               />
             </div>
@@ -1082,17 +1349,27 @@ export function CatalogExplorerPage({ server }: { server: MockServer }) {
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {ws.roles.map((r) => (
-                    <SelectItem key={r.oid} value={r.name}>
-                      <span className="font-mono">{r.name}</span>
+                  {roleNames.map((roleName) => (
+                    <SelectItem key={roleName} value={roleName}>
+                      <span className="font-mono">{roleName}</span>
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
             </div>
+            {schemaError && (
+              <p
+                className="rounded-r border-l-[3px] border-destructive bg-[#fcf0f1] px-3 py-2 text-xs text-[#812231]"
+                role="alert"
+              >
+                {schemaError}
+              </p>
+            )}
             <div className="flex justify-end gap-2 pt-2">
               <DialogClose render={<Button type="button" variant="ghost" />}>Cancel</DialogClose>
-              <Button type="submit">Create schema</Button>
+              <Button type="submit" disabled={creatingSchema}>
+                {creatingSchema ? "Creating…" : "Create schema"}
+              </Button>
             </div>
           </form>
         </DialogContent>
@@ -1120,19 +1397,21 @@ export function CatalogExplorerPage({ server }: { server: MockServer }) {
 function DatabaseOverviewPanel({
   base,
   db,
+  schemas: allSchemas,
   relations,
   showSystemSchemas,
   onNewSchema,
   onNewTable,
 }: {
   base: string;
-  db: MockDatabase;
-  relations: MockRelation[];
+  db: CatalogDatabase;
+  schemas: CatalogSchema[];
+  relations: CatalogRelationSummary[];
   showSystemSchemas: boolean;
   onNewSchema: () => void;
   onNewTable: (schemaName: string) => void;
 }) {
-  const schemas = db.schemas.filter((s) => showSystemSchemas || !s.isSystem);
+  const schemas = allSchemas.filter((s) => showSystemSchemas || !s.isSystem);
   const tableCount = relations.filter((r) => r.kind === "table").length;
   const viewCount = relations.filter((r) => r.kind === "view").length;
 
@@ -1207,7 +1486,7 @@ function DatabaseOverviewPanel({
                           <td className="px-3 py-2.5">
                             <Badge variant="mono">{rel.kind}</Badge>
                           </td>
-                          <td className="px-3 py-2.5 font-mono">{rel.columns.length}</td>
+                          <td className="px-3 py-2.5 font-mono">{rel.columnCount}</td>
                           <td className="px-3 py-2.5 font-mono text-muted-foreground">
                             {rel.kind === "view" ? "—" : `~${rel.estimatedRows.toLocaleString()}`}
                           </td>
@@ -1257,42 +1536,28 @@ function ClusterCatalogPanel({
   base,
   serverName,
   databases,
+  schemasByDb,
   relations,
   onNewDatabase,
   onNewSchema,
 }: {
   base: string;
   serverName: string;
-  databases: MockDatabase[];
-  relations: MockRelation[];
+  databases: CatalogDatabase[];
+  schemasByDb: Record<string, CatalogSchema[]>;
+  relations: CatalogRelationSummary[];
   onNewDatabase: () => void;
-  onNewSchema: (db: MockDatabase) => void;
+  onNewSchema: (db: CatalogDatabase) => void;
 }) {
-  const connectableDbs = databases.filter((d) => d.connectable);
-  const totalSchemas = connectableDbs.reduce(
-    (acc, db) => acc + db.schemas.filter((s) => !s.isSystem).length,
-    0
-  );
-  const totalTables = relations.filter((r) => r.kind === "table").length;
-  const totalViews = relations.filter((r) => r.kind === "view").length;
-
   return (
     <div className="grid gap-5">
-      {/* Summary Strip */}
-      <div className="grid gap-3 sm:grid-cols-4">
-        <MetricCard label="Databases" value={String(connectableDbs.length)} sub="Connectable in cluster" />
-        <MetricCard label="User schemas" value={String(totalSchemas)} sub="Across active databases" />
-        <MetricCard label="Tables" value={String(totalTables)} sub="Browsable structures & rows" />
-        <MetricCard label="Views" value={String(totalViews)} sub="Read-only query definitions" />
-      </div>
-
       {/* Database Cards with Quick Schema & Object Chips */}
       <div className="rounded-lg border border-border bg-card">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-5 py-4">
           <div>
             <h1 className="text-lg font-bold">Databases on {serverName}</h1>
             <p className="text-xs text-muted-foreground">
-              Expand any database in the left object tree or pick an object below to inspect structure and data.
+              Expand a database in the object tree to load its schemas, tables, and views.
             </p>
           </div>
           <Button type="button" size="sm" onClick={onNewDatabase}>
@@ -1302,8 +1567,13 @@ function ClusterCatalogPanel({
 
         <ul className="divide-y divide-border">
           {databases.map((db) => {
-            const userSchemas = db.schemas.filter((s) => !s.isSystem);
-            const dbRels = relations.filter((r) => r.databaseId === db.id);
+            const userSchemas = (schemasByDb[db.id] ?? []).filter((s) => !s.isSystem);
+            const dbRels = relations.filter(
+              (r) =>
+                r.databaseId === db.id &&
+                r.schema !== "pg_catalog" &&
+                r.schema !== "information_schema",
+            );
             return (
               <li key={db.id} className="p-5">
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -1326,8 +1596,8 @@ function ClusterCatalogPanel({
                       {!db.connectable && <Badge variant="warn">Restricted</Badge>}
                     </div>
                     <p className="mt-1 text-xs text-muted-foreground">
-                      Owner: <span className="font-mono text-foreground">{db.owner}</span> · {userSchemas.length} user
-                      schemas · {dbRels.length} tables/views
+                      Owner: <span className="font-mono text-foreground">{db.owner}</span>
+                      {schemasByDb[db.id] && ` · ${userSchemas.length} user schemas`}
                       {db.restrictedReason ? ` · ${db.restrictedReason}` : ""}
                     </p>
                   </div>
@@ -1366,16 +1636,6 @@ function ClusterCatalogPanel({
           })}
         </ul>
       </div>
-    </div>
-  );
-}
-
-function MetricCard({ label, value, sub }: { label: string; value: string; sub: string }) {
-  return (
-    <div className="rounded-lg border border-border bg-card px-4 py-3.5">
-      <span className="text-xs font-semibold text-muted-foreground">{label}</span>
-      <p className="mt-1 font-mono text-2xl font-bold">{value}</p>
-      <p className="mt-0.5 text-[11px] text-muted-foreground">{sub}</p>
     </div>
   );
 }

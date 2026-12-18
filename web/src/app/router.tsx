@@ -8,7 +8,8 @@ import { useSession, useUpdateSession } from "../features/auth/session";
 import { NewServerPage } from "../features/servers/NewServerPage";
 import { ServerHomePage } from "../features/servers/ServerHomePage";
 import { ServersPage } from "../features/servers/ServersPage";
-import { serverPath, useMockServers, type ServerDetails } from "../features/servers/mockServers";
+import { WorkspaceDraftProvider } from "../features/workspace/draftContext";
+import { serverPath, useServers, type ManagedServer } from "../features/servers/api";
 import { APIError, errorMessage } from "../shared/api/client";
 import { Panel } from "../shared/ui/Panel";
 import { Shell } from "./Shell";
@@ -25,6 +26,9 @@ const BackupsPage = lazy(() => import("../features/backups/BackupsPage").then((m
 const ServerSettingsPage = lazy(() =>
   import("../features/settings/ServerSettingsPage").then((m) => ({ default: m.ServerSettingsPage }))
 );
+const ServerHistoryPage = lazy(() =>
+  import("../features/servers/ServerHistoryPage").then((m) => ({ default: m.ServerHistoryPage }))
+);
 
 export function AppRouter() {
   const session = useSession();
@@ -36,8 +40,18 @@ export function AppRouter() {
   const matchedServerId = isNewServerPage ? undefined : serverPrefixMatch?.params.serverId;
 
   const navigate = useNavigate();
-  const { servers, routeServer, currentServer, addServer, updateServer, removeServer } =
-    useMockServers(matchedServerId);
+  const {
+    servers,
+    isLoading: serversLoading,
+    isError: serversError,
+    error: serversFetchError,
+    refetch: refetchServers,
+    routeServer,
+    currentServer,
+    upsertCachedServer,
+    removeCachedServer,
+    clearServersCache,
+  } = useServers(Boolean(current?.authenticated), matchedServerId);
 
   if (!current) {
     return (
@@ -67,9 +81,6 @@ export function AppRouter() {
     );
   }
 
-  const defaultSignedInHome = currentServer ? serverPath(currentServer.id) : "/servers";
-  const home = current.authenticated ? defaultSignedInHome : current.initialized ? "/login" : "/setup";
-
   async function handleSignOut() {
     try {
       await signOut();
@@ -78,11 +89,38 @@ export function AppRouter() {
         // Still clear local session cache if session expired on backend
       }
     }
+    await clearServersCache();
     await updateSession({ initialized: true, authenticated: false });
   }
 
-  function createServer(details: ServerDetails) {
-    const server = addServer(details);
+  if (current.authenticated && (serversLoading || serversError)) {
+    return (
+      <Shell authenticated={true} username={current.username} onSignOut={() => void handleSignOut()}>
+        <Panel title={serversError ? "Could not load PostgreSQL servers" : "Loading servers"}>
+          {serversError ? (
+            <>
+              <p className="error" role="alert">
+                {errorMessage(serversFetchError)}
+              </p>
+              <div className="mt-5">
+                <Button type="button" className="min-h-11" onClick={() => void refetchServers()}>
+                  Retry
+                </Button>
+              </div>
+            </>
+          ) : (
+            <p role="status">Loading registered PostgreSQL servers…</p>
+          )}
+        </Panel>
+      </Shell>
+    );
+  }
+
+  const defaultSignedInHome = currentServer ? serverPath(currentServer.id) : "/servers";
+  const home = current.authenticated ? defaultSignedInHome : current.initialized ? "/login" : "/setup";
+
+  function handleServerCreated(server: ManagedServer) {
+    upsertCachedServer(server);
     navigate(serverPath(server.id), { replace: true });
   }
 
@@ -105,16 +143,23 @@ export function AppRouter() {
             element={home === "/login" ? <AuthPage mode="login" /> : <Navigate to={home} replace />}
           />
 
-          <Route element={current.authenticated ? <Outlet /> : <Navigate to={home} replace />}>
+          <Route element={current.authenticated ? <WorkspaceDraftProvider><Outlet /></WorkspaceDraftProvider> : <Navigate to={home} replace />}>
             <Route index element={<Navigate to={defaultSignedInHome} replace />} />
             <Route path="/account" element={<AccountPage username={current.username ?? ""} />} />
             <Route path="/servers" element={<ServersPage servers={servers} currentServerId={currentServer?.id} />} />
-            <Route path="/servers/new" element={<NewServerPage onAdd={createServer} />} />
+            <Route path="/servers/new" element={<NewServerPage onCreated={handleServerCreated} />} />
+            <Route path="/servers/:serverId/history" element={<ServerHistoryPage />} />
 
             {/* Server-scoped module routes */}
             <Route
               path="/servers/:serverId"
-              element={routeServer ? <ServerHomePage server={routeServer} /> : <Navigate to="/servers" replace />}
+              element={
+                routeServer ? (
+                  <ServerHomePage server={routeServer} onServerUpdated={upsertCachedServer} />
+                ) : (
+                  <Navigate to="/servers" replace />
+                )
+              }
             />
             <Route
               path="/servers/:serverId/databases"
@@ -138,7 +183,7 @@ export function AppRouter() {
             />
             <Route
               path="/servers/:serverId/sql"
-              element={routeServer ? <SqlWorkbenchPage server={routeServer} /> : <Navigate to="/servers" replace />}
+              element={routeServer ? <SqlWorkbenchPage server={routeServer} servers={servers} /> : <Navigate to="/servers" replace />}
             />
             <Route
               path="/servers/:serverId/tickets"
@@ -162,7 +207,11 @@ export function AppRouter() {
               path="/servers/:serverId/settings"
               element={
                 routeServer ? (
-                  <ServerSettingsPage server={routeServer} onUpdate={updateServer} onRetire={removeServer} />
+                  <ServerSettingsPage
+                    server={routeServer}
+                    onUpdated={upsertCachedServer}
+                    onRetired={removeCachedServer}
+                  />
                 ) : (
                   <Navigate to="/servers" replace />
                 )

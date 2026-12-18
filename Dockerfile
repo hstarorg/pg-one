@@ -1,5 +1,6 @@
 FROM node:26-bookworm-slim AS frontend
-RUN corepack enable pnpm
+COPY --from=ghcr.io/pnpm/pnpm:12.28.0 /opt/pnpm/ /opt/pnpm/
+ENV PATH="/opt/pnpm:${PATH}"
 WORKDIR /app/web
 COPY web/package.json web/pnpm-lock.yaml ./
 RUN --mount=type=cache,id=pg-one-pnpm,target=/pnpm/store \

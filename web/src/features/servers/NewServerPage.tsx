@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { Link } from "react-router";
+import { APIError, errorMessage } from "@/shared/api/client";
 import { Button } from "@/shared/ui/button";
 import { Checkbox } from "@/shared/ui/checkbox";
 import { Input } from "@/shared/ui/input";
@@ -14,14 +15,15 @@ import {
 import {
   TLS_MODES,
   formatServerAddress,
-  simulateConnectionProbe,
+  registerServer,
+  testServerConnection,
+  type ManagedServer,
   type ProbeDiagnostic,
   type ProbeStageStatus,
-  type ServerDetails,
   type TlsMode,
-} from "./mockServers";
+} from "./api";
 
-export function NewServerPage({ onAdd }: { onAdd: (details: ServerDetails) => void }) {
+export function NewServerPage({ onCreated }: { onCreated: (server: ManagedServer) => void }) {
   const [name, setName] = useState("");
   const [host, setHost] = useState("127.0.0.1");
   const [port, setPort] = useState("5432");
@@ -32,11 +34,12 @@ export function NewServerPage({ onAdd }: { onAdd: (details: ServerDetails) => vo
   const [adminUsername, setAdminUsername] = useState("pgone_admin");
   const [adminPassword, setAdminPassword] = useState("");
 
-  const [queryConnectionEnabled, setQueryConnectionEnabled] = useState(true);
+  const [queryConnectionEnabled, setQueryConnectionEnabled] = useState(false);
   const [queryUsername, setQueryUsername] = useState("pgone_reader");
   const [queryPassword, setQueryPassword] = useState("");
 
   const [testing, setTesting] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [probe, setProbe] = useState<ProbeDiagnostic | null>(null);
   const [testedSignature, setTestedSignature] = useState<string | null>(null);
   const [formError, setFormError] = useState("");
@@ -77,7 +80,7 @@ export function NewServerPage({ onAdd }: { onAdd: (details: ServerDetails) => vo
     return null;
   }
 
-  function runConnectionTest() {
+  async function runConnectionTest() {
     setFormError("");
     const validationError = validateConnectionFields();
     if (validationError) {
@@ -87,28 +90,29 @@ export function NewServerPage({ onAdd }: { onAdd: (details: ServerDetails) => vo
 
     setTesting(true);
     const snapshotSignature = currentSignature;
-    const input = {
-      host: host.trim(),
-      port: parsedPort,
-      maintenanceDatabase: maintenanceDatabase.trim(),
-      tlsMode,
-      caCertRef: needsCa ? caCertRef.trim() : undefined,
-      adminUsername: adminUsername.trim(),
-      adminPassword,
-      queryConnectionEnabled,
-      queryUsername: queryConnectionEnabled ? queryUsername.trim() : undefined,
-      queryPassword: queryConnectionEnabled ? queryPassword : undefined,
-    };
-
-    window.setTimeout(() => {
-      const result = simulateConnectionProbe(input);
+    try {
+      const result = await testServerConnection({
+        host: host.trim(),
+        port: parsedPort,
+        maintenanceDatabase: maintenanceDatabase.trim(),
+        tlsMode,
+        caCertRef: needsCa && caCertRef.trim() ? caCertRef.trim() : undefined,
+        adminUsername: adminUsername.trim(),
+        adminPassword,
+        queryConnectionEnabled,
+        queryUsername: queryConnectionEnabled ? queryUsername.trim() : undefined,
+        queryPassword: queryConnectionEnabled ? queryPassword : undefined,
+      });
       setProbe(result);
       setTestedSignature(snapshotSignature);
+    } catch (cause) {
+      setFormError(errorMessage(cause));
+    } finally {
       setTesting(false);
-    }, 260);
+    }
   }
 
-  function submit(event: FormEvent<HTMLFormElement>) {
+  async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setFormError("");
 
@@ -123,44 +127,41 @@ export function NewServerPage({ onAdd }: { onAdd: (details: ServerDetails) => vo
       return;
     }
 
-    const finalProbe =
-      probeIsFresh && probe
-        ? probe
-        : simulateConnectionProbe({
-            host: host.trim(),
-            port: parsedPort,
-            maintenanceDatabase: maintenanceDatabase.trim(),
-            tlsMode,
-            caCertRef: needsCa ? caCertRef.trim() : undefined,
-            adminUsername: adminUsername.trim(),
-            adminPassword,
-            queryConnectionEnabled,
-            queryUsername: queryConnectionEnabled ? queryUsername.trim() : undefined,
-            queryPassword: queryConnectionEnabled ? queryPassword : undefined,
-          });
-
-    setProbe(finalProbe);
-    setTestedSignature(currentSignature);
-
-    if (finalProbe.overall !== "ok") {
-      setFormError("Connection check failed. Fix the highlighted issue below before registering this server.");
-      return;
+    setSubmitting(true);
+    const snapshotSignature = currentSignature;
+    try {
+      const created = await registerServer({
+        name: name.trim(),
+        host: host.trim(),
+        port: parsedPort,
+        maintenanceDatabase: maintenanceDatabase.trim(),
+        tlsMode,
+        caCertRef: needsCa && caCertRef.trim() ? caCertRef.trim() : undefined,
+        adminUsername: adminUsername.trim(),
+        adminPassword,
+        queryConnectionEnabled,
+        queryUsername: queryConnectionEnabled ? queryUsername.trim() : undefined,
+        queryPassword: queryConnectionEnabled ? queryPassword : undefined,
+      });
+      if (created.probe) {
+        setProbe(created.probe);
+        setTestedSignature(snapshotSignature);
+      }
+      onCreated(created);
+    } catch (cause) {
+      if (cause instanceof APIError && cause.details && typeof cause.details === "object" && "probe" in cause.details) {
+        const failedProbe = (cause.details as { probe?: ProbeDiagnostic }).probe;
+        if (failedProbe) {
+          setProbe(failedProbe);
+          setTestedSignature(snapshotSignature);
+          setFormError("Connection check failed. Fix the highlighted issue below before registering this server.");
+          return;
+        }
+      }
+      setFormError(errorMessage(cause));
+    } finally {
+      setSubmitting(false);
     }
-
-    onAdd({
-      name: name.trim(),
-      host: host.trim(),
-      port: parsedPort,
-      maintenanceDatabase: maintenanceDatabase.trim(),
-      tlsMode,
-      caCertRef: needsCa && caCertRef.trim() ? caCertRef.trim() : undefined,
-      adminUsername: adminUsername.trim(),
-      hasAdminPassword: true,
-      queryConnectionEnabled,
-      queryUsername: queryConnectionEnabled ? queryUsername.trim() : undefined,
-      hasQueryPassword: queryConnectionEnabled ? true : undefined,
-      probe: finalProbe,
-    });
   }
 
   const activeTlsDescription = TLS_MODES.find((item) => item.value === tlsMode)?.description;
@@ -355,9 +356,10 @@ export function NewServerPage({ onAdd }: { onAdd: (details: ServerDetails) => vo
           <fieldset className="grid gap-4 border-0 p-0 m-0">
             <div className="flex items-start justify-between gap-3">
               <div>
-                <legend className="text-base font-semibold">Read-only query connection</legend>
+                <legend className="text-base font-semibold">Separate read-only query role (optional)</legend>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  Isolated low-privilege role used exclusively for the SQL workbench and table data preview.
+                  Optional low-privilege role for SQL workbench and previews. Leave off to use the admin connection in
+                  strict <code className="font-mono">READ ONLY</code> transaction mode.
                 </p>
               </div>
               <Label htmlFor="configure-query-now" className="cursor-pointer">
@@ -366,7 +368,7 @@ export function NewServerPage({ onAdd }: { onAdd: (details: ServerDetails) => vo
                   checked={queryConnectionEnabled}
                   onCheckedChange={(checked) => setQueryConnectionEnabled(Boolean(checked))}
                 />
-                Configure now
+                Enable dedicated query role
               </Label>
             </div>
 
@@ -399,8 +401,9 @@ export function NewServerPage({ onAdd }: { onAdd: (details: ServerDetails) => vo
               </div>
             ) : (
               <div className="rounded-md border border-border bg-muted/50 px-3.5 py-2.5 text-xs text-muted-foreground">
-                Skipped for now. Catalog metadata will load via the admin connection; SQL workbench and table data
-                preview will stay disabled until a query role is added in Server Settings.
+                Default mode: SQL workbench and table data previews will run via{" "}
+                <code className="font-mono">{adminUsername || "admin"}</code> inside an enforced{" "}
+                <code className="font-mono">SET TRANSACTION READ ONLY</code> transaction with static SQL guard checks.
               </div>
             )}
           </fieldset>
@@ -420,13 +423,17 @@ export function NewServerPage({ onAdd }: { onAdd: (details: ServerDetails) => vo
                 type="button"
                 variant="outline"
                 className="min-h-11 px-4"
-                onClick={runConnectionTest}
-                disabled={testing}
+                onClick={() => void runConnectionTest()}
+                disabled={testing || submitting}
               >
                 {testing ? "Testing connection…" : "Test connection"}
               </Button>
-              <Button className="min-h-11 px-5" type="submit" disabled={testing}>
-                {probeIsFresh && probe?.overall === "ok" ? "Register server" : "Test & register server"}
+              <Button className="min-h-11 px-5" type="submit" disabled={testing || submitting}>
+                {submitting
+                  ? "Registering…"
+                  : probeIsFresh && probe?.overall === "ok"
+                    ? "Register server"
+                    : "Test & register server"}
               </Button>
             </div>
             <Button render={<Link to="/servers" />} variant="ghost" className="min-h-11">
@@ -447,7 +454,7 @@ export function NewServerPage({ onAdd }: { onAdd: (details: ServerDetails) => vo
               </h2>
               <p className="mt-0.5 font-mono text-xs text-muted-foreground wrap-anywhere">{previewEndpoint}</p>
             </div>
-            <ProbeBadge probe={probe} isFresh={probeIsFresh} testing={testing} />
+            <ProbeBadge probe={probe} isFresh={probeIsFresh} testing={testing || submitting} />
           </div>
 
           {!probe ? (

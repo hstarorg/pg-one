@@ -14,7 +14,18 @@ import (
 	"github.com/labstack/echo/v5/middleware"
 )
 
-func New(auth *biz.Auth, ping func(context.Context) error, assets fs.FS, publicOrigin string) *echo.Echo {
+func New(
+	auth *biz.Auth,
+	servers *biz.Servers,
+	catalog *biz.Catalog,
+	queries *biz.Queries,
+	roles *biz.Roles,
+	tickets *biz.Tickets,
+	backups *biz.Backups,
+	ping func(context.Context) error,
+	assets fs.FS,
+	publicOrigin string,
+) *echo.Echo {
 	e := echo.New()
 	e.HTTPErrorHandler = reply.HandleError
 	e.Use(middleware.RequestID(), middleware.Recover(), securityHeaders)
@@ -28,9 +39,23 @@ func New(auth *biz.Auth, ping func(context.Context) error, assets fs.FS, publicO
 	})
 
 	api := e.Group("/api/v1", browserAPI(publicOrigin))
-	routes.MountAuth(api, auth, strings.HasPrefix(publicOrigin, "https://"), func(next routes.SessionHandler) echo.HandlerFunc {
+	protect := func(next routes.SessionHandler) echo.HandlerFunc {
 		return protectSession(auth, next)
+	}
+	routes.MountAuth(api, auth, strings.HasPrefix(publicOrigin, "https://"), protect)
+	routes.MountServers(api, servers, protect)
+	routes.MountCatalog(api, catalog, protect)
+	routes.MountQueries(api, queries, protect)
+	routes.MountRoles(api, roles, protect)
+	routes.MountTickets(api, tickets, protect)
+
+	agentAPI := e.Group("/api/v1/agent", func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c *echo.Context) error {
+			c.Response().Header().Set("Cache-Control", "no-store")
+			return next(c)
+		}
 	})
+	routes.MountBackups(api, agentAPI, backups, protect)
 	if assets != nil {
 		e.GET("/*", staticHandler(assets))
 		e.HEAD("/*", staticHandler(assets))

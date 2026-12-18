@@ -10,7 +10,9 @@ import (
 
 	"github.com/hstarorg/pg-one/internal/biz"
 	"github.com/hstarorg/pg-one/internal/data"
+	"github.com/hstarorg/pg-one/internal/data/postgres"
 	"github.com/hstarorg/pg-one/internal/httpapi"
+	"github.com/hstarorg/pg-one/internal/infra/secretbox"
 	"github.com/hstarorg/pg-one/web"
 )
 
@@ -21,11 +23,36 @@ func run(ctx context.Context, cfg config) error {
 	}
 	defer db.Close()
 
+	box, err := secretbox.New(cfg.secretKey)
+	if err != nil {
+		return err
+	}
+
 	auth := biz.NewAuth(data.NewAuthStore(db))
-	api := httpapi.New(auth, db.PingContext, web.Assets(), cfg.publicOrigin)
+	serverStore := data.NewServerStore(db)
+	dbRefStore := data.NewDatabaseRefStore(db)
+	historyStore := data.NewQueryHistoryStore(db)
+	auditStore := data.NewAuditStore(db)
+	ticketStore := data.NewTicketStore(db)
+	pgCatalog := postgres.NewCatalog()
+	servers := biz.NewServers(serverStore, auditStore, postgres.NewProber(), box)
+	servers.SetActiveJobCounter(ticketStore)
+	catalog := biz.NewCatalog(serverStore, dbRefStore, historyStore, auditStore, pgCatalog, box)
+	queries := biz.NewQueries(serverStore, dbRefStore, historyStore, data.NewSavedQueryStore(db), postgres.NewQueryRunner(), box)
+	roles := biz.NewRoles(serverStore, auditStore, pgCatalog, postgres.NewRolesManager(), box)
+	tickets := biz.NewTickets(serverStore, dbRefStore, ticketStore, auditStore, pgCatalog, postgres.NewTicketExecutor(), box)
+	catalog.SetTicketRunner(tickets)
+	roles.SetTicketRunner(tickets)
+	tickets.StartWorker(ctx)
+	backupStore := data.NewBackupStore(db)
+	backups := biz.NewBackups(backupStore, serverStore, cfg.publicOrigin)
+	if err := backups.StartScheduler(ctx); err != nil {
+		return err
+	}
+	api := httpapi.New(auth, servers, catalog, queries, roles, tickets, backups, db.PingContext, web.Assets(), cfg.publicOrigin)
 	server := &http.Server{
 		Handler: api, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
-		WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,
+		WriteTimeout: 45 * time.Second, IdleTimeout: 60 * time.Second,
 	}
 	listener, err := net.Listen("tcp", cfg.addr)
 	if err != nil {

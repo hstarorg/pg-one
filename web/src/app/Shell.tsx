@@ -10,7 +10,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/shared/ui/dropdown-menu";
-import { serverPath, type MockServer } from "../features/servers/mockServers";
+import { serverPath, type ManagedServer } from "../features/servers/api";
 
 interface NavItem {
   label: string;
@@ -39,7 +39,7 @@ export function Shell({
   authenticated?: boolean;
   username?: string;
   onSignOut?: () => void;
-  activeServer?: MockServer;
+  activeServer?: ManagedServer;
   showServerNav?: boolean;
   children: ReactNode;
 }) {

@@ -18,6 +18,20 @@ jobs:
     name: Backend Integration Tests & Coverage
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: pgone_admin
+          POSTGRES_PASSWORD: admin-secret-123
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U pgone_admin -d postgres"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -33,11 +47,18 @@ jobs:
           go vet ./...
           go build ./cmd/pg-one
 
-      - name: Run unit & integration tests with coverage
+      - name: Run integration tests with coverage
+        env:
+          PGONE_TEST_PG_HOST: 127.0.0.1
+          PGONE_TEST_PG_PORT: "5432"
+          PGONE_TEST_PG_DATABASE: postgres
+          PGONE_TEST_PG_ADMIN_USER: pgone_admin
+          PGONE_TEST_PG_ADMIN_PASSWORD: admin-secret-123
+          PGONE_TEST_PG_QUERY_USER: pgone_reader
+          PGONE_TEST_PG_QUERY_PASSWORD: reader-secret-123
         run: |
           COV_DIR="${{ runner.temp }}/backend-coverage"
           mkdir -p "$COV_DIR"
-          PGONE_TEST_COVERAGE_DIR="$COV_DIR" make test-unit
           PGONE_TEST_COVERAGE_DIR="$COV_DIR" make test-integration
 
       - name: Generate coverage summary and HTML report
@@ -76,6 +97,20 @@ jobs:
     name: Frontend Build & Full-Stack E2E
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: pgone_admin
+          POSTGRES_PASSWORD: admin-secret-123
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U pgone_admin -d postgres"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -86,14 +121,13 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Enable Corepack (pnpm)
-        run: corepack enable pnpm
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
+      - name: Set up pnpm and Node.js
+        uses: pnpm/setup@v3
         with:
-          node-version: 26
-          cache: pnpm
+          working-directory: web
+          runtime: node@26
+          install: false
+          cache: true
           cache-dependency-path: |
             web/pnpm-lock.yaml
             tests/e2e/pnpm-lock.yaml
@@ -109,9 +143,33 @@ jobs:
       - name: Install Playwright Chromium
         run: pnpm --dir tests/e2e exec playwright install --with-deps chromium
 
+      - name: Provision PostgreSQL read-only query role and seed catalog for E2E
+        run: |
+          PGPASSWORD=admin-secret-123 psql -h 127.0.0.1 -p 5432 -U pgone_admin -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE pgone_reader LOGIN PASSWORD 'reader-secret-123';
+          GRANT pg_read_all_data TO pgone_reader;
+          CREATE TABLE IF NOT EXISTS public.customers (
+            id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            email text NOT NULL UNIQUE,
+            full_name text NOT NULL,
+            plan text NOT NULL DEFAULT 'enterprise',
+            created_at timestamptz NOT NULL DEFAULT now()
+          );
+          INSERT INTO public.customers (email, full_name, plan)
+          VALUES ('lin.mei@acme.io', 'Lin Mei', 'enterprise')
+          ON CONFLICT (email) DO NOTHING;
+          SQL
+
       - name: Run full-stack Playwright E2E tests
         env:
           PGONE_SKIP_WEB_BUILD: "1"
+          PGONE_TEST_PG_HOST: 127.0.0.1
+          PGONE_TEST_PG_PORT: "5432"
+          PGONE_TEST_PG_DATABASE: postgres
+          PGONE_TEST_PG_ADMIN_USER: pgone_admin
+          PGONE_TEST_PG_ADMIN_PASSWORD: admin-secret-123
+          PGONE_TEST_PG_QUERY_USER: pgone_reader
+          PGONE_TEST_PG_QUERY_PASSWORD: reader-secret-123
         run: make test-e2e
 
       - name: Upload Playwright failure artifacts

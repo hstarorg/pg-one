@@ -10,7 +10,7 @@ RUN --mount=type=cache,id=pg-one-pnpm,target=/pnpm/store \
 COPY web/ ./
 RUN pnpm build
 
-FROM --platform=$BUILDPLATFORM golang:1.27.4-bookworm AS backend
+FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine AS backend
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download

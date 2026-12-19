@@ -22,7 +22,8 @@ jobs:
     outputs:
       image: ${{ steps.version.outputs.image }}
       tag: ${{ steps.version.outputs.tag }}
-      tags: ${{ steps.meta.outputs.tags }}
+      image_tag: ${{ steps.version.outputs.image_tag }}
+      stable: ${{ steps.version.outputs.stable }}
       labels: ${{ steps.meta.outputs.labels }}
     steps:
       - uses: actions/checkout@v7
@@ -44,7 +45,7 @@ jobs:
           fi
           tag="v$version"
           # Docker tags do not allow '+'. '_' cannot appear in a SemVer version.
-          image_tag="${tag/+/_}"
+          image_tag="${version/+/_}"
           if (( ${#image_tag} > 128 )); then
             echo "::error::The Docker image tag must be at most 128 characters."
             exit 1
@@ -78,8 +79,6 @@ jobs:
           flavor: latest=false
           tags: |
             type=raw,value=${{ steps.version.outputs.image_tag }},priority=1000
-            type=raw,value=latest,enable=${{ steps.version.outputs.stable == 'true' }}
-            type=sha,format=long
           labels: |
             org.opencontainers.image.version=${{ steps.version.outputs.version }}
 
@@ -118,6 +117,8 @@ jobs:
           context: .
           platforms: linux/${{ matrix.arch }}
           outputs: type=image,name=${{ needs.prepare.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          provenance: false
+          sbom: false
           labels: ${{ needs.prepare.outputs.labels }}
           cache-from: type=gha,scope=pg-one-${{ matrix.arch }}
           cache-to: type=gha,scope=pg-one-${{ matrix.arch }},mode=max,ignore-error=true
@@ -180,15 +181,15 @@ jobs:
       - name: Publish multi-platform manifest
         env:
           IMAGE: ${{ needs.prepare.outputs.image }}
-          TAGS: ${{ needs.prepare.outputs.tags }}
+          IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}
+          STABLE: ${{ needs.prepare.outputs.stable }}
         run: |
-          tags=()
-          while IFS= read -r tag; do
-            tags+=(--tag "$tag")
-          done <<< "$TAGS"
-          docker buildx imagetools create "${tags[@]}" \
+          docker buildx imagetools create --tag "$IMAGE:$IMAGE_TAG" \
             "$IMAGE@$(cat "$RUNNER_TEMP/pg-one-digests/amd64.digest")" \
             "$IMAGE@$(cat "$RUNNER_TEMP/pg-one-digests/arm64.digest")"
+          if [[ "$STABLE" == true ]]; then
+            docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE:$IMAGE_TAG"
+          fi
 
       - name: Create Git tag
         env:

@@ -46,9 +46,9 @@ docker run -d --name pg-one --restart unless-stopped \
 
 发布版本遵循 SemVer 2.0.0，采用 `MAJOR.MINOR.PATCH`。兼容的错误修复递增 PATCH，兼容的新功能递增 MINOR，稳定 API 的不兼容变更递增 MAJOR。`0.x` 为初始开发阶段。 [SemVer 2.0.0](https://semver.org/)
 
-在 GitHub Actions 的 Release 工作流中手动选择发布分支，输入版本号（如 `0.1.0` 或 `v0.1.0`）。工作流完整校验 SemVer 的版本号、预发布标识和构建元数据。运行标题显示输入的版本号，已存在的 Git 标签会拒绝重复发布。镜像通过启动、管理员初始化和持久化验证后发布 GHCR 版本标签，包括 `v0.1.0` 和 `sha-<commit>`。正式版本同时更新 `latest`，预发布版本（如 `0.1.0-rc.1`）仅发布自己的版本标签。镜像发布成功后自动为此次构建的 Git 提交创建并推送 `v0.1.0` 标签。构建元数据（如 `0.1.0+build.1`）在 Git 标签与 OCI 版本元数据中保留，在 Docker 镜像标签中使用下划线表示加号（`v0.1.0_build.1`）。
+在 GitHub Actions 的 Release 工作流中手动选择发布分支，输入版本号（如 `0.0.2` 或 `v0.0.2`）。工作流完整校验 SemVer 的版本号、预发布标识和构建元数据。运行标题显示输入的版本号，已存在的 Git 标签会拒绝重复发布。镜像通过启动、管理员初始化和持久化验证后发布 GHCR 版本标签 `0.0.2`，正式版本同时更新 `latest`。预发布镜像使用 `0.0.2-rc.1` 等版本标签。镜像发布成功后自动为此次构建的 Git 提交创建并推送 `v0.0.2` 标签。构建元数据（如 `0.0.2+build.1`）在 Git 标签与 OCI 版本元数据中保留，在 Docker 镜像标签中使用下划线表示加号（`0.0.2_build.1`）。
 
-镜像支持 `linux/amd64` 和 `linux/arm64`。Go 构建阶段采用官方 Alpine 镜像。发布时在两种原生架构的 GitHub Actions Runner 上并行构建，每个架构独立复用构建缓存，按镜像摘要上传并验证启动与持久化。两种架构验证通过后合并清单并发布版本标签。Dockerfile 也支持本地交叉编译。GHCR 首次创建的包默认为私有，需要在 Package settings 中将可见性设置为 Public，才能匿名拉取。 [GitHub Container Registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
+镜像支持 `linux/amd64` 和 `linux/arm64`。Go 构建阶段采用官方 Alpine 镜像。发布时在两种原生架构的 GitHub Actions Runner 上并行构建，每个架构独立复用构建缓存，按摘要上传单一架构镜像清单并验证启动与持久化。关闭默认构建证明及 SBOM 输出，两种架构验证通过后合并为带版本标签的多架构索引。每个版本由这个索引和两个必要的架构镜像组成。Dockerfile 也支持本地交叉编译。GHCR 首次创建的包默认为私有，需要在 Package settings 中将可见性设置为 Public，才能匿名拉取。 [GitHub Container Registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
 
 升级时拉取所需标签的最新镜像，停止并删除旧容器，再执行上面的启动命令，复用 `pg-one-data` 数据卷。也可以使用 `docker build -t pg-one .` 从源码构建，将启动命令中的镜像名替换为 `pg-one`。
 

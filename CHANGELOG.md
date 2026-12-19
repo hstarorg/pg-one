@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.2 - 2026-12-19
+
+### Build
+
+- Enforce SemVer for release versions
+- Publish numeric image tags without extra manifests
+- Generate and maintain release changelogs
+
 ## 0.0.1 - 2026-12-19
 
 ### Features

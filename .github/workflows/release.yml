@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version (e.g. v0.1.0)
+        description: SemVer 2.0.0 (e.g. 0.1.0 or 0.1.0-rc.1)
         required: true
         type: string
 
@@ -31,11 +31,26 @@ jobs:
         id: version
         env:
           VERSION: ${{ inputs.version }}
+          LC_ALL: C
         run: |
           version="${VERSION#v}"
+          number='(0|[1-9][0-9]*)'
+          prerelease="($number|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+          build='[0-9A-Za-z-]+'
+          semver="^$number\.$number\.$number(-$prerelease(\.$prerelease)*)?(\+$build(\.$build)*)?$"
+          if [[ ! "$version" =~ $semver ]]; then
+            echo "::error::Enter a valid SemVer 2.0.0 version, such as 0.1.0 or 0.1.0-rc.1."
+            exit 1
+          fi
           tag="v$version"
-          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] || (( ${#tag} > 128 )); then
-            echo "::error::Enter a release version such as v0.1.0 or v0.1.0-rc.1."
+          # Docker tags do not allow '+'. '_' cannot appear in a SemVer version.
+          image_tag="${tag/+/_}"
+          if (( ${#image_tag} > 128 )); then
+            echo "::error::The Docker image tag must be at most 128 characters."
+            exit 1
+          fi
+          if ! git check-ref-format "refs/tags/$tag"; then
+            echo "::error::The version cannot be represented as a Git tag."
             exit 1
           fi
           if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
@@ -46,8 +61,10 @@ jobs:
             exit 1
           fi
           echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          if [[ "$version" == *-* ]]; then
+          echo "image_tag=$image_tag" >> "$GITHUB_OUTPUT"
+          if [[ "${version%%+*}" == *-* ]]; then
             echo "stable=false" >> "$GITHUB_OUTPUT"
           else
             echo "stable=true" >> "$GITHUB_OUTPUT"
@@ -60,9 +77,11 @@ jobs:
           images: ${{ steps.version.outputs.image }}
           flavor: latest=false
           tags: |
-            type=raw,value=${{ steps.version.outputs.tag }},priority=1000
+            type=raw,value=${{ steps.version.outputs.image_tag }},priority=1000
             type=raw,value=latest,enable=${{ steps.version.outputs.stable == 'true' }}
             type=sha,format=long
+          labels: |
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
 
   build:
     needs: prepare

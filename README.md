@@ -2,6 +2,8 @@
 
 Self-hosted PostgreSQL management for individual developers.
 
+[Changelog](CHANGELOG.md)
+
 ## Quick Start
 
 ```sh

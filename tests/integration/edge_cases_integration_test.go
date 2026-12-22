@@ -1,6 +1,8 @@
 package integration_test
 
 import (
+	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -541,5 +543,184 @@ func TestPerRouteBodyLimitsAndLargeAgentReportIntegration(t *testing.T) {
 		if schedResp.StatusCode != http.StatusOK {
 			t.Fatalf("save non-UTC schedules (%s) = %d: %s", tz, schedResp.StatusCode, string(schedBody))
 		}
+	}
+}
+
+func TestGracefulLongPollShutdownAndQueuedActionCancelOnDisconnectIntegration(t *testing.T) {
+	pg := acquirePostgresTarget(t)
+	ts := NewTestServer(t, "", nil)
+	cookie := bootstrapSignedInAdmin(t, ts)
+
+	resp, body := ts.RequestJSON(http.MethodPost, "/api/v1/servers", biz.CreateServerRequest{
+		Name:                "Shutdown & Queue Guard Primary",
+		Host:                pg.Host,
+		Port:                pg.Port,
+		MaintenanceDatabase: pg.Database,
+		TLSMode:             "disable",
+		AdminUsername:       pg.AdminUser,
+		AdminPassword:       pg.AdminPassword,
+	}, cookie)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create server = %d: %s", resp.StatusCode, string(body))
+	}
+	var srv biz.Server
+	if err := json.Unmarshal(body, &srv); err != nil {
+		t.Fatal(err)
+	}
+
+	// Find maintenance database ref ID.
+	resp, body = ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/databases", srv.ID), nil, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list databases = %d: %s", resp.StatusCode, string(body))
+	}
+	var dbList struct {
+		Databases []biz.Database `json:"databases"`
+	}
+	_ = json.Unmarshal(body, &dbList)
+	dbID := dbList.Databases[0].ID
+	for _, d := range dbList.Databases {
+		if d.Name == pg.Database {
+			dbID = d.ID
+			break
+		}
+	}
+
+	// Part 1: Prevent ghost execution when caller disconnects while a UI action is queued behind an active job.
+	// Submit a blocking job that holds the server's serial queue for ~800ms.
+	resp, body = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/tickets", srv.ID), biz.CreateTicketRequest{
+		DatabaseID: dbID,
+		Kind:       "DML",
+		Title:      "Hold server queue briefly",
+		Reason:     "Test queued UI action disconnect cancellation",
+		SQLText:    "DO $$ BEGIN PERFORM pg_sleep(0.8); END $$;",
+	}, cookie)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("submit blocker ticket = %d: %s", resp.StatusCode, string(body))
+	}
+	var blocker biz.TicketDTO
+	_ = json.Unmarshal(body, &blocker)
+
+	// Wait until blocker transitions to running.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		jResp, jBody := ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/jobs/%s", srv.ID, blocker.JobID), nil, cookie)
+		if jResp.StatusCode == http.StatusOK {
+			var j biz.JobDTO
+			_ = json.Unmarshal(jBody, &j)
+			if j.Status == "running" {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Fire a synchronous CreateSchema request whose client context times out in 150ms while queued.
+	ghostSchema := fmt.Sprintf("ghost_schema_%d", time.Now().UnixNano())
+	rawPayload, _ := json.Marshal(biz.CreateSchemaRequest{Name: ghostSchema})
+	shortCtx, cancelShort := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancelShort()
+	schemaReq, err := http.NewRequestWithContext(
+		shortCtx,
+		http.MethodPost,
+		fmt.Sprintf("%s/api/v1/servers/%s/databases/%s/schemas", ts.Server.URL, srv.ID, dbID),
+		bytes.NewReader(rawPayload),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schemaReq.Header.Set("Content-Type", "application/json")
+	schemaReq.Header.Set("Origin", ts.Origin)
+	schemaReq.AddCookie(cookie)
+	if sResp, sErr := ts.Client.Do(schemaReq); sErr == nil {
+		_ = sResp.Body.Close()
+		t.Fatalf("expected short-timeout schema request to fail with context deadline exceeded, got HTTP %d", sResp.StatusCode)
+	}
+
+	// Wait for blocker job to finish, then confirm the disconnected schema ticket is cancelled and schema does NOT exist.
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		jResp, jBody := ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/jobs/%s", srv.ID, blocker.JobID), nil, cookie)
+		if jResp.StatusCode == http.StatusOK {
+			var j biz.JobDTO
+			_ = json.Unmarshal(jBody, &j)
+			if j.Status == "succeeded" {
+				break
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	tResp, tBody := ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/tickets?source=ui_catalog", srv.ID), nil, cookie)
+	if tResp.StatusCode != http.StatusOK {
+		t.Fatalf("list ui_catalog tickets = %d: %s", tResp.StatusCode, string(tBody))
+	}
+	var tList biz.TicketListResult
+	_ = json.Unmarshal(tBody, &tList)
+	foundCancelled := false
+	for _, item := range tList.Tickets {
+		if strings.Contains(item.SQLText, ghostSchema) {
+			if item.Status != "cancelled" {
+				t.Fatalf("disconnected queued schema ticket status = %q, want cancelled", item.Status)
+			}
+			foundCancelled = true
+		}
+	}
+	if !foundCancelled {
+		t.Fatalf("expected cancelled ui_catalog ticket for %s in ticket list", ghostSchema)
+	}
+
+	qResp, qBody := ts.RequestJSON(
+		http.MethodPost,
+		fmt.Sprintf("/api/v1/servers/%s/databases/%s/queries", srv.ID, dbID),
+		biz.RunQueryRequest{SQL: fmt.Sprintf("SELECT nspname FROM pg_namespace WHERE nspname = '%s'", ghostSchema)},
+		cookie,
+	)
+	if qResp.StatusCode != http.StatusOK {
+		t.Fatalf("query pg_namespace = %d: %s", qResp.StatusCode, string(qBody))
+	}
+	var qRes biz.QueryResponse
+	_ = json.Unmarshal(qBody, &qRes)
+	if len(qRes.Rows) != 0 {
+		t.Fatalf("ghost schema %s should NOT exist on PostgreSQL, found rows: %+v", ghostSchema, qRes.Rows)
+	}
+
+	// Part 2: Verify an active 20s agent long-poll drains immediately (< 300ms) on Backups.Shutdown().
+	resp, body = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/agent-token", srv.ID), nil, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("issue agent token = %d: %s", resp.StatusCode, string(body))
+	}
+	var tok biz.IssueAgentTokenResponse
+	_ = json.Unmarshal(body, &tok)
+
+	waitTwenty := 20
+	type pollOutcome struct {
+		code int
+		dur  time.Duration
+	}
+	doneCh := make(chan pollOutcome, 1)
+	go func() {
+		started := time.Now()
+		pResp, _ := agentRequestJSON(t, ts, tok.Token, "/api/v1/agent/jobs/claim", biz.AgentClaimRequest{
+			Hostname:    "shutdown-probe-agent",
+			WaitSeconds: &waitTwenty,
+		})
+		doneCh <- pollOutcome{code: pResp.StatusCode, dur: time.Since(started)}
+	}()
+
+	time.Sleep(120 * time.Millisecond)
+	shutdownStarted := time.Now()
+	ts.Backups.Shutdown()
+
+	select {
+	case out := <-doneCh:
+		if out.code != http.StatusNoContent {
+			t.Fatalf("parked long-poll status on shutdown = %d, want 204", out.code)
+		}
+		if sinceShutdown := time.Since(shutdownStarted); sinceShutdown > 500*time.Millisecond {
+			t.Fatalf("parked long-poll took %s to drain after Shutdown(), want < 500ms", sinceShutdown)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("parked agent long-poll did not drain within 2s after Backups.Shutdown()")
 	}
 }

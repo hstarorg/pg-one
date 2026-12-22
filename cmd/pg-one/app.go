@@ -51,8 +51,10 @@ func run(ctx context.Context, cfg config) error {
 	}
 	api := httpapi.New(auth, servers, catalog, queries, roles, tickets, backups, db.PingContext, web.Assets(), cfg.publicOrigin)
 	server := &http.Server{
-		Handler: api, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
-		WriteTimeout: 45 * time.Second, IdleTimeout: 60 * time.Second,
+		Handler:           api,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 	listener, err := net.Listen("tcp", cfg.addr)
 	if err != nil {
@@ -66,13 +68,33 @@ func run(ctx context.Context, cfg config) error {
 
 	select {
 	case err := <-exited:
+		backups.Shutdown()
+		tickets.Wait()
+		backups.Wait()
 		return err
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		// Wake any parked agent long-poll requests before draining active HTTP connections.
+		backups.Shutdown()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if err := server.Shutdown(shutdownCtx); err != nil {
+		shutdownErr := server.Shutdown(shutdownCtx)
+		if shutdownErr != nil {
 			_ = server.Close()
-			return err
+		}
+
+		workersDone := make(chan struct{})
+		go func() {
+			tickets.Wait()
+			backups.Wait()
+			close(workersDone)
+		}()
+		select {
+		case <-workersDone:
+		case <-shutdownCtx.Done():
+		}
+
+		if shutdownErr != nil {
+			return shutdownErr
 		}
 		err := <-exited
 		if errors.Is(err, http.ErrServerClosed) {

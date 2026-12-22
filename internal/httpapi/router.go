@@ -28,7 +28,7 @@ func New(
 ) *echo.Echo {
 	e := echo.New()
 	e.HTTPErrorHandler = reply.HandleError
-	e.Use(middleware.RequestID(), middleware.Recover(), securityHeaders)
+	e.Use(middleware.RequestID(), middleware.Recover(), writeDeadline, securityHeaders)
 	e.GET("/healthz", func(c *echo.Context) error {
 		ctx, cancel := context.WithTimeout(c.Request().Context(), time.Second)
 		defer cancel()

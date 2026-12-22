@@ -288,7 +288,6 @@ func NewTestServerWithDBPath(t *testing.T, dbPath, publicOrigin string, assets f
 	roles.SetTicketRunner(tickets)
 
 	workerCtx, cancelWorker := context.WithCancel(context.Background())
-	t.Cleanup(cancelWorker)
 	tickets.StartWorker(workerCtx)
 
 	backupStore := data.NewBackupStore(db)
@@ -316,7 +315,13 @@ func NewTestServerWithDBPath(t *testing.T, dbPath, publicOrigin string, assets f
 		ts.Config.Handler = httpapi.New(auth, servers, catalog, queries, roles, tickets, backups, db.PingContext, assets, "")
 		start()
 	}
-	t.Cleanup(ts.Close)
+	t.Cleanup(func() {
+		backups.Shutdown()
+		ts.Close()
+		cancelWorker()
+		tickets.Wait()
+		backups.Wait()
+	})
 
 	return &TestServer{
 		T:        t,

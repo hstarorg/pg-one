@@ -279,10 +279,13 @@ type Backups struct {
 	servers      *data.ServerStore
 	publicOrigin string
 
-	mu          sync.Mutex
-	serverWakes map[string]chan struct{}
-	schedWake   chan struct{}
-	nowFn       func() time.Time
+	mu           sync.Mutex
+	serverWakes  map[string]chan struct{}
+	schedWake    chan struct{}
+	shutdownCh   chan struct{}
+	shutdownOnce sync.Once
+	wg           sync.WaitGroup
+	nowFn        func() time.Time
 }
 
 func NewBackups(store *data.BackupStore, servers *data.ServerStore, publicOrigin string) *Backups {
@@ -292,8 +295,21 @@ func NewBackups(store *data.BackupStore, servers *data.ServerStore, publicOrigin
 		publicOrigin: strings.TrimRight(strings.TrimSpace(publicOrigin), "/"),
 		serverWakes:  make(map[string]chan struct{}),
 		schedWake:    make(chan struct{}, 1),
+		shutdownCh:   make(chan struct{}),
 		nowFn:        func() time.Time { return time.Now().UTC() },
 	}
+}
+
+// Shutdown wakes all active agent long-poll requests immediately so HTTP connections drain cleanly.
+func (b *Backups) Shutdown() {
+	b.shutdownOnce.Do(func() {
+		close(b.shutdownCh)
+	})
+}
+
+// Wait blocks until the background backup scheduler goroutine exits.
+func (b *Backups) Wait() {
+	b.wg.Wait()
 }
 
 func (b *Backups) now() time.Time {
@@ -1058,6 +1074,11 @@ func (b *Backups) AgentClaimJob(
 	}
 
 	// 1. Immediate claim attempt before parking in long-poll wait.
+	select {
+	case <-b.shutdownCh:
+		return nil, nil
+	default:
+	}
 	if claimed, ok, cErr := b.tryClaimForAgent(ctx, agentRec.ServerID, owner); cErr != nil {
 		return nil, cErr
 	} else if ok {
@@ -1081,6 +1102,8 @@ func (b *Backups) AgentClaimJob(
 		}
 
 		select {
+		case <-b.shutdownCh:
+			return nil, nil
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-deadline.C:
@@ -1261,12 +1284,17 @@ func (b *Backups) StartScheduler(ctx context.Context) error {
 		return err
 	}
 
+	b.wg.Add(1)
 	go func() {
+		defer b.wg.Done()
 		ticker := time.NewTicker(schedulerTick)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
+				b.Shutdown()
+				return
+			case <-b.shutdownCh:
 				return
 			case <-ticker.C:
 				b.RunSchedulerStep(ctx)
@@ -1317,13 +1345,25 @@ func (b *Backups) recoverMissedWindowsOnStartup(ctx context.Context) error {
 }
 
 func (b *Backups) RunSchedulerStep(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	now := b.now()
 	if _, err := b.store.ExpireStaleBackupLeases(ctx, now); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		slog.Warn("expire stale backup leases failed", "error", err)
+	}
+	if ctx.Err() != nil {
+		return
 	}
 
 	dueSlots, err := b.store.ListDueSchedules(ctx, now)
 	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		slog.Warn("list due backup schedules failed", "error", err)
 		return
 	}

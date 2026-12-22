@@ -478,6 +478,63 @@ func (s *TicketStore) RequestCancelJob(
 	return updated, true, nil
 }
 
+// CancelIfQueued cancels a job strictly if it has not yet been claimed (status = 'queued'),
+// wiping any ephemeral secret ciphertext. If the job is already running or finished, it is left untouched.
+func (s *TicketStore) CancelIfQueued(
+	ctx context.Context,
+	serverID, jobID, actor, detail string,
+	now time.Time,
+) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	job, found, err := getJobByIDTx(ctx, tx, serverID, jobID)
+	if err != nil || !found || job.Status != "queued" {
+		return false, err
+	}
+
+	nowMs := now.UTC().UnixMilli()
+	res, err := tx.ExecContext(ctx, `
+		UPDATE jobs
+		SET status = 'cancelled',
+		    cancel_requested_at = ?,
+		    finished_at = ?,
+		    duration_ms = 0,
+		    ephemeral_secret_ciphertext = NULL
+		WHERE id = ? AND server_id = ? AND status = 'queued'
+	`, nowMs, nowMs, jobID, serverID)
+	if err != nil {
+		return false, err
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return false, nil
+	}
+	if strings.TrimSpace(detail) == "" {
+		detail = fmt.Sprintf("Cancelled queued job %s before execution started", job.ID)
+	}
+	_ = insertAuditTx(ctx, tx, AuditEventRecord{
+		ServerID:       serverID,
+		DatabaseID:     job.DatabaseID,
+		JobID:          job.ID,
+		ActorType:      "admin",
+		ActorName:      actor,
+		Action:         "ticket.cancelled",
+		Outcome:        "succeeded",
+		Target:         serverID,
+		TargetSnapshot: job.TargetSnapshot,
+		Detail:         detail,
+		CreatedAt:      now.UTC(),
+	})
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // ReconcileJob records the administrator's manual verification note on a job in needs_reconciliation
 // and transitions its status to 'succeeded' (confirmed committed) or 'failed' (confirmed rolled back / not applied).
 func (s *TicketStore) ReconcileJob(

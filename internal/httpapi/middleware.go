@@ -2,12 +2,26 @@ package httpapi
 
 import (
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/hstarorg/pg-one/internal/biz"
 	"github.com/hstarorg/pg-one/internal/httpapi/reply"
 	"github.com/hstarorg/pg-one/internal/httpapi/routes"
 	"github.com/labstack/echo/v5"
 )
+
+func writeDeadline(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c *echo.Context) error {
+		deadline := 60 * time.Second
+		p := c.Request().URL.Path
+		if strings.HasPrefix(p, "/api/v1/servers/") || strings.HasPrefix(p, "/api/v1/agent/") {
+			deadline = 3 * time.Minute
+		}
+		_ = http.NewResponseController(c.Response()).SetWriteDeadline(time.Now().Add(deadline))
+		return next(c)
+	}
+}
 
 func securityHeaders(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(c *echo.Context) error {

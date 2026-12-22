@@ -453,6 +453,7 @@ func (b *Backups) GetOverview(ctx context.Context, serverID string) (BackupOverv
 		ServerID:             srv.ID,
 		ServerName:           srv.Name,
 		SystemIdentifier:     srv.SystemIdentifier,
+		PGVersion:            srv.PGVersion,
 		Agent:                agentDTO,
 		Repository:           repoDTO,
 		RetiredRepositories:  retiredDTOs,
@@ -1121,8 +1122,19 @@ func (b *Backups) AgentClaimJob(
 func (b *Backups) tryClaimForAgent(ctx context.Context, serverID, owner string) (*AgentClaimedJobDTO, bool, error) {
 	now := b.now()
 	runRec, ok, err := b.store.ClaimNextBackupJobForServer(ctx, serverID, owner, agentLeaseTTL, now)
-	if err != nil || !ok {
+	if err != nil {
 		return nil, false, err
+	}
+	if !ok {
+		if enqueued := b.maybeEnqueueReconnectSyncInfo(ctx, serverID, now); enqueued {
+			runRec, ok, err = b.store.ClaimNextBackupJobForServer(ctx, serverID, owner, agentLeaseTTL, now)
+			if err != nil {
+				return nil, false, err
+			}
+		}
+	}
+	if !ok {
+		return nil, false, nil
 	}
 
 	var payload BackupJobPayload
@@ -1146,6 +1158,48 @@ func (b *Backups) tryClaimForAgent(ctx context.Context, serverID, owner string) 
 		SystemIdentifier: targetSnap.SystemIdentifier,
 		Repository:       payload.Repository,
 	}, true, nil
+}
+
+func (b *Backups) maybeEnqueueReconnectSyncInfo(ctx context.Context, serverID string, now time.Time) bool {
+	awaitRecon, err := b.store.HasNeedsReconciliationBackup(ctx, serverID)
+	if err != nil || !awaitRecon {
+		return false
+	}
+	srv, found, err := b.servers.GetActive(ctx, serverID)
+	if err != nil || !found {
+		return false
+	}
+	repo, hasRepo, err := b.store.GetActiveRepository(ctx, serverID)
+	if err != nil || !hasRepo {
+		return false
+	}
+	var repoCfg pgbackrest.RepositoryConfig
+	if err := json.Unmarshal([]byte(repo.ConfigJSON), &repoCfg); err != nil {
+		return false
+	}
+	payloadBytes, _ := json.Marshal(BackupJobPayload{
+		Action:     "sync_info",
+		Repository: repoCfg,
+	})
+	snapBytes, _ := json.Marshal(BackupTargetSnapshot{
+		ServerID:         srv.ID,
+		ServerName:       srv.Name,
+		TargetRevision:   int64(srv.TargetRevision),
+		SystemIdentifier: srv.SystemIdentifier,
+		RepositoryID:     repo.ID,
+		Stanza:           repo.Stanza,
+	})
+	enqueued, err := b.store.EnsureAutoSyncInfoForReconciliation(
+		ctx,
+		srv.ID,
+		repo.ID,
+		repo.Stanza,
+		repo.ConfigJSON,
+		string(payloadBytes),
+		string(snapBytes),
+		now,
+	)
+	return err == nil && enqueued
 }
 
 func (b *Backups) AgentHeartbeatJob(

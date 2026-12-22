@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -188,25 +189,31 @@ func (a *Agent) PollOnce(ctx context.Context, waitSeconds int) (bool, error) {
 func (a *Agent) executeAndReport(parentCtx context.Context, job claimedJobPayload, localSysID string) {
 	slog.Info("pg-one agent claimed job", "job_id", job.JobID, "action", job.Action, "backup_type", job.BackupType)
 
-	execCtx, cancelExec := context.WithCancel(parentCtx)
+	hbCtx, stopHB := context.WithCancel(parentCtx)
+	execCtx, cancelExec := context.WithCancel(hbCtx)
 	defer cancelExec()
 
-	var cancelledByAdmin bool
-	var hbDone = make(chan struct{})
+	var cancelledByAdmin atomic.Bool
+	hbDone := make(chan struct{})
+	defer func() {
+		stopHB()
+		<-hbDone
+	}()
+
 	go func() {
 		defer close(hbDone)
 		ticker := time.NewTicker(a.cfg.HeartbeatInterval)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-execCtx.Done():
+			case <-hbCtx.Done():
 				return
 			case <-ticker.C:
-				hbCtx, hbCancel := context.WithTimeout(parentCtx, 10*time.Second)
-				st, respBytes, hbErr := a.postJSON(hbCtx, "/api/v1/agent/jobs/"+job.JobID+"/heartbeat", map[string]any{
+				reqCtx, reqCancel := context.WithTimeout(parentCtx, 10*time.Second)
+				st, respBytes, hbErr := a.postJSON(reqCtx, "/api/v1/agent/jobs/"+job.JobID+"/heartbeat", map[string]any{
 					"leaseId": job.LeaseID,
 				})
-				hbCancel()
+				reqCancel()
 				if hbErr != nil {
 					continue
 				}
@@ -218,9 +225,8 @@ func (a *Agent) executeAndReport(parentCtx context.Context, job claimedJobPayloa
 				if st == http.StatusOK {
 					var hb heartbeatResponse
 					if json.Unmarshal(respBytes, &hb) == nil && hb.CancelRequested {
-						cancelledByAdmin = true
+						cancelledByAdmin.Store(true)
 						cancelExec()
-						return
 					}
 				}
 			}
@@ -229,9 +235,8 @@ func (a *Agent) executeAndReport(parentCtx context.Context, job claimedJobPayloa
 
 	outcome := a.runLocalCommand(execCtx, job, localSysID)
 	cancelExec()
-	<-hbDone
 
-	if cancelledByAdmin || (errors.Is(execCtx.Err(), context.Canceled) && parentCtx.Err() == nil && cancelledByAdmin) {
+	if cancelledByAdmin.Load() {
 		outcome["cancelled"] = true
 		outcome["commandOk"] = false
 		outcome["errorCode"] = "cancelled"
@@ -239,17 +244,43 @@ func (a *Agent) executeAndReport(parentCtx context.Context, job claimedJobPayloa
 	}
 	outcome["leaseId"] = job.LeaseID
 
-	reportCtx, reportCancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer reportCancel()
-	st, respBytes, err := a.postJSON(reportCtx, "/api/v1/agent/jobs/"+job.JobID+"/complete", outcome)
-	if err != nil || st != http.StatusOK {
-		slog.Warn("pg-one agent complete report failed",
-			"job_id", job.JobID,
-			"status", st,
-			"error", err,
-			"body", RedactOutput(string(respBytes)),
-		)
+	// Retry reporting completion while keeping lease heartbeats alive so a brief control-plane
+	// restart or network blip never orphans a completed backup into needs_reconciliation.
+	backoffs := []time.Duration{0, 200 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second, 5 * time.Second}
+	var lastStatus int
+	var lastBody []byte
+	var lastErr error
+	for attempt, wait := range backoffs {
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-parentCtx.Done():
+				timer.Stop()
+				break
+			case <-timer.C:
+			}
+		}
+		reportCtx, reportCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		st, respBytes, err := a.postJSON(reportCtx, "/api/v1/agent/jobs/"+job.JobID+"/complete", outcome)
+		reportCancel()
+		if err == nil && st == http.StatusOK {
+			return
+		}
+		lastStatus, lastBody, lastErr = st, respBytes, err
+		// Stop retrying on terminal client errors (except 408/429).
+		if err == nil && st >= 400 && st < 500 && st != http.StatusRequestTimeout && st != http.StatusTooManyRequests {
+			break
+		}
+		if parentCtx.Err() != nil || attempt == len(backoffs)-1 {
+			break
+		}
 	}
+	slog.Warn("pg-one agent complete report failed",
+		"job_id", job.JobID,
+		"status", lastStatus,
+		"error", lastErr,
+		"body", RedactOutput(string(lastBody)),
+	)
 }
 
 func (a *Agent) runLocalCommand(ctx context.Context, job claimedJobPayload, localSysID string) map[string]any {
@@ -324,6 +355,7 @@ func (a *Agent) runLocalCommand(ctx context.Context, job claimedJobPayload, loca
 
 	// 3. Execute whitelisted pgBackRest action.
 	var cmdErr error
+	var syncCheckErr error
 	walArchiveOK := false
 
 	switch job.Action {
@@ -359,6 +391,8 @@ func (a *Agent) runLocalCommand(ctx context.Context, job claimedJobPayload, loca
 	case "sync_info":
 		if chkErr := a.runner.Check(ctx, confPath, stanza, secrets...); chkErr == nil {
 			walArchiveOK = true
+		} else {
+			syncCheckErr = chkErr
 		}
 
 	default:
@@ -401,12 +435,19 @@ func (a *Agent) runLocalCommand(ctx context.Context, job claimedJobPayload, loca
 		}
 	}
 
-	return map[string]any{
+	out := map[string]any{
 		"commandOk":     true,
 		"walArchiveOk":  walArchiveOK,
 		"producedLabel": producedLabel,
 		"snapshot":      snap,
 	}
+	if syncCheckErr != nil {
+		summary := RedactOutput(syncCheckErr.Error(), secrets...)
+		out["errorCode"] = "archive_check_failed"
+		out["errorSummary"] = summary
+		out["logExcerpt"] = summary
+	}
+	return out
 }
 
 func (a *Agent) postJSON(ctx context.Context, path string, payload any) (int, []byte, error) {

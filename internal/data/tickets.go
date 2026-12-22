@@ -578,13 +578,37 @@ func (s *TicketStore) ReconcileJob(
 	if resolvedStatus != "succeeded" {
 		outcome = "failed"
 	}
+	auditAction := "ticket.reconciled"
+	if job.Kind == "backup" {
+		auditAction = "backup.reconciled"
+		// If a repository initialization/verification job expired into needs_reconciliation while the
+		// repository was still in 'verifying', advance the repository status to match the reconciled outcome.
+		var repoID, backupAction string
+		if scanErr := tx.QueryRowContext(ctx, `
+			SELECT repository_id, action FROM backup_runs WHERE job_id = ? AND server_id = ?
+		`, job.ID, serverID).Scan(&repoID, &backupAction); scanErr == nil && backupAction == "verify_and_init" {
+			if resolvedStatus == "succeeded" {
+				_, _ = tx.ExecContext(ctx, `
+					UPDATE backup_repositories
+					SET status = 'active', verified_at = COALESCE(verified_at, ?), last_error = NULL, updated_at = ?
+					WHERE id = ? AND server_id = ? AND status = 'verifying'
+				`, nowMs, nowMs, repoID, serverID)
+			} else {
+				_, _ = tx.ExecContext(ctx, `
+					UPDATE backup_repositories
+					SET status = 'check_failed', last_error = ?, updated_at = ?
+					WHERE id = ? AND server_id = ? AND status = 'verifying'
+				`, note, nowMs, repoID, serverID)
+			}
+		}
+	}
 	if err := insertAuditTx(ctx, tx, AuditEventRecord{
 		ServerID:       serverID,
 		DatabaseID:     job.DatabaseID,
 		JobID:          job.ID,
 		ActorType:      "admin",
 		ActorName:      actor,
-		Action:         "ticket.reconciled",
+		Action:         auditAction,
 		Outcome:        outcome,
 		Target:         serverID,
 		TargetSnapshot: job.TargetSnapshot,

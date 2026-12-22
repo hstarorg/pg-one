@@ -481,19 +481,21 @@ func (s *BackupStore) SaveRepository(
 
 func skipQueuedRunsForRetiredRepoTx(ctx context.Context, tx *sql.Tx, serverID, repoID string, nowMs int64) error {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT br.id, br.job_id
+		SELECT br.id, br.job_id, j.status, j.target_snapshot
 		FROM backup_runs br
 		JOIN jobs j ON j.id = br.job_id
-		WHERE br.server_id = ? AND br.repository_id = ? AND j.status = 'queued'
+		WHERE br.server_id = ? AND br.repository_id = ? AND j.status IN ('queued', 'needs_reconciliation')
 	`, serverID, repoID)
 	if err != nil {
 		return err
 	}
-	type pair struct{ runID, jobID string }
-	var pending []pair
+	type pendingItem struct {
+		runID, jobID, status, snapshot string
+	}
+	var pending []pendingItem
 	for rows.Next() {
-		var p pair
-		if err := rows.Scan(&p.runID, &p.jobID); err != nil {
+		var p pendingItem
+		if err := rows.Scan(&p.runID, &p.jobID, &p.status, &p.snapshot); err != nil {
 			rows.Close()
 			return err
 		}
@@ -501,19 +503,45 @@ func skipQueuedRunsForRetiredRepoTx(ctx context.Context, tx *sql.Tx, serverID, r
 	}
 	rows.Close()
 
-	reason := "Target backup repository was replaced before this queued run started."
+	skipReason := "Target backup repository was replaced before this queued run started."
+	reconNote := "Closed because the target backup repository was replaced by an administrator."
 	for _, p := range pending {
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE jobs
-			SET status = 'skipped', finished_at = ?, error_code = 'repository_replaced', error_summary = ?
-			WHERE id = ? AND status = 'queued'
-		`, nowMs, reason, p.jobID); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE backup_runs SET skip_reason = ? WHERE id = ?
-		`, reason, p.runID); err != nil {
-			return err
+		if p.status == "queued" {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE jobs
+				SET status = 'skipped', finished_at = ?, error_code = 'repository_replaced', error_summary = ?
+				WHERE id = ? AND status = 'queued'
+			`, nowMs, skipReason, p.jobID); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE backup_runs SET skip_reason = ? WHERE id = ?
+			`, skipReason, p.runID); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE jobs
+				SET status = 'failed',
+				    reconciled_by = 'system',
+				    reconciled_at = ?,
+				    reconciliation_note = ?
+				WHERE id = ? AND status = 'needs_reconciliation'
+			`, nowMs, reconNote, p.jobID); err != nil {
+				return err
+			}
+			_ = insertAuditTx(ctx, tx, AuditEventRecord{
+				ServerID:       serverID,
+				JobID:          p.jobID,
+				ActorType:      "system",
+				ActorName:      "system",
+				Action:         "backup.reconciled",
+				Outcome:        "failed",
+				Target:         serverID,
+				TargetSnapshot: p.snapshot,
+				Detail:         reconNote,
+				CreatedAt:      time.UnixMilli(nowMs).UTC(),
+			})
 		}
 	}
 	return nil
@@ -918,8 +946,10 @@ func (s *BackupStore) TriggerScheduledSlot(
 		var reconCount int
 		_ = tx.QueryRowContext(ctx, `
 			SELECT COUNT(1)
-			FROM jobs
-			WHERE server_id = ? AND kind = 'backup' AND status = 'needs_reconciliation'
+			FROM jobs j
+			JOIN backup_runs br ON br.job_id = j.id
+			JOIN backup_repositories rp ON rp.id = br.repository_id
+			WHERE j.server_id = ? AND j.kind = 'backup' AND j.status = 'needs_reconciliation' AND rp.retired_at IS NULL
 		`, slot.Schedule.ServerID).Scan(&reconCount)
 		if reconCount > 0 {
 			skipCode = "awaiting_reconciliation"
@@ -1062,10 +1092,14 @@ func (s *BackupStore) ClaimNextBackupJobForServer(
 		  AND (
 		      br.action = 'sync_info'
 		      OR NOT EXISTS (
-		          SELECT 1 FROM jobs u
+		          SELECT 1
+		          FROM jobs u
+		          JOIN backup_runs ubr ON ubr.job_id = u.id
+		          JOIN backup_repositories urp ON urp.id = ubr.repository_id
 		          WHERE u.server_id = j.server_id
 		            AND u.kind = 'backup'
 		            AND u.status = 'needs_reconciliation'
+		            AND urp.retired_at IS NULL
 		      )
 		  )
 		ORDER BY j.available_at ASC, j.created_at ASC
@@ -1179,6 +1213,10 @@ func (s *BackupStore) CompleteBackupJob(ctx context.Context, p CompleteBackupJob
 	}
 	if !found {
 		return BackupRunRecord{}, sql.ErrNoRows
+	}
+	if run.Job.LeaseID == p.LeaseID && run.Job.Status != "running" && run.Job.Status != "queued" {
+		// Idempotent retry of an already-recorded completion for the same lease.
+		return run, nil
 	}
 	if run.Job.Status != "running" || run.Job.LeaseID != p.LeaseID {
 		return BackupRunRecord{}, ErrJobLeaseLost
@@ -1352,8 +1390,10 @@ func (s *BackupStore) CompleteBackupJob(ctx context.Context, p CompleteBackupJob
 		case "verify_and_init", "sync_info":
 			if p.HasSnapshot {
 				finalStatus = "succeeded"
-				errCode = ""
-				errSummary = ""
+				if run.Action == "verify_and_init" || p.WALArchiveOK {
+					errCode = ""
+					errSummary = ""
+				}
 			} else {
 				finalStatus = "failed"
 				if errCode == "" {
@@ -1409,16 +1449,20 @@ func (s *BackupStore) CompleteBackupJob(ctx context.Context, p CompleteBackupJob
 			return BackupRunRecord{}, err
 		}
 
-	case "backup", "sync_info":
-		if p.HasSnapshot {
+	case "sync_info":
+		if !p.CancelledByReq && p.HasSnapshot {
+			var repoLastErr any
+			if walInt == 0 && errSummary != "" {
+				repoLastErr = errSummary
+			}
 			_, err = tx.ExecContext(ctx, `
 				UPDATE backup_repositories
 				SET last_info_at = ?,
-				    wal_archive_ok = CASE WHEN ? = 1 THEN 1 ELSE wal_archive_ok END,
-				    last_error = CASE WHEN ? = 'succeeded' THEN NULL ELSE COALESCE(?, last_error) END,
+				    wal_archive_ok = ?,
+				    last_error = ?,
 				    updated_at = ?
 				WHERE id = ?
-			`, nowMs, walInt, finalStatus, nullableString(errSummary), nowMs, run.RepositoryID)
+			`, nowMs, walInt, repoLastErr, nowMs, run.RepositoryID)
 		} else if finalStatus == "failed" {
 			_, err = tx.ExecContext(ctx, `
 				UPDATE backup_repositories
@@ -1434,8 +1478,38 @@ func (s *BackupStore) CompleteBackupJob(ctx context.Context, p CompleteBackupJob
 
 		// If sync_info succeeded after an agent disconnect, automatically reconcile any uncertain backup jobs
 		// on this repository by checking whether a backup set was created during their execution window!
-		if run.Action == "sync_info" && finalStatus == "succeeded" && p.HasSnapshot {
+		if finalStatus == "succeeded" && p.HasSnapshot {
 			if err := autoReconcileFromInfoTx(ctx, tx, p.ServerID, run.RepositoryID, nowMs); err != nil {
+				return BackupRunRecord{}, err
+			}
+			// Clear sync_info's job-level errCode/errSummary if info sync itself succeeded while archive check warned on repo.
+			if walInt == 0 {
+				errCode = ""
+			}
+		}
+
+	case "backup":
+		if !p.CancelledByReq {
+			if finalStatus == "succeeded" {
+				_, err = tx.ExecContext(ctx, `
+					UPDATE backup_repositories
+					SET last_info_at = CASE WHEN ? = 1 THEN ? ELSE last_info_at END,
+					    wal_archive_ok = ?,
+					    last_error = NULL,
+					    updated_at = ?
+					WHERE id = ?
+				`, boolToInt(p.HasSnapshot), nowMs, walInt, nowMs, run.RepositoryID)
+			} else {
+				_, err = tx.ExecContext(ctx, `
+					UPDATE backup_repositories
+					SET last_info_at = CASE WHEN ? = 1 THEN ? ELSE last_info_at END,
+					    wal_archive_ok = CASE WHEN ? = 'archive_check_failed' THEN 0 ELSE wal_archive_ok END,
+					    last_error = COALESCE(?, last_error),
+					    updated_at = ?
+					WHERE id = ?
+				`, boolToInt(p.HasSnapshot), nowMs, errCode, nullableString(errSummary), nowMs, run.RepositoryID)
+			}
+			if err != nil {
 				return BackupRunRecord{}, err
 			}
 		}
@@ -1526,24 +1600,26 @@ func (s *BackupStore) CompleteBackupJob(ctx context.Context, p CompleteBackupJob
 
 func autoReconcileFromInfoTx(ctx context.Context, tx *sql.Tx, serverID, repoID string, nowMs int64) error {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT j.id, COALESCE(j.claimed_at, j.created_at), br.id, br.action
+		SELECT j.id, COALESCE(j.claimed_at, j.created_at), j.target_snapshot, br.id, br.action
 		FROM jobs j
 		JOIN backup_runs br ON br.job_id = j.id
 		WHERE j.server_id = ? AND br.repository_id = ? AND j.kind = 'backup' AND j.status = 'needs_reconciliation'
+		ORDER BY COALESCE(j.claimed_at, j.created_at) ASC
 	`, serverID, repoID)
 	if err != nil {
 		return err
 	}
 	type uncertain struct {
-		jobID   string
-		claimed int64
-		runID   string
-		action  string
+		jobID    string
+		claimed  int64
+		snapshot string
+		runID    string
+		action   string
 	}
 	var items []uncertain
 	for rows.Next() {
 		var u uncertain
-		if err := rows.Scan(&u.jobID, &u.claimed, &u.runID, &u.action); err != nil {
+		if err := rows.Scan(&u.jobID, &u.claimed, &u.snapshot, &u.runID, &u.action); err != nil {
 			rows.Close()
 			return err
 		}
@@ -1551,23 +1627,49 @@ func autoReconcileFromInfoTx(ctx context.Context, tx *sql.Tx, serverID, repoID s
 	}
 	rows.Close()
 
+	nowUTC := time.UnixMilli(nowMs).UTC()
 	for _, u := range items {
 		if u.action != "backup" {
 			note := "Agent reconnected and synchronized pgBackRest repository info."
 			_, _ = tx.ExecContext(ctx, `
 				UPDATE jobs
-				SET status = 'succeeded', reconciled_by = 'pg-one-agent', reconciled_at = ?, reconciliation_note = ?
+				SET status = 'succeeded', error_code = NULL, error_summary = NULL,
+				    reconciled_by = 'pg-one-agent', reconciled_at = ?, reconciliation_note = ?
 				WHERE id = ?
 			`, nowMs, note, u.jobID)
+			if u.action == "verify_and_init" {
+				_, _ = tx.ExecContext(ctx, `
+					UPDATE backup_repositories
+					SET status = 'active', verified_at = COALESCE(verified_at, ?), last_error = NULL, updated_at = ?
+					WHERE id = ? AND status = 'verifying'
+				`, nowMs, nowMs, repoID)
+			}
+			_ = insertAuditTx(ctx, tx, AuditEventRecord{
+				ServerID:       serverID,
+				JobID:          u.jobID,
+				ActorType:      "system",
+				ActorName:      "pg-one-agent",
+				Action:         "backup.auto_reconciled",
+				Outcome:        "succeeded",
+				Target:         serverID,
+				TargetSnapshot: u.snapshot,
+				Detail:         note,
+				CreatedAt:      nowUTC,
+			})
 			continue
 		}
 
 		var matchedSetID, matchedLabel, matchedType string
 		err := tx.QueryRowContext(ctx, `
-			SELECT id, label, backup_type
-			FROM backup_sets
-			WHERE repository_id = ? AND availability = 'available' AND started_at >= ?
-			ORDER BY started_at ASC
+			SELECT bs.id, bs.label, bs.backup_type
+			FROM backup_sets bs
+			WHERE bs.repository_id = ?
+			  AND bs.availability = 'available'
+			  AND bs.started_at >= ?
+			  AND NOT EXISTS (
+			      SELECT 1 FROM backup_runs x WHERE x.backup_set_id = bs.id
+			  )
+			ORDER BY bs.started_at ASC
 			LIMIT 1
 		`, repoID, u.claimed-5000).Scan(&matchedSetID, &matchedLabel, &matchedType)
 		if err == nil && matchedSetID != "" {
@@ -1581,6 +1683,18 @@ func autoReconcileFromInfoTx(ctx context.Context, tx *sql.Tx, serverID, repoID s
 				    reconciled_by = 'pg-one-agent', reconciled_at = ?, reconciliation_note = ?
 				WHERE id = ?
 			`, nowMs, note, u.jobID)
+			_ = insertAuditTx(ctx, tx, AuditEventRecord{
+				ServerID:       serverID,
+				JobID:          u.jobID,
+				ActorType:      "system",
+				ActorName:      "pg-one-agent",
+				Action:         "backup.auto_reconciled",
+				Outcome:        "succeeded",
+				Target:         serverID,
+				TargetSnapshot: u.snapshot,
+				Detail:         note,
+				CreatedAt:      nowUTC,
+			})
 		} else if errors.Is(err, sql.ErrNoRows) {
 			note := "Agent reconnected and synchronized pgBackRest repository info; no backup set was created during the interrupted run."
 			_, _ = tx.ExecContext(ctx, `
@@ -1589,6 +1703,18 @@ func autoReconcileFromInfoTx(ctx context.Context, tx *sql.Tx, serverID, repoID s
 				    reconciled_by = 'pg-one-agent', reconciled_at = ?, reconciliation_note = ?
 				WHERE id = ?
 			`, nowMs, note, u.jobID)
+			_ = insertAuditTx(ctx, tx, AuditEventRecord{
+				ServerID:       serverID,
+				JobID:          u.jobID,
+				ActorType:      "system",
+				ActorName:      "pg-one-agent",
+				Action:         "backup.auto_reconciled",
+				Outcome:        "failed",
+				Target:         serverID,
+				TargetSnapshot: u.snapshot,
+				Detail:         note,
+				CreatedAt:      nowUTC,
+			})
 		}
 	}
 	return nil
@@ -1685,14 +1811,38 @@ func (s *BackupStore) ListRuns(ctx context.Context, serverID string, limit int) 
 	defer rows.Close()
 
 	var out []BackupRunRecord
+	seenIDs := make(map[string]bool, limit)
 	for rows.Next() {
 		rec, err := scanBackupRun(rows)
 		if err != nil {
 			return nil, err
 		}
+		seenIDs[rec.ID] = true
 		out = append(out, rec)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// Ensure unresolved needs_reconciliation / running runs on active repositories are never hidden behind >limit skipped rows.
+	extraRows, err := s.db.QueryContext(ctx, backupRunSelectSQL+`
+		JOIN backup_repositories rp ON rp.id = br.repository_id
+		WHERE br.server_id = ?
+		  AND rp.retired_at IS NULL
+		  AND j.status IN ('needs_reconciliation', 'running')
+		ORDER BY br.created_at DESC, br.id DESC
+	`, serverID)
+	if err == nil {
+		defer extraRows.Close()
+		for extraRows.Next() {
+			rec, sErr := scanBackupRun(extraRows)
+			if sErr == nil && !seenIDs[rec.ID] {
+				seenIDs[rec.ID] = true
+				out = append(out, rec)
+			}
+		}
+	}
+	return out, nil
 }
 
 func (s *BackupStore) HasAvailableFullBackup(ctx context.Context, serverID, repositoryID string) (bool, error) {
@@ -1709,10 +1859,108 @@ func (s *BackupStore) HasNeedsReconciliationBackup(ctx context.Context, serverID
 	var count int
 	err := s.db.QueryRowContext(ctx, `
 		SELECT COUNT(1)
-		FROM jobs
-		WHERE server_id = ? AND kind = 'backup' AND status = 'needs_reconciliation'
+		FROM jobs j
+		JOIN backup_runs br ON br.job_id = j.id
+		JOIN backup_repositories rp ON rp.id = br.repository_id
+		WHERE j.server_id = ?
+		  AND j.kind = 'backup'
+		  AND j.status = 'needs_reconciliation'
+		  AND rp.retired_at IS NULL
 	`, serverID).Scan(&count)
 	return count > 0, err
+}
+
+// EnsureAutoSyncInfoForReconciliation atomically enqueues at most one system sync_info job per 60s
+// when an agent polls /jobs/claim while an active repository has a backup job awaiting reconciliation.
+func (s *BackupStore) EnsureAutoSyncInfoForReconciliation(
+	ctx context.Context,
+	serverID, repositoryID, stanza, repoCfgJSON, payloadJSON, targetSnapshotJSON string,
+	now time.Time,
+) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	nowMs := now.UTC().UnixMilli()
+	var reconCount int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(1)
+		FROM jobs j
+		JOIN backup_runs br ON br.job_id = j.id
+		JOIN backup_repositories rp ON rp.id = br.repository_id
+		WHERE j.server_id = ?
+		  AND br.repository_id = ?
+		  AND rp.retired_at IS NULL
+		  AND j.kind = 'backup'
+		  AND j.status = 'needs_reconciliation'
+	`, serverID, repositoryID).Scan(&reconCount); err != nil || reconCount == 0 {
+		return false, err
+	}
+
+	var runningOrRecentSync int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(1)
+		FROM jobs j
+		LEFT JOIN backup_runs br ON br.job_id = j.id
+		WHERE j.server_id = ?
+		  AND (
+		      j.status = 'running'
+		      OR (br.repository_id = ? AND br.action = 'sync_info' AND (j.status = 'queued' OR br.created_at > ?))
+		  )
+	`, serverID, repositoryID, nowMs-60_000).Scan(&runningOrRecentSync); err != nil || runningOrRecentSync > 0 {
+		return false, err
+	}
+
+	jobID, err := newRandomPrefixedID("job_")
+	if err != nil {
+		return false, err
+	}
+	runID, err := newRandomPrefixedID("bkr_")
+	if err != nil {
+		return false, err
+	}
+	opKey := fmt.Sprintf("autosync_%s_%d", repositoryID, nowMs)
+	if err := insertJobTx(ctx, tx, JobRecord{
+		ID:             jobID,
+		ServerID:       serverID,
+		Kind:           "backup",
+		Status:         "queued",
+		ActorType:      "system",
+		ActorName:      "pg-one-agent",
+		OperationKey:   opKey,
+		RequestHash:    opKey,
+		Payload:        payloadJSON,
+		TargetSnapshot: targetSnapshotJSON,
+		AvailableAt:    now.UTC(),
+		CreatedAt:      now.UTC(),
+	}); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO backup_runs (
+			id, server_id, repository_id, job_id, source, action, repository_snapshot, created_at
+		) VALUES (?, ?, ?, ?, 'system', 'sync_info', ?, ?)
+	`, runID, serverID, repositoryID, jobID, repoCfgJSON, nowMs); err != nil {
+		return false, err
+	}
+	_ = insertAuditTx(ctx, tx, AuditEventRecord{
+		ServerID:       serverID,
+		JobID:          jobID,
+		ActorType:      "system",
+		ActorName:      "pg-one-agent",
+		Action:         "backup.auto_sync_enqueued",
+		Outcome:        "succeeded",
+		Target:         stanza,
+		TargetSnapshot: targetSnapshotJSON,
+		Detail:         "Enqueued automatic pgBackRest info synchronization after agent reconnection to reconcile uncertain backup state.",
+		CreatedAt:      now.UTC(),
+	})
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *BackupStore) ListSets(ctx context.Context, serverID, repositoryID string) ([]BackupSetRecord, error) {
@@ -2053,4 +2301,11 @@ func firstNonEmptyStr(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func boolToInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
 }

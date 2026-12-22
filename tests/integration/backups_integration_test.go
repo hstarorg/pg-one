@@ -747,3 +747,270 @@ func TestBackupsAgentPullEndToEndLifecycleIntegration(t *testing.T) {
 		}
 	}
 }
+
+type flakyCompleteRoundTripper struct {
+	base             http.RoundTripper
+	completeFailures atomic.Int32
+}
+
+func (f *flakyCompleteRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if strings.HasSuffix(req.URL.Path, "/complete") {
+		rem := f.completeFailures.Add(-1)
+		if rem == 1 {
+			return nil, io.ErrUnexpectedEOF
+		}
+		if rem == 0 {
+			return &http.Response{
+				StatusCode: http.StatusBadGateway,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("upstream restarting")),
+				Request:    req,
+			}, nil
+		}
+	}
+	return f.base.RoundTrip(req)
+}
+
+func TestBackupsCompletionRetryWALTransitionsAndReconciliationUnblockIntegration(t *testing.T) {
+	pg := acquirePostgresTarget(t)
+	ts := NewTestServer(t, "", nil)
+	cookie := bootstrapSignedInAdmin(t, ts)
+
+	resp, body := ts.RequestJSON(http.MethodPost, "/api/v1/servers", biz.CreateServerRequest{
+		Name:                "Resilience Backup Primary",
+		Host:                pg.Host,
+		Port:                pg.Port,
+		MaintenanceDatabase: pg.Database,
+		TLSMode:             "disable",
+		AdminUsername:       pg.AdminUser,
+		AdminPassword:       pg.AdminPassword,
+	}, cookie)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create server = %d: %s", resp.StatusCode, string(body))
+	}
+	var srv biz.Server
+	_ = json.Unmarshal(body, &srv)
+
+	sysID := ""
+	if srv.Probe != nil {
+		sysID = srv.Probe.SystemIdentifier
+	}
+	pgDataDir := writeFakePGData(t, sysID)
+	fakeStateDir := filepath.Join(t.TempDir(), "fake-pgbr")
+	fakeBin := buildFakePGBackRestExecutable(t, fakeStateDir)
+
+	resp, body = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/agent-token", srv.ID), nil, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("issue token = %d: %s", resp.StatusCode, string(body))
+	}
+	var tok biz.IssueAgentTokenResponse
+	_ = json.Unmarshal(body, &tok)
+
+	baseTransport := ts.Client.Transport
+	if baseTransport == nil {
+		baseTransport = http.DefaultTransport
+	}
+	flakyRT := &flakyCompleteRoundTripper{base: baseTransport}
+	agentClient := &http.Client{Transport: flakyRT, Timeout: 15 * time.Second}
+
+	agent, err := pgbackrest.NewAgent(pgbackrest.AgentConfig{
+		ServerURL:         ts.Server.URL,
+		Token:             tok.Token,
+		WorkDir:           filepath.Join(t.TempDir(), "agent-work"),
+		PGDataPath:        pgDataDir,
+		PGPort:            pg.Port,
+		PGUser:            pg.AdminUser,
+		BinaryPath:        fakeBin,
+		PollWaitSeconds:   1,
+		HeartbeatInterval: 80 * time.Millisecond,
+		HTTPClient:        agentClient,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	repo1Dir := filepath.Join(t.TempDir(), "repo-1")
+	resp, body = ts.RequestJSON(http.MethodPut, fmt.Sprintf("/api/v1/servers/%s/backup/repository", srv.ID), biz.SaveRepositoryRequest{
+		Stanza:        "resilience",
+		Kind:          "disk",
+		RepoPath:      repo1Dir,
+		RetentionFull: 2,
+	}, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("save repo 1 = %d: %s", resp.StatusCode, string(body))
+	}
+
+	// 1. Verify /complete retries transparently across network drop + HTTP 502!
+	flakyRT.completeFailures.Store(2)
+	resp, body = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/repository/verify", srv.ID), nil, cookie)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("verify repo 1 = %d: %s", resp.StatusCode, string(body))
+	}
+	if executed, pErr := agent.PollOnce(t.Context(), 1); pErr != nil || !executed {
+		t.Fatalf("PollOnce verify with transient /complete failures: executed=%v err=%v", executed, pErr)
+	}
+
+	_, ovBody := ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/backup/overview", srv.ID), nil, cookie)
+	var ov biz.BackupOverviewDTO
+	_ = json.Unmarshal(ovBody, &ov)
+	if ov.Repository == nil || ov.Repository.Status != "active" || !ov.Repository.WALArchiveOK {
+		t.Fatalf("expected active repo with walArchiveOk=true after retried /complete, got %+v", ov.Repository)
+	}
+	if ov.PGVersion == "" {
+		t.Fatalf("expected BackupOverviewDTO.PGVersion to be populated")
+	}
+
+	// 2. Verify walArchiveOk resets 1 -> 0 when WAL archiving breaks during sync_info, and recovers 0 -> 1!
+	_ = os.WriteFile(filepath.Join(fakeStateDir, "FAIL_STAGE"), []byte("archive_check"), 0o600)
+	resp, body = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/runs", srv.ID), biz.TriggerBackupRunRequest{
+		Action: "sync_info",
+	}, cookie)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("trigger sync_info (broken WAL) = %d: %s", resp.StatusCode, string(body))
+	}
+	if executed, pErr := agent.PollOnce(t.Context(), 1); pErr != nil || !executed {
+		t.Fatalf("PollOnce sync_info (broken WAL): executed=%v err=%v", executed, pErr)
+	}
+
+	_, ovBody = ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/backup/overview", srv.ID), nil, cookie)
+	ov = biz.BackupOverviewDTO{}
+	_ = json.Unmarshal(ovBody, &ov)
+	if ov.Repository.WALArchiveOK {
+		t.Fatalf("expected walArchiveOk to drop from true -> false when WAL archive check fails")
+	}
+	if !strings.Contains(strings.ToLower(ov.Repository.LastError), "archive") {
+		t.Fatalf("expected lastError to surface archive check failure, got %q", ov.Repository.LastError)
+	}
+
+	_ = os.Remove(filepath.Join(fakeStateDir, "FAIL_STAGE"))
+	resp, body = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/runs", srv.ID), biz.TriggerBackupRunRequest{
+		Action: "sync_info",
+	}, cookie)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("trigger sync_info (recovered WAL) = %d: %s", resp.StatusCode, string(body))
+	}
+	if executed, pErr := agent.PollOnce(t.Context(), 1); pErr != nil || !executed {
+		t.Fatalf("PollOnce sync_info (recovered WAL): executed=%v err=%v", executed, pErr)
+	}
+	_, ovBody = ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/backup/overview", srv.ID), nil, cookie)
+	ov = biz.BackupOverviewDTO{}
+	_ = json.Unmarshal(ovBody, &ov)
+	if !ov.Repository.WALArchiveOK || ov.Repository.LastError != "" {
+		t.Fatalf("expected walArchiveOk=true and empty lastError after recovery, got wal=%v err=%q", ov.Repository.WALArchiveOK, ov.Repository.LastError)
+	}
+
+	// 3. Verify automatic sync_info self-healing when an agent reconnects after lease expiry (no manual sync_info click!).
+	now := time.Now().UTC()
+	setClock := func(tsVal time.Time) {
+		ts.Backups.SetClockForTest(func() time.Time { return tsVal })
+	}
+	setClock(now)
+
+	resp, body = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/runs", srv.ID), biz.TriggerBackupRunRequest{
+		Action:     "backup",
+		BackupType: "full",
+	}, cookie)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("trigger full backup = %d: %s", resp.StatusCode, string(body))
+	}
+	waitZero := 0
+	claimResp, claimBody := agentRequestJSON(t, ts, tok.Token, "/api/v1/agent/jobs/claim", biz.AgentClaimRequest{WaitSeconds: &waitZero})
+	if claimResp.StatusCode != http.StatusOK {
+		t.Fatalf("claim full backup = %d: %s", claimResp.StatusCode, string(claimBody))
+	}
+
+	// Expire lease -> needs_reconciliation
+	now = now.Add(2 * time.Minute)
+	setClock(now)
+	ts.Backups.RunSchedulerStep(t.Context())
+
+	_, ovBody = ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/backup/overview", srv.ID), nil, cookie)
+	ov = biz.BackupOverviewDTO{}
+	_ = json.Unmarshal(ovBody, &ov)
+	if !ov.AwaitingReconcile {
+		t.Fatalf("expected AwaitingReconcile=true after lease expiry")
+	}
+
+	// Agent simply polls /jobs/claim on reconnect -> auto-enqueues & runs system sync_info -> resolves AwaitingReconcile!
+	if executed, pErr := agent.PollOnce(t.Context(), 1); pErr != nil || !executed {
+		t.Fatalf("expected reconnect PollOnce to auto-enqueue and execute sync_info: executed=%v err=%v", executed, pErr)
+	}
+	_, ovBody = ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/backup/overview", srv.ID), nil, cookie)
+	ov = biz.BackupOverviewDTO{}
+	_ = json.Unmarshal(ovBody, &ov)
+	if ov.AwaitingReconcile {
+		t.Fatalf("expected AwaitingReconcile=false after agent reconnect auto-sync_info")
+	}
+
+	// 4. Verify replacing a repository closes orphaned needs_reconciliation jobs, and manually reconciling
+	//    an expired verify_and_init job transitions the new repository from 'verifying' -> 'active'!
+	resp, body = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/runs", srv.ID), biz.TriggerBackupRunRequest{
+		Action:     "backup",
+		BackupType: "full",
+	}, cookie)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("trigger 2nd full backup = %d: %s", resp.StatusCode, string(body))
+	}
+	claimResp, _ = agentRequestJSON(t, ts, tok.Token, "/api/v1/agent/jobs/claim", biz.AgentClaimRequest{WaitSeconds: &waitZero})
+	if claimResp.StatusCode != http.StatusOK {
+		t.Fatalf("claim 2nd full = %d", claimResp.StatusCode)
+	}
+	now = now.Add(2 * time.Minute)
+	setClock(now)
+	ts.Backups.RunSchedulerStep(t.Context())
+
+	// Replace repo 1 with repo 2 while repo 1 has a needs_reconciliation job!
+	repo2Dir := filepath.Join(t.TempDir(), "repo-2")
+	resp, body = ts.RequestJSON(http.MethodPut, fmt.Sprintf("/api/v1/servers/%s/backup/repository", srv.ID), biz.SaveRepositoryRequest{
+		Stanza:        "resilience",
+		Kind:          "disk",
+		RepoPath:      repo2Dir,
+		RetentionFull: 2,
+	}, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("replace with repo 2 = %d: %s", resp.StatusCode, string(body))
+	}
+
+	_, ovBody = ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/backup/overview", srv.ID), nil, cookie)
+	ov = biz.BackupOverviewDTO{}
+	_ = json.Unmarshal(ovBody, &ov)
+	if ov.AwaitingReconcile {
+		t.Fatalf("expected replacing active repository to clear orphaned needs_reconciliation block")
+	}
+
+	// Queue verify_and_init on repo 2 -> claim -> expire into needs_reconciliation -> manually reconcile as succeeded!
+	resp, body = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/repository/verify", srv.ID), nil, cookie)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("verify repo 2 = %d: %s", resp.StatusCode, string(body))
+	}
+	claimResp, claimBody = agentRequestJSON(t, ts, tok.Token, "/api/v1/agent/jobs/claim", biz.AgentClaimRequest{WaitSeconds: &waitZero})
+	if claimResp.StatusCode != http.StatusOK {
+		t.Fatalf("claim repo 2 verify = %d: %s", claimResp.StatusCode, string(claimBody))
+	}
+	var claimedVerify biz.AgentClaimedJobDTO
+	_ = json.Unmarshal(claimBody, &claimedVerify)
+
+	now = now.Add(2 * time.Minute)
+	setClock(now)
+	ts.Backups.RunSchedulerStep(t.Context())
+
+	recResp, recBody := ts.RequestJSON(
+		http.MethodPost,
+		fmt.Sprintf("/api/v1/servers/%s/jobs/%s/reconcile", srv.ID, claimedVerify.JobID),
+		biz.ReconcileJobRequest{
+			Outcome: "succeeded",
+			Note:    "Verified stanza-create and archive-check succeeded on db-host-01.",
+		},
+		cookie,
+	)
+	if recResp.StatusCode != http.StatusOK {
+		t.Fatalf("manual reconcile verify_and_init = %d: %s", recResp.StatusCode, string(recBody))
+	}
+
+	_, ovBody = ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/backup/overview", srv.ID), nil, cookie)
+	ov = biz.BackupOverviewDTO{}
+	_ = json.Unmarshal(ovBody, &ov)
+	if ov.AwaitingReconcile || ov.Repository == nil || ov.Repository.Status != "active" {
+		t.Fatalf("expected repo 2 status='active' and awaitingReconcile=false after manual verify reconciliation, got awaiting=%v repo=%+v", ov.AwaitingReconcile, ov.Repository)
+	}
+}

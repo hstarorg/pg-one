@@ -11,19 +11,24 @@ test("create LOGIN and NOLOGIN group roles, manage memberships, apply app_ro gra
   await page.getByRole("link", { name: "Roles & Grants", exact: true }).click();
   await expect(page).toHaveURL(/\/roles$/);
 
-  await page.getByRole("button", { name: "Create role" }).click();
-  await page.getByLabel("Role name").fill(groupName);
-  await page.getByRole("checkbox", { name: /Allow direct client login/ }).click();
-  await expect(page.getByLabel("Initial password")).not.toBeVisible();
-  await page.getByRole("button", { name: "Create role", exact: true }).last().click();
+  const createDialog = page.getByRole("dialog", { name: "Create PostgreSQL user role" });
+  await page.getByRole("button", { name: "Create role", exact: true }).click();
+  await expect(createDialog).toBeVisible();
+  await createDialog.getByLabel("Role name").fill(groupName);
+  await createDialog.getByRole("checkbox", { name: /Allow direct client login/ }).click();
+  await expect(createDialog.getByLabel("Initial password")).not.toBeVisible();
+  await createDialog.getByRole("button", { name: "Create role", exact: true }).click();
+  await expect(createDialog).not.toBeVisible();
   await expect(page).toHaveURL(/\/roles\/\d+$/);
   await expect(page.getByRole("heading", { name: groupName })).toBeVisible();
 
   // 2. Create a SCRAM-SHA-256 LOGIN role and grant + revoke membership in the NOLOGIN group role
-  await page.getByRole("button", { name: "Create role" }).click();
-  await page.getByLabel("Role name").fill(roleName);
-  await page.getByLabel("Initial password").fill(secretPass);
-  await page.getByRole("button", { name: "Create role", exact: true }).last().click();
+  await page.getByRole("button", { name: "Create role", exact: true }).click();
+  await expect(createDialog).toBeVisible();
+  await createDialog.getByLabel("Role name").fill(roleName);
+  await createDialog.getByLabel("Initial password").fill(secretPass);
+  await createDialog.getByRole("button", { name: "Create role", exact: true }).click();
+  await expect(createDialog).not.toBeVisible();
   await expect(page).toHaveURL(/\/roles\/\d+$/);
   await expect(page.getByRole("heading", { name: roleName })).toBeVisible();
 

@@ -12,6 +12,30 @@ docker run -d --name pg-one --restart unless-stopped \
   ghcr.io/hstarorg/pg-one:latest
 ```
 
+Or with Docker Compose (`compose.yaml`):
+
+```yaml
+services:
+  pg-one:
+    image: ghcr.io/hstarorg/pg-one:latest
+    container_name: pg-one
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5000:8080"
+    volumes:
+      - pg-one-data:/data
+    # Set when behind an HTTPS reverse proxy:
+    # environment:
+    #   PGONE_PUBLIC_ORIGIN: https://pg-one.example.com
+
+volumes:
+  pg-one-data:
+```
+
+```sh
+docker compose up -d
+```
+
 Open `http://localhost:5000`, create an administrator, and connect a PostgreSQL server.
 
 For deployment and backups, see the [technical specification](docs/spec.md#11-部署控制面和保存应用数据).

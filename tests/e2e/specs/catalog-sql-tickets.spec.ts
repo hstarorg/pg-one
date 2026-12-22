@@ -52,7 +52,7 @@ test("create database and schema, preview rows, run read-only SQL workbench, and
   const sqlEditor = page.getByRole("textbox", { name: "SQL query editor" });
   await sqlEditor.fill("SELECT (-49.50)::numeric AS balance, '=CMD()' AS unsafe_cell;");
   await page.getByRole("button", { name: "Run read-only query" }).click();
-  await expect(page.getByText("-49.50")).toBeVisible();
+  await expect(page.getByRole("cell", { name: "-49.50", exact: true })).toBeVisible();
   const signedCsvDownload = page.waitForEvent("download");
   await page.getByRole("button", { name: "Export CSV" }).click();
   const signedCsv = await signedCsvDownload;

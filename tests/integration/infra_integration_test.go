@@ -99,6 +99,14 @@ func TestSQLGuardValidateReadOnlySelectIntegration(t *testing.T) {
 			name: "standalone VALUES",
 			sql:  `VALUES (1, 'alpha'), (2, 'beta');`,
 		},
+		{
+			name: "parenthesized UNION query",
+			sql:  `(SELECT 1 AS n) UNION ALL (SELECT 2 AS n);`,
+		},
+		{
+			name: "business columns and table aliases named release, commit, action, copy, begin, notify, execute",
+			sql:  `SELECT d.id, d.release, d.commit, d.action, d.copy, d.begin, d.notify, d.execute, now() AT TIME ZONE 'UTC' AS ts FROM public.deployments d WHERE (d.release = 'v1.2.0') ORDER BY d.commit DESC;`,
+		},
 	}
 
 	for _, tc := range allowedCases {
@@ -128,6 +136,9 @@ func TestSQLGuardValidateReadOnlySelectIntegration(t *testing.T) {
 		{name: "BEGIN transaction", sql: "BEGIN", wantCode: "read_only_violation"},
 		{name: "writable CTE deleting rows", sql: "WITH deleted AS (DELETE FROM public.orders RETURNING *) SELECT * FROM deleted", wantCode: "writable_cte_blocked"},
 		{name: "writable CTE updating in second CTE", sql: "WITH s AS (SELECT 1), u AS (UPDATE public.orders SET status = 'x' RETURNING *) SELECT * FROM u", wantCode: "writable_cte_blocked"},
+		{name: "parenthesized writable UPDATE CTE", sql: "WITH t AS ((UPDATE public.users SET admin = true RETURNING *)) SELECT * FROM t", wantCode: "writable_cte_blocked"},
+		{name: "nested writable CTE inside CTE", sql: "WITH a AS (WITH b AS (UPDATE public.users SET admin = true RETURNING *) SELECT * FROM b) SELECT * FROM a", wantCode: "writable_cte_blocked"},
+		{name: "writable CTE inside FROM subquery", sql: "SELECT * FROM (WITH rogue AS (DELETE FROM public.orders RETURNING *) SELECT * FROM rogue) sub", wantCode: "writable_cte_blocked"},
 		{name: "WITH followed by INSERT", sql: "WITH s AS (SELECT 1) INSERT INTO public.orders VALUES (1)", wantCode: "read_only_violation"},
 		{name: "SELECT INTO new table", sql: "SELECT id, email INTO public.backup_customers FROM public.customers", wantCode: "select_into_blocked"},
 		{name: "FOR UPDATE row lock", sql: "SELECT * FROM public.customers WHERE id = 1 FOR UPDATE", wantCode: "locking_clause_blocked"},
@@ -136,6 +147,10 @@ func TestSQLGuardValidateReadOnlySelectIntegration(t *testing.T) {
 		{name: "FOR KEY SHARE row lock", sql: "SELECT * FROM public.customers FOR KEY SHARE", wantCode: "locking_clause_blocked"},
 		{name: "volatile nextval sequence mutation", sql: "SELECT nextval('orders_id_seq')", wantCode: "volatile_function_blocked"},
 		{name: "pg_terminate_backend admin function", sql: "SELECT pg_terminate_backend(1234)", wantCode: "volatile_function_blocked"},
+		{name: "quoted pg_terminate_backend bypass attempt", sql: `SELECT pg_catalog."pg_terminate_backend"(1234)`, wantCode: "volatile_function_blocked"},
+		{name: "quoted pg_reload_conf bypass attempt", sql: `SELECT "pg_reload_conf"()`, wantCode: "volatile_function_blocked"},
+		{name: "pg_advisory_lock in read-only workbench", sql: `SELECT pg_advisory_lock(42)`, wantCode: "volatile_function_blocked"},
+		{name: "set_config in read-only workbench", sql: `SELECT set_config('work_mem', '64MB', true)`, wantCode: "volatile_function_blocked"},
 		{name: "unterminated string literal", sql: "SELECT 'broken", wantCode: "syntax_error"},
 		{name: "unterminated block comment", sql: "SELECT /* broken", wantCode: "syntax_error"},
 		{name: "unterminated dollar string", sql: "SELECT $body$broken", wantCode: "syntax_error"},
@@ -157,6 +172,12 @@ func TestSQLGuardValidateReadOnlySelectIntegration(t *testing.T) {
 func TestSQLGuardCredentialsAndBatchReviewIntegration(t *testing.T) {
 	if !sqlguard.ContainsSensitiveCredential("ALTER ROLE app_user WITH PASSWORD 'topsecret';") {
 		t.Fatal("expected ALTER ROLE ... PASSWORD '...' to be flagged")
+	}
+	if !sqlguard.ContainsSensitiveCredential(`CREATE USER MAPPING FOR app SERVER remote OPTIONS ("password" 'topsecret');`) {
+		t.Fatal("expected quoted OPTIONS (\"password\" '...') to be flagged")
+	}
+	if !sqlguard.ContainsSensitiveCredential(`DO $$ BEGIN EXECUTE 'ALTER ROLE app PASSWORD ''topsecret'''; END $$;`) {
+		t.Fatal("expected DO block with embedded PASSWORD literal to be flagged")
 	}
 	if sqlguard.ContainsSensitiveCredential("SELECT username FROM users WHERE password_hash IS NOT NULL;") {
 		t.Fatal("expected normal SELECT referencing password_hash column NOT to be flagged")
@@ -189,14 +210,26 @@ func TestSQLGuardCredentialsAndBatchReviewIntegration(t *testing.T) {
 		for _, escapeSQL := range []string{
 			"SET ROLE postgres; DROP TABLE public.orders;",
 			"SET LOCAL ROLE pgone_admin;",
+			`SET "role" TO NONE;`,
+			`RESET "role";`,
 			"RESET ROLE;",
 			"SET SESSION AUTHORIZATION postgres;",
+			`SET "session_authorization" TO DEFAULT;`,
+			`SELECT set_config('role', 'none', false);`,
+			`SELECT set_config('ro' || 'le', 'none', false);`,
+			`DO $$ BEGIN RESET ROLE; DELETE FROM public.orders WHERE id = 1; END $$;`,
+			`DO $$ BEGIN PERFORM set_config('role', 'none', false); END $$;`,
 			"DISCARD ALL;",
 		} {
 			resEsc := sqlguard.SplitAndReviewTicketSQL(escapeSQL, "DDL", "single_tx")
 			if !resEsc.HasErrors {
 				t.Fatalf("expected role escape %q to produce blocking error", escapeSQL)
 			}
+		}
+		// Benign DO block without role escape remains allowed
+		resBenignDO := sqlguard.SplitAndReviewTicketSQL(`DO $$ BEGIN PERFORM pg_sleep(0.01); END $$;`, "DML", "single_tx")
+		if resBenignDO.HasErrors {
+			t.Fatalf("expected benign DO block to be allowed, got: %+v", resBenignDO.Findings)
 		}
 	})
 

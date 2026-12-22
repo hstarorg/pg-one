@@ -80,8 +80,11 @@ func ValidateReadOnlySelect(rawSQL string) ValidationResult {
 	}
 
 	stmt := statements[0]
-	first := stmt[0]
-	if first.Kind != TokenWord {
+	leadIdx := 0
+	for leadIdx < len(stmt) && stmt[leadIdx].Kind == TokenLParen {
+		leadIdx++
+	}
+	if leadIdx >= len(stmt) || stmt[leadIdx].Kind != TokenWord {
 		return ValidationResult{
 			Allowed:       false,
 			RejectCode:    "read_only_violation",
@@ -89,16 +92,9 @@ func ValidateReadOnlySelect(rawSQL string) ValidationResult {
 		}
 	}
 
+	first := stmt[leadIdx]
 	switch first.Value {
-	case "SELECT", "VALUES", "TABLE":
-	case "WITH":
-		if code, msg := checkWithCTE(stmt); code != "" {
-			return ValidationResult{
-				Allowed:       false,
-				RejectCode:    code,
-				RejectMessage: msg,
-			}
-		}
+	case "SELECT", "VALUES", "TABLE", "WITH":
 	default:
 		return ValidationResult{
 			Allowed:    false,
@@ -107,6 +103,26 @@ func ValidateReadOnlySelect(rawSQL string) ValidationResult {
 				"Rejected by read-only SQL guard: %s statements are blocked in the read-only workbench. Carry DDL/DML changes into an audited Ticket.",
 				first.Value,
 			),
+		}
+	}
+
+	for i := 0; i < len(stmt); i++ {
+		if stmt[i].Kind == TokenWord && stmt[i].Value == "WITH" {
+			// Ignore `TIMESTAMP WITH TIME ZONE` / `TIME WITH TIME ZONE` type expressions
+			if i > 0 && stmt[i-1].Kind == TokenWord && (stmt[i-1].Value == "TIMESTAMP" || stmt[i-1].Value == "TIME") {
+				continue
+			}
+			// Ignore `WITH ORDINALITY` in FROM function() WITH ORDINALITY
+			if i+1 < len(stmt) && stmt[i+1].Kind == TokenWord && stmt[i+1].Value == "ORDINALITY" {
+				continue
+			}
+			if code, msg := checkWithCTEAt(stmt, i); code != "" {
+				return ValidationResult{
+					Allowed:       false,
+					RejectCode:    code,
+					RejectMessage: msg,
+				}
+			}
 		}
 	}
 
@@ -131,53 +147,115 @@ func ValidateReadOnlySelect(rawSQL string) ValidationResult {
 }
 
 // ContainsSensitiveCredential returns true if a statement appears to set or embed
-// role passwords (e.g. PASSWORD '...' or ENCRYPTED PASSWORD), so query_history
-// never persists plaintext credentials.
+// role or foreign-server passwords (e.g. PASSWORD '...' or OPTIONS ("password" '...')),
+// including inside DO $$ ... $$ blocks, so query_history and tickets never persist plaintext secrets.
 func ContainsSensitiveCredential(rawSQL string) bool {
 	tokens, err := Tokenize(rawSQL)
 	if err != nil {
 		lower := strings.ToLower(rawSQL)
 		return strings.Contains(lower, "password")
 	}
+	return tokensContainSensitiveCredential(tokens, 0)
+}
+
+func tokensContainSensitiveCredential(tokens []Token, depth int) bool {
+	if depth > 3 {
+		return false
+	}
 	for i := 0; i < len(tokens); i++ {
-		if tokens[i].Kind == TokenWord && tokens[i].Value == "PASSWORD" {
-			// CREATE/ALTER ROLE ... PASSWORD '...' or \password
+		if ident, ok := identUpper(tokens[i]); ok && ident == "PASSWORD" {
 			if i+1 < len(tokens) && (tokens[i+1].Kind == TokenString || (tokens[i+1].Kind == TokenWord && tokens[i+1].Value == "NULL")) {
 				return true
+			}
+		}
+		if tokens[i].Kind == TokenString && depth < 2 {
+			if inner, ok := unquoteStringLiteral(tokens[i]); ok && strings.Contains(strings.ToLower(inner), "password") {
+				// Only inspect string bodies of DO / EXECUTE dynamic SQL statements so literal text data isn't falsely rejected.
+				if i > 0 && hasPrecedingDynamicExecKeyword(tokens[:i]) {
+					innerToks, lErr := Tokenize(inner)
+					if lErr != nil || tokensContainSensitiveCredential(innerToks, depth+1) {
+						return true
+					}
+				}
 			}
 		}
 	}
 	return false
 }
 
-func checkWithCTE(stmt []Token) (string, string) {
-	// Walk CTE definitions:
+func hasPrecedingDynamicExecKeyword(prefix []Token) bool {
+	for j := len(prefix) - 1; j >= 0; j-- {
+		if prefix[j].Kind == TokenSemicolon {
+			break
+		}
+		if prefix[j].Kind == TokenWord && (prefix[j].Value == "DO" || prefix[j].Value == "EXECUTE") {
+			return true
+		}
+	}
+	return false
+}
+
+func checkWithCTEAt(stmt []Token, withIdx int) (string, string) {
+	// Walk CTE definitions starting at stmt[withIdx] == "WITH":
 	// WITH [RECURSIVE] name [(cols)] AS [[NOT] MATERIALIZED] ( cte_body )
 	//                  [SEARCH ...] [CYCLE ...] [, name [(cols)] AS (...) ...]
 	// main_query
 	depth := 0
 	expectCTEBody := false
 	afterCTEBody := false
+	inSearchOrCycle := false
 	sawMainQuery := false
 
-	for i := 1; i < len(stmt); i++ {
+	for i := withIdx + 1; i < len(stmt); i++ {
 		tok := stmt[i]
 
-		if depth == 0 && tok.Kind == TokenWord && tok.Value == "AS" {
-			// Top-level AS inside WITH header introduces the CTE body `AS [[NOT] MATERIALIZED] (`
+		if depth == 0 && !afterCTEBody && tok.Kind == TokenWord && tok.Value == "AS" {
 			expectCTEBody = true
-			afterCTEBody = false
+			inSearchOrCycle = false
 			continue
 		}
 
 		if tok.Kind == TokenLParen {
 			if depth == 0 && expectCTEBody {
-				// Entering a CTE body `AS (`: inspect the leading keyword of the CTE query
-				if i+1 < len(stmt) && stmt[i+1].Kind == TokenWord && isWriteKeyword(stmt[i+1].Value) {
+				// Entering a CTE body `AS (` (possibly wrapped in extra parens `AS ((...))`)
+				j := i + 1
+				for j < len(stmt) && stmt[j].Kind == TokenLParen {
+					j++
+				}
+				if j >= len(stmt) || stmt[j].Kind != TokenWord {
+					return "syntax_error", "Invalid CTE definition inside WITH clause."
+				}
+				lead := stmt[j].Value
+				if isWriteKeyword(lead) {
 					return "writable_cte_blocked", fmt.Sprintf(
 						"Rejected by read-only SQL guard: data-modifying CTE (%s inside WITH) is blocked in read-only workbench. Carry changes into a Ticket.",
-						stmt[i+1].Value,
+						lead,
 					)
+				}
+				switch lead {
+				case "SELECT", "VALUES", "TABLE", "WITH":
+				default:
+					return "read_only_violation", fmt.Sprintf(
+						"Rejected by read-only SQL guard: %s inside WITH is blocked in read-only workbench.",
+						lead,
+					)
+				}
+			} else if depth == 0 && afterCTEBody && !inSearchOrCycle {
+				// Main query starts with parenthesized `(SELECT ...)`
+				j := i + 1
+				for j < len(stmt) && stmt[j].Kind == TokenLParen {
+					j++
+				}
+				if j < len(stmt) && stmt[j].Kind == TokenWord {
+					switch stmt[j].Value {
+					case "SELECT", "VALUES", "TABLE", "WITH":
+						return "", ""
+					default:
+						return "read_only_violation", fmt.Sprintf(
+							"Rejected by read-only SQL guard: WITH … %s is blocked in read-only workbench. Carry DDL/DML changes into a Ticket.",
+							stmt[j].Value,
+						)
+					}
 				}
 			}
 			depth++
@@ -185,31 +263,39 @@ func checkWithCTE(stmt []Token) (string, string) {
 		}
 
 		if tok.Kind == TokenRParen {
-			if depth > 0 {
-				depth--
-				if depth == 0 && expectCTEBody {
-					expectCTEBody = false
-					afterCTEBody = true
-				}
+			if depth == 0 {
+				// Exited enclosing subquery before seeing main query
+				break
+			}
+			depth--
+			if depth == 0 && expectCTEBody {
+				expectCTEBody = false
+				afterCTEBody = true
+				inSearchOrCycle = false
 			}
 			continue
 		}
 
 		if depth == 0 && afterCTEBody {
 			if tok.Kind == TokenSymbol && tok.Value == "," {
-				// Next CTE definition begins
 				afterCTEBody = false
+				inSearchOrCycle = false
 				continue
 			}
 			if tok.Kind == TokenWord {
-				// Optional PostgreSQL 14+ SEARCH / CYCLE clauses on a recursive CTE before `,` or main query
 				if tok.Value == "SEARCH" || tok.Value == "CYCLE" {
-					afterCTEBody = false
+					inSearchOrCycle = true
 					continue
+				}
+				if inSearchOrCycle {
+					if tok.Value != "SELECT" && tok.Value != "VALUES" && tok.Value != "TABLE" && tok.Value != "WITH" && !isWriteKeyword(tok.Value) {
+						continue
+					}
+					inSearchOrCycle = false
 				}
 				sawMainQuery = true
 				switch tok.Value {
-				case "SELECT", "VALUES", "TABLE":
+				case "SELECT", "VALUES", "TABLE", "WITH":
 					return "", ""
 				default:
 					return "read_only_violation", fmt.Sprintf(
@@ -230,39 +316,65 @@ func checkWithCTE(stmt []Token) (string, string) {
 func checkForbiddenConstructs(stmt []Token) (string, string) {
 	depth := 0
 	sawTopFrom := false
+	// Ignore leading outer parens for top-level SELECT ... INTO detection
+	topDepth := 0
+	if len(stmt) > 0 && stmt[0].Kind == TokenLParen {
+		for topDepth < len(stmt) && stmt[topDepth].Kind == TokenLParen {
+			topDepth++
+		}
+	}
 
 	for i := 0; i < len(stmt); i++ {
 		tok := stmt[i]
 		switch tok.Kind {
 		case TokenLParen:
 			depth++
+			// Guard against raw parenthesized DML sub-statements such as `(INSERT INTO ...)` or `(UPDATE t SET ...)`
+			if code, msg := checkSubqueryDMLHead(stmt, i+1); code != "" {
+				return code, msg
+			}
 			continue
 		case TokenRParen:
 			if depth > 0 {
 				depth--
 			}
+			if depth < topDepth {
+				topDepth = depth
+			}
 			continue
+		}
+
+		// Block side-effecting, signaling, locking, and filesystem functions (unquoted OR double-quoted!)
+		if fnName, ok := identUpper(tok); ok && isBlockedReadOnlyFunction(fnName) {
+			if i+1 < len(stmt) && stmt[i+1].Kind == TokenLParen {
+				// Confirm it is not `FROM table_name (col_alias)` by checking preceding token isn't FROM/JOIN/AS
+				prevWord := ""
+				if i > 0 && stmt[i-1].Kind == TokenWord {
+					prevWord = stmt[i-1].Value
+				}
+				if prevWord != "AS" {
+					return "volatile_function_blocked", fmt.Sprintf(
+						"Rejected by read-only SQL guard: side-effecting function %s() is blocked in read-only workbench.",
+						strings.ToLower(fnName),
+					)
+				}
+			}
 		}
 
 		if tok.Kind != TokenWord {
 			continue
 		}
 
-		if depth == 0 && tok.Value == "FROM" {
+		if depth == topDepth && (tok.Value == "UNION" || tok.Value == "INTERSECT" || tok.Value == "EXCEPT") {
+			sawTopFrom = false
+		}
+		if depth == topDepth && tok.Value == "FROM" {
 			sawTopFrom = true
 		}
 
-		// Block SELECT ... INTO <new_table> (top-level INTO before FROM or anywhere at top-level SELECT)
-		if depth == 0 && tok.Value == "INTO" && !sawTopFrom {
+		// Block SELECT ... INTO <new_table> (top-level INTO before FROM)
+		if depth == topDepth && tok.Value == "INTO" && !sawTopFrom {
 			return "select_into_blocked", "Rejected by read-only SQL guard: SELECT … INTO creates a new table and is blocked in read-only workbench."
-		}
-
-		// Block any write / DDL / session / tx keyword anywhere in subqueries or CTEs
-		if isStrictlyForbiddenAnywhere(tok.Value) {
-			return "read_only_violation", fmt.Sprintf(
-				"Rejected by read-only SQL guard: %s is not allowed in read-only queries.",
-				tok.Value,
-			)
 		}
 
 		// Block row-level locking clauses: FOR UPDATE | FOR NO KEY UPDATE | FOR SHARE | FOR KEY SHARE
@@ -285,20 +397,47 @@ func checkForbiddenConstructs(stmt []Token) (string, string) {
 				return "locking_clause_blocked", "Rejected by read-only SQL guard: row-locking clause FOR KEY SHARE is blocked in read-only workbench."
 			}
 		}
-
-		// Block volatile sequence / admin functions commonly abused in SELECT
-		if (tok.Value == "NEXTVAL" || tok.Value == "SETVAL" ||
-			tok.Value == "PG_TERMINATE_BACKEND" || tok.Value == "PG_CANCEL_BACKEND" ||
-			tok.Value == "PG_RELOAD_CONF" || tok.Value == "PG_ROTATE_LOGFILE" ||
-			tok.Value == "LO_IMPORT" || tok.Value == "LO_EXPORT" || tok.Value == "LO_UNLINK") &&
-			i+1 < len(stmt) && stmt[i+1].Kind == TokenLParen {
-			return "volatile_function_blocked", fmt.Sprintf(
-				"Rejected by read-only SQL guard: side-effecting function %s() is blocked in read-only workbench.",
-				strings.ToLower(tok.Value),
-			)
-		}
 	}
 
+	return "", ""
+}
+
+func checkSubqueryDMLHead(stmt []Token, idx int) (string, string) {
+	for idx < len(stmt) && stmt[idx].Kind == TokenLParen {
+		idx++
+	}
+	if idx+1 >= len(stmt) || stmt[idx].Kind != TokenWord {
+		return "", ""
+	}
+	w1 := stmt[idx].Value
+	next := stmt[idx+1]
+	switch w1 {
+	case "INSERT", "MERGE":
+		if next.Kind == TokenWord && next.Value == "INTO" {
+			return "read_only_violation", fmt.Sprintf("Rejected by read-only SQL guard: %s is not allowed in read-only queries.", w1)
+		}
+	case "DELETE":
+		if next.Kind == TokenWord && (next.Value == "FROM" || next.Value == "ONLY") {
+			return "read_only_violation", "Rejected by read-only SQL guard: DELETE is not allowed in read-only queries."
+		}
+	case "UPDATE":
+		if _, isIdent := identUpper(next); isIdent {
+			// Scan ahead inside this paren level for `SET` before `)`
+			d := 0
+			for k := idx + 2; k < len(stmt); k++ {
+				if stmt[k].Kind == TokenLParen {
+					d++
+				} else if stmt[k].Kind == TokenRParen {
+					if d == 0 {
+						break
+					}
+					d--
+				} else if d == 0 && stmt[k].Kind == TokenWord && stmt[k].Value == "SET" {
+					return "read_only_violation", "Rejected by read-only SQL guard: UPDATE is not allowed in read-only queries."
+				}
+			}
+		}
+	}
 	return "", ""
 }
 
@@ -313,16 +452,63 @@ func isWriteKeyword(kw string) bool {
 	}
 }
 
-func isStrictlyForbiddenAnywhere(kw string) bool {
-	switch kw {
-	case "INSERT", "DELETE", "MERGE", "ALTER", "DROP", "TRUNCATE",
-		"GRANT", "REVOKE", "COPY", "CALL", "DO", "VACUUM", "REINDEX",
-		"BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE",
-		"PREPARE", "EXECUTE", "DEALLOCATE", "LISTEN", "NOTIFY", "UNLISTEN", "DISCARD":
+func isBlockedReadOnlyFunction(upperName string) bool {
+	switch upperName {
+	case "NEXTVAL", "SETVAL", "SET_CONFIG", "PG_NOTIFY",
+		"PG_TERMINATE_BACKEND", "PG_CANCEL_BACKEND", "PG_RELOAD_CONF", "PG_ROTATE_LOGFILE", "PG_PROMOTE",
+		"PG_LOG_BACKEND_MEMORY_CONTEXTS", "PG_EXPORT_SNAPSHOT",
+		"PG_ADVISORY_LOCK", "PG_ADVISORY_LOCK_SHARED",
+		"PG_ADVISORY_XACT_LOCK", "PG_ADVISORY_XACT_LOCK_SHARED",
+		"PG_TRY_ADVISORY_LOCK", "PG_TRY_ADVISORY_LOCK_SHARED",
+		"PG_TRY_ADVISORY_XACT_LOCK", "PG_TRY_ADVISORY_XACT_LOCK_SHARED",
+		"PG_ADVISORY_UNLOCK", "PG_ADVISORY_UNLOCK_SHARED", "PG_ADVISORY_UNLOCK_ALL",
+		"LO_IMPORT", "LO_EXPORT", "LO_UNLINK", "LO_CREATE", "LO_CREAT", "LO_FROM_BYTEA", "LO_PUT",
+		"PG_READ_FILE", "PG_READ_BINARY_FILE", "PG_STAT_FILE",
+		"PG_LS_DIR", "PG_LS_LOGDIR", "PG_LS_WALDIR", "PG_LS_TMPDIR", "PG_LS_ARCHIVE_STATUSDIR",
+		"PG_SWITCH_WAL", "PG_CREATE_RESTORE_POINT", "PG_BACKUP_START", "PG_BACKUP_STOP",
+		"PG_START_BACKUP", "PG_STOP_BACKUP",
+		"PG_CREATE_LOGICAL_REPLICATION_SLOT", "PG_CREATE_PHYSICAL_REPLICATION_SLOT", "PG_DROP_REPLICATION_SLOT",
+		"PG_REPLICATION_ORIGIN_CREATE", "PG_REPLICATION_ORIGIN_DROP",
+		"DBLINK", "DBLINK_EXEC", "DBLINK_CONNECT", "DBLINK_CONNECT_U":
 		return true
 	default:
 		return false
 	}
+}
+
+func identUpper(tok Token) (string, bool) {
+	switch tok.Kind {
+	case TokenWord:
+		return tok.Value, true
+	case TokenQuotedIdent:
+		if len(tok.Value) >= 2 && tok.Value[0] == '"' && tok.Value[len(tok.Value)-1] == '"' {
+			inner := strings.ReplaceAll(tok.Value[1:len(tok.Value)-1], `""`, `"`)
+			return strings.ToUpper(inner), true
+		}
+	}
+	return "", false
+}
+
+func unquoteStringLiteral(tok Token) (string, bool) {
+	if tok.Kind != TokenString || len(tok.Value) < 2 {
+		return "", false
+	}
+	raw := tok.Value
+	if (raw[0] == 'E' || raw[0] == 'e') && len(raw) >= 3 && raw[1] == '\'' && raw[len(raw)-1] == '\'' {
+		body := raw[2 : len(raw)-1]
+		body = strings.ReplaceAll(body, `''`, `'`)
+		body = strings.ReplaceAll(body, `\'`, `'`)
+		return body, true
+	}
+	if raw[0] == '\'' && raw[len(raw)-1] == '\'' {
+		return strings.ReplaceAll(raw[1:len(raw)-1], `''`, `'`), true
+	}
+	if raw[0] == '$' {
+		if tag, ok := matchDollarTag(raw); ok && len(raw) >= 2*len(tag) && strings.HasSuffix(raw, tag) {
+			return raw[len(tag) : len(raw)-len(tag)], true
+		}
+	}
+	return "", false
 }
 
 // Tokenize lexes PostgreSQL SQL handling `--` line comments, nested `/* ... */`

@@ -28,7 +28,19 @@ func New(
 ) *echo.Echo {
 	e := echo.New()
 	e.HTTPErrorHandler = reply.HandleError
-	e.Use(middleware.RequestID(), middleware.Recover(), securityHeaders)
+	e.Use(
+		middleware.RequestID(),
+		middleware.Recover(),
+		writeDeadline,
+		securityHeaders,
+		middleware.GzipWithConfig(middleware.GzipConfig{
+			MinLength: 1024,
+			Skipper: func(c *echo.Context) bool {
+				p := c.Request().URL.Path
+				return p == "/healthz" || strings.HasPrefix(p, "/api/v1/agent/")
+			},
+		}),
+	)
 	e.GET("/healthz", func(c *echo.Context) error {
 		ctx, cancel := context.WithTimeout(c.Request().Context(), time.Second)
 		defer cancel()

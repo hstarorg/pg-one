@@ -62,6 +62,12 @@ type QueryHistoryItem struct {
 	CreatedAt    string `json:"createdAt"`
 }
 
+type QueryHistoryPageDTO struct {
+	Items      []QueryHistoryItem `json:"items"`
+	HasMore    bool               `json:"hasMore"`
+	NextCursor string             `json:"nextCursor,omitempty"`
+}
+
 type runningQuery struct {
 	cancel    context.CancelFunc
 	requested atomic.Bool
@@ -286,13 +292,17 @@ func (q *Queries) Execute(
 			return QueryResponse{}, err
 		}
 		ep = postgres.Endpoint{
-			Host:     srv.Host,
-			Port:     srv.Port,
-			Database: dbRef.Name,
-			TLSMode:  srv.TLSMode,
-			CARef:    srv.CARef,
-			Username: srv.QueryConn.Username,
-			Password: queryPass,
+			ServerID:       srv.ID,
+			Purpose:        "query",
+			TargetRevision: srv.TargetRevision,
+			ConnRevision:   srv.QueryConn.Revision,
+			Host:           srv.Host,
+			Port:           srv.Port,
+			Database:       dbRef.Name,
+			TLSMode:        srv.TLSMode,
+			CARef:          srv.CARef,
+			Username:       srv.QueryConn.Username,
+			Password:       queryPass,
 		}
 	} else {
 		adminPass, err := q.box.Open(srv.AdminConn.CredentialCiphertext, srv.ID+":admin")
@@ -300,13 +310,17 @@ func (q *Queries) Execute(
 			return QueryResponse{}, err
 		}
 		ep = postgres.Endpoint{
-			Host:     srv.Host,
-			Port:     srv.Port,
-			Database: dbRef.Name,
-			TLSMode:  srv.TLSMode,
-			CARef:    srv.CARef,
-			Username: srv.AdminConn.Username,
-			Password: adminPass,
+			ServerID:       srv.ID,
+			Purpose:        "admin",
+			TargetRevision: srv.TargetRevision,
+			ConnRevision:   srv.AdminConn.Revision,
+			Host:           srv.Host,
+			Port:           srv.Port,
+			Database:       dbRef.Name,
+			TLSMode:        srv.TLSMode,
+			CARef:          srv.CARef,
+			Username:       srv.AdminConn.Username,
+			Password:       adminPass,
 		}
 	}
 
@@ -433,21 +447,38 @@ func (q *Queries) ListHistory(
 	serverID, databaseID string,
 	limit int,
 ) ([]QueryHistoryItem, error) {
+	page, err := q.ListHistoryPage(ctx, serverID, data.QueryHistoryFilter{
+		DatabaseID: databaseID,
+		Limit:      limit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return page.Items, nil
+}
+
+func (q *Queries) ListHistoryPage(
+	ctx context.Context,
+	serverID string,
+	filter data.QueryHistoryFilter,
+) (QueryHistoryPageDTO, error) {
 	srv, found, err := q.servers.GetAny(ctx, strings.TrimSpace(serverID))
 	if err != nil {
-		return nil, err
+		return QueryHistoryPageDTO{}, err
 	}
 	if !found {
-		return nil, ErrServerNotFound
+		return QueryHistoryPageDTO{}, ErrServerNotFound
 	}
 
-	recs, err := q.history.ListByServer(ctx, srv.ID, strings.TrimSpace(databaseID), limit)
+	filter.DatabaseID = strings.TrimSpace(filter.DatabaseID)
+	filter.Cursor = strings.TrimSpace(filter.Cursor)
+	page, err := q.history.ListByServerPage(ctx, srv.ID, filter)
 	if err != nil {
-		return nil, err
+		return QueryHistoryPageDTO{}, err
 	}
 
-	out := make([]QueryHistoryItem, 0, len(recs))
-	for _, r := range recs {
+	out := make([]QueryHistoryItem, 0, len(page.Items))
+	for _, r := range page.Items {
 		var snapshot struct {
 			Explain bool `json:"explain"`
 		}
@@ -468,38 +499,11 @@ func (q *Queries) ListHistory(
 			CreatedAt:    r.CreatedAt.Format(time.RFC3339),
 		})
 	}
-	return out, nil
-}
-
-// RecordPreviewHistory records a table data preview event in query_history.
-func (q *Queries) RecordPreviewHistory(
-	ctx context.Context,
-	serverID, databaseID, databaseName, sqlText string,
-	durationMs int64,
-	returnedRows int,
-	truncated bool,
-) {
-	now := time.Now().UTC()
-	snap, _ := json.Marshal(map[string]any{
-		"serverId":     serverID,
-		"databaseId":   databaseID,
-		"databaseName": databaseName,
-	})
-	_, _ = q.history.Record(ctx, data.QueryHistoryRecord{
-		ServerID:       serverID,
-		DatabaseID:     databaseID,
-		DatabaseName:   databaseName,
-		AdminID:        1,
-		Kind:           "preview",
-		SQLText:        sqlText,
-		TargetSnapshot: string(snap),
-		Status:         "succeeded",
-		DurationMs:     durationMs,
-		ReturnedRows:   returnedRows,
-		Truncated:      truncated,
-		CreatedAt:      now,
-		FinishedAt:     now,
-	})
+	return QueryHistoryPageDTO{
+		Items:      out,
+		HasMore:    page.HasMore,
+		NextCursor: page.NextCursor,
+	}, nil
 }
 
 func (q *Queries) requireTarget(ctx context.Context, serverID, databaseID string) (data.ServerRecord, data.DatabaseRefRecord, error) {

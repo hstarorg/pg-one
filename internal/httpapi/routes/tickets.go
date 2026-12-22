@@ -33,7 +33,7 @@ func MountTickets(api *echo.Group, tickets *biz.Tickets, protect func(SessionHan
 
 func (r ticketRoutes) reviewSQL(c *echo.Context, _ biz.Session) error {
 	var input biz.ReviewTicketSQLRequest
-	if err := reply.DecodeJSON(c, &input); err != nil {
+	if err := reply.DecodeJSONWithLimit(c, &input, reply.MaxSQLJSONBytes); err != nil {
 		return err
 	}
 	analysis, err := r.tickets.ReviewSQL(c.Request().Context(), c.Param("serverId"), input)
@@ -68,7 +68,7 @@ func (r ticketRoutes) listTickets(c *echo.Context, _ biz.Session) error {
 
 func (r ticketRoutes) createTicket(c *echo.Context, session biz.Session) error {
 	var input biz.CreateTicketRequest
-	if err := reply.DecodeJSON(c, &input); err != nil {
+	if err := reply.DecodeJSONWithLimit(c, &input, reply.MaxSQLJSONBytes); err != nil {
 		return err
 	}
 	idempKey := c.Request().Header.Get("Idempotency-Key")
@@ -100,7 +100,7 @@ func (r ticketRoutes) getTicket(c *echo.Context, _ biz.Session) error {
 
 func (r ticketRoutes) updateDraft(c *echo.Context, _ biz.Session) error {
 	var input biz.UpdateDraftTicketRequest
-	if err := reply.DecodeJSON(c, &input); err != nil {
+	if err := reply.DecodeJSONWithLimit(c, &input, reply.MaxSQLJSONBytes); err != nil {
 		return err
 	}
 	updated, err := r.tickets.UpdateDraft(c.Request().Context(), c.Param("serverId"), c.Param("ticketId"), input)

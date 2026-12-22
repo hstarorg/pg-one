@@ -95,16 +95,36 @@ export function cancelRunningQuery(serverId: string, databaseId: string, queryId
   );
 }
 
+export interface QueryHistoryPage {
+  items: QueryHistoryItem[];
+  hasMore: boolean;
+  nextCursor?: string;
+}
+
+export async function listServerQueryHistoryPage(
+  serverId: string,
+  options?: { databaseId?: string; cursor?: string; limit?: number },
+  signal?: AbortSignal,
+): Promise<QueryHistoryPage> {
+  const params = new URLSearchParams();
+  if (options?.databaseId) params.set("databaseId", options.databaseId);
+  if (options?.cursor) params.set("cursor", options.cursor);
+  if (options?.limit) params.set("limit", String(options.limit));
+  const qs = params.toString();
+  const path = `/servers/${encodeURIComponent(serverId)}/query-history${qs ? `?${qs}` : ""}`;
+  const res = await request<{ items: QueryHistoryItem[]; hasMore?: boolean; nextCursor?: string }>(path, { signal });
+  return {
+    items: res.items ?? [],
+    hasMore: Boolean(res.hasMore),
+    nextCursor: res.nextCursor,
+  };
+}
+
 export async function listServerQueryHistory(
   serverId: string,
   options?: { databaseId?: string; limit?: number },
   signal?: AbortSignal,
 ) {
-  const params = new URLSearchParams();
-  if (options?.databaseId) params.set("databaseId", options.databaseId);
-  if (options?.limit) params.set("limit", String(options.limit));
-  const qs = params.toString();
-  const path = `/servers/${encodeURIComponent(serverId)}/query-history${qs ? `?${qs}` : ""}`;
-  const res = await request<{ items: QueryHistoryItem[] }>(path, { signal });
-  return res.items ?? [];
+  const page = await listServerQueryHistoryPage(serverId, options, signal);
+  return page.items;
 }

@@ -192,6 +192,12 @@ type RecordRestoreDrillRequest struct {
 	Notes      string `json:"notes"`
 }
 
+type BackupRunPageDTO struct {
+	Runs       []BackupRunDTO `json:"runs"`
+	HasMore    bool           `json:"hasMore"`
+	NextCursor string         `json:"nextCursor,omitempty"`
+}
+
 type BackupOverviewDTO struct {
 	ServerID             string                `json:"serverId"`
 	ServerName           string                `json:"serverName"`
@@ -203,6 +209,8 @@ type BackupOverviewDTO struct {
 	Schedules            []BackupScheduleDTO   `json:"schedules"`
 	Sets                 []BackupSetDTO        `json:"sets"`
 	Runs                 []BackupRunDTO        `json:"runs"`
+	RunsHasMore          bool                  `json:"runsHasMore,omitempty"`
+	RunsNextCursor       string                `json:"runsNextCursor,omitempty"`
 	HasFullBackup        bool                  `json:"hasFullBackup"`
 	AwaitingReconcile    bool                  `json:"awaitingReconcile"`
 	ArchiveConfigSnippet string                `json:"archiveConfigSnippet"`
@@ -279,10 +287,13 @@ type Backups struct {
 	servers      *data.ServerStore
 	publicOrigin string
 
-	mu          sync.Mutex
-	serverWakes map[string]chan struct{}
-	schedWake   chan struct{}
-	nowFn       func() time.Time
+	mu           sync.Mutex
+	serverWakes  map[string]chan struct{}
+	schedWake    chan struct{}
+	shutdownCh   chan struct{}
+	shutdownOnce sync.Once
+	wg           sync.WaitGroup
+	nowFn        func() time.Time
 }
 
 func NewBackups(store *data.BackupStore, servers *data.ServerStore, publicOrigin string) *Backups {
@@ -292,8 +303,21 @@ func NewBackups(store *data.BackupStore, servers *data.ServerStore, publicOrigin
 		publicOrigin: strings.TrimRight(strings.TrimSpace(publicOrigin), "/"),
 		serverWakes:  make(map[string]chan struct{}),
 		schedWake:    make(chan struct{}, 1),
+		shutdownCh:   make(chan struct{}),
 		nowFn:        func() time.Time { return time.Now().UTC() },
 	}
+}
+
+// Shutdown wakes all active agent long-poll requests immediately so HTTP connections drain cleanly.
+func (b *Backups) Shutdown() {
+	b.shutdownOnce.Do(func() {
+		close(b.shutdownCh)
+	})
+}
+
+// Wait blocks until the background backup scheduler goroutine exits.
+func (b *Backups) Wait() {
+	b.wg.Wait()
 }
 
 func (b *Backups) now() time.Time {
@@ -361,12 +385,12 @@ func (b *Backups) GetOverview(ctx context.Context, serverID string) (BackupOverv
 
 	// Query runs BEFORE repository/sets so that once a client sees a run in terminal state,
 	// the returned repository status and backup sets are guaranteed to include that run's committed effects.
-	runRecs, err := b.store.ListRuns(ctx, srv.ID, 30)
+	runPage, err := b.store.ListRunsPage(ctx, srv.ID, "", 30)
 	if err != nil {
 		return BackupOverviewDTO{}, err
 	}
-	runDTOs := make([]BackupRunDTO, 0, len(runRecs))
-	for _, r := range runRecs {
+	runDTOs := make([]BackupRunDTO, 0, len(runPage.Runs))
+	for _, r := range runPage.Runs {
 		runDTOs = append(runDTOs, toBackupRunDTO(r))
 	}
 
@@ -437,16 +461,155 @@ func (b *Backups) GetOverview(ctx context.Context, serverID string) (BackupOverv
 		ServerID:             srv.ID,
 		ServerName:           srv.Name,
 		SystemIdentifier:     srv.SystemIdentifier,
+		PGVersion:            srv.PGVersion,
 		Agent:                agentDTO,
 		Repository:           repoDTO,
 		RetiredRepositories:  retiredDTOs,
 		Schedules:            schedDTOs,
 		Sets:                 setDTOs,
 		Runs:                 runDTOs,
+		RunsHasMore:          runPage.HasMore,
+		RunsNextCursor:       runPage.NextCursor,
 		HasFullBackup:        hasFull,
 		AwaitingReconcile:    awaitRecon,
 		ArchiveConfigSnippet: buildArchiveSnippet(stanzaHint),
 	}, nil
+}
+
+func (b *Backups) GetAgentStatus(ctx context.Context, serverID string) (BackupAgentStatusDTO, error) {
+	srv, found, err := b.servers.GetAny(ctx, strings.TrimSpace(serverID))
+	if err != nil {
+		return BackupAgentStatusDTO{}, err
+	}
+	if !found {
+		return BackupAgentStatusDTO{}, ErrServerNotFound
+	}
+	agentRec, hasAgent, err := b.store.GetAgentByServer(ctx, srv.ID)
+	if err != nil {
+		return BackupAgentStatusDTO{}, err
+	}
+	return toAgentStatusDTO(agentRec, hasAgent, srv.SystemIdentifier, b.now()), nil
+}
+
+func (b *Backups) GetRepositories(ctx context.Context, serverID string) (*BackupRepositoryDTO, []BackupRepositoryDTO, error) {
+	srv, found, err := b.servers.GetAny(ctx, strings.TrimSpace(serverID))
+	if err != nil {
+		return nil, nil, err
+	}
+	if !found {
+		return nil, nil, ErrServerNotFound
+	}
+	agentRec, hasAgent, err := b.store.GetAgentByServer(ctx, srv.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	online := toAgentStatusDTO(agentRec, hasAgent, srv.SystemIdentifier, b.now()).Online
+
+	var repoDTO *BackupRepositoryDTO
+	if repoRec, hasRepo, rErr := b.store.GetActiveRepository(ctx, srv.ID); rErr != nil {
+		return nil, nil, rErr
+	} else if hasRepo {
+		dto := toRepositoryDTO(repoRec, online)
+		repoDTO = &dto
+	}
+	retiredRecs, err := b.store.ListRetiredRepositories(ctx, srv.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	retiredDTOs := make([]BackupRepositoryDTO, 0, len(retiredRecs))
+	for _, r := range retiredRecs {
+		retiredDTOs = append(retiredDTOs, toRepositoryDTO(r, online))
+	}
+	return repoDTO, retiredDTOs, nil
+}
+
+func (b *Backups) GetSchedules(ctx context.Context, serverID string) ([]BackupScheduleDTO, error) {
+	srv, found, err := b.servers.GetAny(ctx, strings.TrimSpace(serverID))
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, ErrServerNotFound
+	}
+	repoRec, hasRepo, err := b.store.GetActiveRepository(ctx, srv.ID)
+	if err != nil {
+		return nil, err
+	}
+	if !hasRepo {
+		return []BackupScheduleDTO{}, nil
+	}
+	schedRecs, err := b.store.ListSchedules(ctx, srv.ID, repoRec.ID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]BackupScheduleDTO, 0, len(schedRecs))
+	for _, s := range schedRecs {
+		out = append(out, toScheduleDTO(s))
+	}
+	return out, nil
+}
+
+func (b *Backups) ListRuns(ctx context.Context, serverID string) ([]BackupRunDTO, error) {
+	page, err := b.ListRunsPage(ctx, serverID, "", 30)
+	if err != nil {
+		return nil, err
+	}
+	return page.Runs, nil
+}
+
+func (b *Backups) ListRunsPage(ctx context.Context, serverID, cursor string, limit int) (BackupRunPageDTO, error) {
+	srv, found, err := b.servers.GetAny(ctx, strings.TrimSpace(serverID))
+	if err != nil {
+		return BackupRunPageDTO{}, err
+	}
+	if !found {
+		return BackupRunPageDTO{}, ErrServerNotFound
+	}
+	page, err := b.store.ListRunsPage(ctx, srv.ID, strings.TrimSpace(cursor), limit)
+	if err != nil {
+		return BackupRunPageDTO{}, err
+	}
+	out := make([]BackupRunDTO, 0, len(page.Runs))
+	for _, r := range page.Runs {
+		out = append(out, toBackupRunDTO(r))
+	}
+	return BackupRunPageDTO{
+		Runs:       out,
+		HasMore:    page.HasMore,
+		NextCursor: page.NextCursor,
+	}, nil
+}
+
+func (b *Backups) ListSets(ctx context.Context, serverID string) ([]BackupSetDTO, error) {
+	srv, found, err := b.servers.GetAny(ctx, strings.TrimSpace(serverID))
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, ErrServerNotFound
+	}
+	repoCfgByID := make(map[string]pgbackrest.RepositoryConfig)
+	if repoRec, hasRepo, rErr := b.store.GetActiveRepository(ctx, srv.ID); rErr == nil && hasRepo {
+		var cfg pgbackrest.RepositoryConfig
+		_ = json.Unmarshal([]byte(repoRec.ConfigJSON), &cfg)
+		repoCfgByID[repoRec.ID] = cfg
+	}
+	if retiredRecs, rErr := b.store.ListRetiredRepositories(ctx, srv.ID); rErr == nil {
+		for _, r := range retiredRecs {
+			var cfg pgbackrest.RepositoryConfig
+			_ = json.Unmarshal([]byte(r.ConfigJSON), &cfg)
+			repoCfgByID[r.ID] = cfg
+		}
+	}
+	setRecs, err := b.store.ListSets(ctx, srv.ID, "")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]BackupSetDTO, 0, len(setRecs))
+	for _, s := range setRecs {
+		out = append(out, toBackupSetDTO(s, repoCfgByID[s.RepositoryID]))
+	}
+	return out, nil
 }
 
 func (b *Backups) IssueOrRotateAgentToken(ctx context.Context, actor, serverID string) (IssueAgentTokenResponse, error) {
@@ -1058,6 +1221,11 @@ func (b *Backups) AgentClaimJob(
 	}
 
 	// 1. Immediate claim attempt before parking in long-poll wait.
+	select {
+	case <-b.shutdownCh:
+		return nil, nil
+	default:
+	}
 	if claimed, ok, cErr := b.tryClaimForAgent(ctx, agentRec.ServerID, owner); cErr != nil {
 		return nil, cErr
 	} else if ok {
@@ -1081,6 +1249,8 @@ func (b *Backups) AgentClaimJob(
 		}
 
 		select {
+		case <-b.shutdownCh:
+			return nil, nil
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-deadline.C:
@@ -1098,8 +1268,19 @@ func (b *Backups) AgentClaimJob(
 func (b *Backups) tryClaimForAgent(ctx context.Context, serverID, owner string) (*AgentClaimedJobDTO, bool, error) {
 	now := b.now()
 	runRec, ok, err := b.store.ClaimNextBackupJobForServer(ctx, serverID, owner, agentLeaseTTL, now)
-	if err != nil || !ok {
+	if err != nil {
 		return nil, false, err
+	}
+	if !ok {
+		if enqueued := b.maybeEnqueueReconnectSyncInfo(ctx, serverID, now); enqueued {
+			runRec, ok, err = b.store.ClaimNextBackupJobForServer(ctx, serverID, owner, agentLeaseTTL, now)
+			if err != nil {
+				return nil, false, err
+			}
+		}
+	}
+	if !ok {
+		return nil, false, nil
 	}
 
 	var payload BackupJobPayload
@@ -1123,6 +1304,48 @@ func (b *Backups) tryClaimForAgent(ctx context.Context, serverID, owner string) 
 		SystemIdentifier: targetSnap.SystemIdentifier,
 		Repository:       payload.Repository,
 	}, true, nil
+}
+
+func (b *Backups) maybeEnqueueReconnectSyncInfo(ctx context.Context, serverID string, now time.Time) bool {
+	awaitRecon, err := b.store.HasNeedsReconciliationBackup(ctx, serverID)
+	if err != nil || !awaitRecon {
+		return false
+	}
+	srv, found, err := b.servers.GetActive(ctx, serverID)
+	if err != nil || !found {
+		return false
+	}
+	repo, hasRepo, err := b.store.GetActiveRepository(ctx, serverID)
+	if err != nil || !hasRepo {
+		return false
+	}
+	var repoCfg pgbackrest.RepositoryConfig
+	if err := json.Unmarshal([]byte(repo.ConfigJSON), &repoCfg); err != nil {
+		return false
+	}
+	payloadBytes, _ := json.Marshal(BackupJobPayload{
+		Action:     "sync_info",
+		Repository: repoCfg,
+	})
+	snapBytes, _ := json.Marshal(BackupTargetSnapshot{
+		ServerID:         srv.ID,
+		ServerName:       srv.Name,
+		TargetRevision:   int64(srv.TargetRevision),
+		SystemIdentifier: srv.SystemIdentifier,
+		RepositoryID:     repo.ID,
+		Stanza:           repo.Stanza,
+	})
+	enqueued, err := b.store.EnsureAutoSyncInfoForReconciliation(
+		ctx,
+		srv.ID,
+		repo.ID,
+		repo.Stanza,
+		repo.ConfigJSON,
+		string(payloadBytes),
+		string(snapBytes),
+		now,
+	)
+	return err == nil && enqueued
 }
 
 func (b *Backups) AgentHeartbeatJob(
@@ -1261,12 +1484,17 @@ func (b *Backups) StartScheduler(ctx context.Context) error {
 		return err
 	}
 
+	b.wg.Add(1)
 	go func() {
+		defer b.wg.Done()
 		ticker := time.NewTicker(schedulerTick)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
+				b.Shutdown()
+				return
+			case <-b.shutdownCh:
 				return
 			case <-ticker.C:
 				b.RunSchedulerStep(ctx)
@@ -1317,13 +1545,25 @@ func (b *Backups) recoverMissedWindowsOnStartup(ctx context.Context) error {
 }
 
 func (b *Backups) RunSchedulerStep(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	now := b.now()
 	if _, err := b.store.ExpireStaleBackupLeases(ctx, now); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		slog.Warn("expire stale backup leases failed", "error", err)
+	}
+	if ctx.Err() != nil {
+		return
 	}
 
 	dueSlots, err := b.store.ListDueSchedules(ctx, now)
 	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		slog.Warn("list due backup schedules failed", "error", err)
 		return
 	}

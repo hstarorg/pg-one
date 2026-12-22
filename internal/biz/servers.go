@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -105,16 +108,27 @@ type AuditEvent struct {
 	CreatedAt string `json:"createdAt"`
 }
 
+type AuditEventPage struct {
+	Events     []AuditEvent `json:"events"`
+	HasMore    bool         `json:"hasMore"`
+	NextCursor string       `json:"nextCursor,omitempty"`
+}
+
 type ActiveJobCounter interface {
 	CountActiveJobsByServer(ctx context.Context, serverID string) (int, error)
 }
 
+type PoolEvictor interface {
+	EvictServer(serverID string)
+}
+
 type Servers struct {
-	store      *data.ServerStore
-	audit      *data.AuditStore
-	jobCounter ActiveJobCounter
-	prober     PostgresProber
-	box        *secretbox.Box
+	store       *data.ServerStore
+	audit       *data.AuditStore
+	jobCounter  ActiveJobCounter
+	poolEvictor PoolEvictor
+	prober      PostgresProber
+	box         *secretbox.Box
 }
 
 func NewServers(store *data.ServerStore, audit *data.AuditStore, prober PostgresProber, box *secretbox.Box) *Servers {
@@ -128,6 +142,10 @@ func NewServers(store *data.ServerStore, audit *data.AuditStore, prober Postgres
 
 func (s *Servers) SetActiveJobCounter(counter ActiveJobCounter) {
 	s.jobCounter = counter
+}
+
+func (s *Servers) SetPoolEvictor(evictor PoolEvictor) {
+	s.poolEvictor = evictor
 }
 
 func (s *Servers) List(ctx context.Context) ([]Server, error) {
@@ -584,6 +602,9 @@ func (s *Servers) Update(ctx context.Context, actor, serverID string, req Update
 	if !updated {
 		return Server{}, ErrServerNotFound
 	}
+	if s.poolEvictor != nil {
+		s.poolEvictor.EvictServer(rec.ID)
+	}
 
 	var changes []string
 	if rec.Name != prevName {
@@ -641,6 +662,9 @@ func (s *Servers) Retire(ctx context.Context, actor, serverID string) error {
 	if !retired {
 		return ErrServerNotFound
 	}
+	if s.poolEvictor != nil {
+		s.poolEvictor.EvictServer(rec.ID)
+	}
 	s.recordAudit(ctx, rec, actor, "server.retired", "succeeded", fmt.Sprintf(
 		"Retired PostgreSQL server connection %q (%s:%d/%s)",
 		rec.Name, rec.Host, rec.Port, rec.MaintenanceDatabase,
@@ -649,22 +673,34 @@ func (s *Servers) Retire(ctx context.Context, actor, serverID string) error {
 }
 
 func (s *Servers) ListAuditEvents(ctx context.Context, serverID string, limit int) ([]AuditEvent, error) {
+	page, err := s.ListAuditEventsPage(ctx, serverID, data.AuditEventFilter{Limit: limit})
+	if err != nil {
+		return nil, err
+	}
+	return page.Events, nil
+}
+
+func (s *Servers) ListAuditEventsPage(
+	ctx context.Context,
+	serverID string,
+	filter data.AuditEventFilter,
+) (AuditEventPage, error) {
 	rec, found, err := s.store.GetAny(ctx, strings.TrimSpace(serverID))
 	if err != nil {
-		return nil, err
+		return AuditEventPage{}, err
 	}
 	if !found {
-		return nil, ErrServerNotFound
+		return AuditEventPage{}, ErrServerNotFound
 	}
 	if s.audit == nil {
-		return []AuditEvent{}, nil
+		return AuditEventPage{Events: []AuditEvent{}}, nil
 	}
-	items, err := s.audit.ListByServer(ctx, rec.ID, limit)
+	page, err := s.audit.ListByServerPage(ctx, rec.ID, filter)
 	if err != nil {
-		return nil, err
+		return AuditEventPage{}, err
 	}
-	out := make([]AuditEvent, 0, len(items))
-	for _, item := range items {
+	out := make([]AuditEvent, 0, len(page.Events))
+	for _, item := range page.Events {
 		out = append(out, AuditEvent{
 			ID:        item.ID,
 			ActorType: item.ActorType,
@@ -676,7 +712,11 @@ func (s *Servers) ListAuditEvents(ctx context.Context, serverID string, limit in
 			CreatedAt: item.CreatedAt.Format(time.RFC3339),
 		})
 	}
-	return out, nil
+	return AuditEventPage{
+		Events:     out,
+		HasMore:    page.HasMore,
+		NextCursor: page.NextCursor,
+	}, nil
 }
 
 func (s *Servers) recordAudit(ctx context.Context, rec data.ServerRecord, actor, action, outcome, detail string) {
@@ -729,6 +769,14 @@ func validateConnectionInput(
 	if host == "" || len(host) > 255 || strings.ContainsAny(host, " \t\r\n/@") {
 		return postgres.ProbeInput{}, &FieldError{Field: "host", Message: "Enter a valid PostgreSQL host or IP address."}
 	}
+	if parsedIP := net.ParseIP(strings.Trim(host, "[]")); parsedIP != nil {
+		if postgres.IsBlockedTargetIP(parsedIP) {
+			return postgres.ProbeInput{}, &FieldError{
+				Field:   "host",
+				Message: "Link-local, multicast, and unspecified IP addresses are not permitted.",
+			}
+		}
+	}
 	if port < 1 || port > 65535 {
 		return postgres.ProbeInput{}, &FieldError{Field: "port", Message: "Enter a valid TCP port between 1 and 65535."}
 	}
@@ -747,8 +795,12 @@ func validateConnectionInput(
 	caRef := strings.TrimSpace(rawCA)
 	if tlsMode != "verify-ca" && tlsMode != "verify-full" {
 		caRef = ""
-	} else if len(caRef) > 512 {
-		return postgres.ProbeInput{}, &FieldError{Field: "caCertRef", Message: "CA certificate path must be at most 512 bytes."}
+	} else if caRef != "" {
+		validatedCA, caErr := validateCACertRefPath(caRef)
+		if caErr != nil {
+			return postgres.ProbeInput{}, caErr
+		}
+		caRef = validatedCA
 	}
 
 	adminUser := strings.TrimSpace(rawAdminUser)
@@ -790,6 +842,58 @@ func validateConnectionInput(
 		QueryUsername:          queryUser,
 		QueryPassword:          queryPass,
 	}, nil
+}
+
+func validateCACertRefPath(rawCA string) (string, error) {
+	if len(rawCA) > 512 {
+		return "", &FieldError{Field: "caCertRef", Message: "CA certificate path must be at most 512 bytes."}
+	}
+	for _, r := range rawCA {
+		if r < 0x20 || r == 0x7f {
+			return "", &FieldError{Field: "caCertRef", Message: "CA certificate path contains invalid control characters."}
+		}
+	}
+	for _, seg := range strings.FieldsFunc(filepath.ToSlash(rawCA), func(r rune) bool { return r == '/' }) {
+		if seg == ".." {
+			return "", &FieldError{Field: "caCertRef", Message: "CA certificate path must not contain '..' traversal segments."}
+		}
+	}
+	cleaned := filepath.Clean(rawCA)
+	slashPath := filepath.ToSlash(cleaned)
+	for _, blockedPrefix := range []string{"/dev/", "/proc/", "/sys/"} {
+		if strings.HasPrefix(slashPath, blockedPrefix) || slashPath == strings.TrimSuffix(blockedPrefix, "/") {
+			return "", &FieldError{Field: "caCertRef", Message: "CA certificate path must point to a regular PEM file."}
+		}
+	}
+	if certsDir := strings.TrimSpace(os.Getenv("PGONE_CERTS_DIR")); certsDir != "" {
+		baseAbs, err := filepath.Abs(certsDir)
+		if err != nil {
+			return "", &FieldError{Field: "caCertRef", Message: "Configured PGONE_CERTS_DIR is invalid."}
+		}
+		if resolvedBase, rErr := filepath.EvalSymlinks(baseAbs); rErr == nil {
+			baseAbs = resolvedBase
+		}
+		targetPath := cleaned
+		if !filepath.IsAbs(targetPath) {
+			targetPath = filepath.Join(baseAbs, targetPath)
+		}
+		targetAbs, err := filepath.Abs(targetPath)
+		if err != nil {
+			return "", &FieldError{Field: "caCertRef", Message: "Invalid CA certificate path."}
+		}
+		if resolvedTarget, rErr := filepath.EvalSymlinks(targetAbs); rErr == nil {
+			targetAbs = resolvedTarget
+		}
+		rel, err := filepath.Rel(baseAbs, targetAbs)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return "", &FieldError{
+				Field:   "caCertRef",
+				Message: "CA certificate path must reside within PGONE_CERTS_DIR.",
+			}
+		}
+		return targetAbs, nil
+	}
+	return cleaned, nil
 }
 
 func toServerDTO(rec data.ServerRecord) Server {

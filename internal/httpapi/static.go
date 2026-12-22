@@ -25,6 +25,8 @@ func staticHandler(assets fs.FS) echo.HandlerFunc {
 			case err == nil && info.Mode().IsRegular():
 				if strings.HasPrefix(name, "assets/") {
 					c.Response().Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				} else {
+					c.Response().Header().Set("Cache-Control", "public, max-age=86400")
 				}
 				files.ServeHTTP(c.Response(), req)
 				return nil

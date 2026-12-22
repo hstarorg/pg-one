@@ -213,6 +213,7 @@ type Tickets struct {
 	mu         sync.Mutex
 	runningCtx map[string]context.CancelFunc // jobID -> cancelFunc
 	jobWaiters map[string]chan struct{}      // jobID -> closed when job reaches terminal state
+	wg         sync.WaitGroup
 }
 
 func NewTickets(
@@ -249,7 +250,16 @@ func (t *Tickets) StartWorker(ctx context.Context) {
 		slog.Warn("marked orphaned running jobs as needs_reconciliation", "count", n)
 	}
 
-	go t.workerLoop(ctx)
+	t.wg.Add(1)
+	go func() {
+		defer t.wg.Done()
+		t.workerLoop(ctx)
+	}()
+}
+
+// Wait blocks until the ticket dispatcher and all in-flight claimed job goroutines exit.
+func (t *Tickets) Wait() {
+	t.wg.Wait()
 }
 
 func (t *Tickets) notifyWorker() {
@@ -259,6 +269,8 @@ func (t *Tickets) notifyWorker() {
 	}
 }
 
+const maxTicketSQLBytes = 256 * 1024
+
 func (t *Tickets) ReviewSQL(ctx context.Context, serverID string, req ReviewTicketSQLRequest) (sqlguard.TicketBatchAnalysis, error) {
 	_, found, err := t.servers.GetActive(ctx, strings.TrimSpace(serverID))
 	if err != nil {
@@ -266,6 +278,12 @@ func (t *Tickets) ReviewSQL(ctx context.Context, serverID string, req ReviewTick
 	}
 	if !found {
 		return sqlguard.TicketBatchAnalysis{}, ErrServerNotFound
+	}
+	if len(strings.TrimSpace(req.SQLText)) > maxTicketSQLBytes {
+		return sqlguard.TicketBatchAnalysis{}, &FieldError{
+			Field:   "sqlText",
+			Message: "Ticket SQL must be at most 256 KiB.",
+		}
 	}
 	kind := normalizeTicketKind(req.Kind)
 	txMode := normalizeTxMode(req.TransactionMode)
@@ -380,6 +398,13 @@ func (t *Tickets) Create(
 	)
 	if err != nil {
 		return TicketDTO{}, false, err
+	}
+
+	if len(strings.TrimSpace(req.RollbackSQL)) > maxTicketSQLBytes {
+		return TicketDTO{}, false, &FieldError{
+			Field:   "rollbackSql",
+			Message: "Rollback SQL must be at most 256 KiB.",
+		}
 	}
 
 	cfgBytes, _ := json.Marshal(cfg)
@@ -520,6 +545,13 @@ func (t *Tickets) UpdateDraft(
 	cfgBytes, _ := json.Marshal(cfg)
 	revBytes, _ := json.Marshal(analysis.Findings)
 
+	if len(strings.TrimSpace(req.RollbackSQL)) > maxTicketSQLBytes {
+		return TicketDTO{}, &FieldError{
+			Field:   "rollbackSql",
+			Message: "Rollback SQL must be at most 256 KiB.",
+		}
+	}
+
 	updated, err := t.store.UpdateDraft(ctx, data.TicketRecord{
 		ID:            strings.TrimSpace(ticketID),
 		ServerID:      srv.ID,
@@ -577,16 +609,15 @@ func (t *Tickets) Execute(
 		if existing.Job == nil {
 			return TicketDTO{}, ErrInvalidJobState
 		}
+		if strings.TrimSpace(idempotencyKey) != "" && existing.Job.OperationKey == strings.TrimSpace(idempotencyKey) {
+			return t.Get(ctx, srv.ID, existing.ID)
+		}
 		if existing.Job.Status == "queued" {
 			_, err := t.store.PromoteQueuedJobNow(ctx, srv.ID, existing.Job.ID, time.Now().UTC())
 			if err != nil {
 				return TicketDTO{}, err
 			}
 			t.notifyWorker()
-			return t.Get(ctx, srv.ID, existing.ID)
-		}
-		// If idempotencyKey matches existing job's operationKey, return idempotently
-		if strings.TrimSpace(idempotencyKey) != "" && existing.Job.OperationKey == strings.TrimSpace(idempotencyKey) {
 			return t.Get(ctx, srv.ID, existing.ID)
 		}
 		return TicketDTO{}, ErrTicketImmutable
@@ -807,7 +838,11 @@ func (t *Tickets) workerLoop(ctx context.Context) {
 			}
 			// Run each claimed server's job in its own goroutine so independent servers don't block each other,
 			// while ClaimNextRunnable guarantees at most 1 running job per server_id!
-			go t.runClaimedJob(ctx, job)
+			t.wg.Add(1)
+			go func(claimedJob data.JobRecord) {
+				defer t.wg.Done()
+				t.runClaimedJob(ctx, claimedJob)
+			}(job)
 		}
 
 		select {
@@ -822,8 +857,27 @@ func (t *Tickets) workerLoop(ctx context.Context) {
 func (t *Tickets) runClaimedJob(appCtx context.Context, job data.JobRecord) {
 	defer t.notifyWorker() // check if another job on this server is waiting right after completion
 
-	execCtx, execCancel := context.WithCancel(appCtx)
+	// Decouple execution context from appCtx for a short grace window so fast in-flight DDL/DML
+	// commits cleanly on rolling SIGTERM rather than immediately aborting as a user cancellation.
+	execCtx, execCancel := context.WithCancel(context.Background())
 	defer execCancel()
+
+	jobDone := make(chan struct{})
+	defer close(jobDone)
+	go func() {
+		select {
+		case <-jobDone:
+			return
+		case <-appCtx.Done():
+			timer := time.NewTimer(5 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-jobDone:
+			case <-timer.C:
+				execCancel()
+			}
+		}
+	}()
 
 	t.mu.Lock()
 	t.runningCtx[job.ID] = execCancel
@@ -1209,11 +1263,16 @@ func (t *Tickets) RunSystemAction(
 	t.notifyWorker()
 
 	// Wait for the serial per-server worker to finish executing this ticket job.
-	poll := time.NewTicker(40 * time.Millisecond)
+	// waitCh wakes immediately on in-process job completion; the 2s ticker is a safety fallback.
+	poll := time.NewTicker(2 * time.Second)
 	defer poll.Stop()
 	for {
 		cur, gErr := t.Get(ctx, srv.ID, created.ID)
 		if gErr != nil {
+			if ctx.Err() != nil {
+				t.cancelQueuedActionOnDisconnect(srv.ID, created.JobID, actor)
+				return TicketDTO{}, ctx.Err()
+			}
 			return TicketDTO{}, gErr
 		}
 		if cur.Status != "queued" && cur.Status != "running" {
@@ -1224,10 +1283,26 @@ func (t *Tickets) RunSystemAction(
 		}
 		select {
 		case <-ctx.Done():
+			t.cancelQueuedActionOnDisconnect(srv.ID, created.JobID, actor)
 			return TicketDTO{}, ctx.Err()
 		case <-waitCh:
 		case <-poll.C:
 		}
+	}
+}
+
+func (t *Tickets) cancelQueuedActionOnDisconnect(serverID, jobID, actor string) {
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if cancelled, _ := t.store.CancelIfQueued(
+		cleanupCtx,
+		serverID,
+		jobID,
+		actor,
+		"Cancelled queued UI action because the caller disconnected or timed out before execution started",
+		time.Now().UTC(),
+	); cancelled {
+		t.notifyJobDone(jobID)
 	}
 }
 
@@ -1418,6 +1493,12 @@ func validateTicketFields(
 		return "", "", "", "", TicketConfig{}, sqlguard.TicketBatchAnalysis{}, &FieldError{
 			Field:   "sqlText",
 			Message: "Enter at least one DDL or DML SQL statement.",
+		}
+	}
+	if len(sqlText) > maxTicketSQLBytes {
+		return "", "", "", "", TicketConfig{}, sqlguard.TicketBatchAnalysis{}, &FieldError{
+			Field:   "sqlText",
+			Message: "Ticket SQL must be at most 256 KiB.",
 		}
 	}
 

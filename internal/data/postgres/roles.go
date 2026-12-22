@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -78,6 +79,7 @@ type RevokeGrantInput struct {
 type RolesManager struct {
 	DialTimeout  time.Duration
 	QueryTimeout time.Duration
+	pools        *PoolManager
 }
 
 func NewRolesManager() *RolesManager {
@@ -87,28 +89,24 @@ func NewRolesManager() *RolesManager {
 	}
 }
 
-func (m *RolesManager) openConn(ctx context.Context, ep Endpoint) (*pgx.Conn, error) {
-	tlsCfg, fallbackCfg, err := buildTLSConfigs(ep.Host, ep.TLSMode, ep.CARef)
-	if err != nil {
-		return nil, err
-	}
-	connCfg, err := makeConnConfig(ep.Host, ep.Port, ep.Database, ep.Username, ep.Password, tlsCfg, fallbackCfg, m.DialTimeout)
-	if err != nil {
-		return nil, err
-	}
-	connCfg.RuntimeParams["application_name"] = "pg-one-roles"
-	return pgx.ConnectConfig(ctx, connCfg)
+func (m *RolesManager) SetPoolManager(pm *PoolManager) {
+	m.pools = pm
+}
+
+func (m *RolesManager) acquireConn(ctx context.Context, ep Endpoint) (*PooledConn, error) {
+	return acquireConn(ctx, m.pools, ep, "pg-one-roles", m.DialTimeout)
 }
 
 func (m *RolesManager) ListRoles(ctx context.Context, ep Endpoint) ([]RoleSummary, error) {
 	qCtx, cancel := context.WithTimeout(ctx, m.QueryTimeout)
 	defer cancel()
 
-	conn, err := m.openConn(qCtx, ep)
+	pconn, err := m.acquireConn(qCtx, ep)
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close(context.Background())
+	defer pconn.Release()
+	conn := pconn.Conn()
 
 	rows, err := conn.Query(qCtx, `
 		SELECT
@@ -161,15 +159,29 @@ func (m *RolesManager) ListRoles(ctx context.Context, ep Endpoint) ([]RoleSummar
 	return out, rows.Err()
 }
 
+func (m *RolesManager) GetRoleSummaryByOID(ctx context.Context, maintEP Endpoint, roleOID int64) (RoleSummary, error) {
+	qCtx, cancel := context.WithTimeout(ctx, m.QueryTimeout)
+	defer cancel()
+
+	pconn, err := m.acquireConn(qCtx, maintEP)
+	if err != nil {
+		return RoleSummary{}, err
+	}
+	defer pconn.Release()
+
+	return loadRoleSummaryByOID(qCtx, pconn.Conn(), roleOID)
+}
+
 func (m *RolesManager) GetRoleByOID(ctx context.Context, maintEP Endpoint, connectableDatabases []string, roleOID int64) (RoleDetail, error) {
 	qCtx, cancel := context.WithTimeout(ctx, m.QueryTimeout)
 	defer cancel()
 
-	conn, err := m.openConn(qCtx, maintEP)
+	pconn, err := m.acquireConn(qCtx, maintEP)
 	if err != nil {
 		return RoleDetail{}, err
 	}
-	defer conn.Close(context.Background())
+	defer pconn.Release()
+	conn := pconn.Conn()
 
 	summary, err := loadRoleSummaryByOID(qCtx, conn, roleOID)
 	if err != nil {
@@ -346,20 +358,44 @@ func (m *RolesManager) collectRoleGrants(
 	dbRows.Close()
 
 	// 2. Per-database SCHEMA, TABLE/VIEW, SEQUENCE, and DEFAULT PRIVILEGES grants (only on databases the role can actually CONNECT to)
+	var targetDBs []string
 	for _, dbName := range connectableDatabases {
-		if !canConnectDB[dbName] {
-			continue
+		if canConnectDB[dbName] {
+			targetDBs = append(targetDBs, dbName)
 		}
-		dbEP := maintEP
-		dbEP.Database = dbName
-		dbConn, connErr := m.openConn(ctx, dbEP)
-		if connErr != nil {
-			continue
+	}
+	if len(targetDBs) > 0 {
+		perDB := make([][]RoleGrantItem, len(targetDBs))
+		sem := make(chan struct{}, 4)
+		var wg sync.WaitGroup
+		for idx, dbName := range targetDBs {
+			wg.Add(1)
+			go func(i int, targetDB string) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+				dbCtx, dbCancel := context.WithTimeout(ctx, m.QueryTimeout)
+				defer dbCancel()
+				dbEP := maintEP
+				dbEP.Database = targetDB
+				dbConn, connErr := m.acquireConn(dbCtx, dbEP)
+				if connErr != nil {
+					return
+				}
+				dbGrants, qErr := queryPerDatabaseGrants(dbCtx, dbConn.Conn(), targetDB, role.OID)
+				dbConn.Release()
+				if qErr == nil {
+					perDB[i] = dbGrants
+				}
+			}(idx, dbName)
 		}
-		dbGrants, qErr := queryPerDatabaseGrants(ctx, dbConn, dbName, role.OID)
-		_ = dbConn.Close(context.Background())
-		if qErr == nil {
-			grants = append(grants, dbGrants...)
+		wg.Wait()
+		for _, slice := range perDB {
+			grants = append(grants, slice...)
 		}
 	}
 
@@ -595,11 +631,12 @@ func (m *RolesManager) PlanGrantTemplate(ctx context.Context, targetDBEP Endpoin
 		return nil, fmt.Errorf("unsupported grant scope %q", input.Scope)
 	}
 
-	conn, err := m.openConn(qCtx, targetDBEP)
+	pconn, err := m.acquireConn(qCtx, targetDBEP)
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close(context.Background())
+	defer pconn.Release()
+	conn := pconn.Conn()
 
 	qDB := QuoteIdentifier(input.DatabaseName)
 	qRole := QuoteIdentifier(roleName)

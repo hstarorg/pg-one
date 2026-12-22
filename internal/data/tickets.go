@@ -478,6 +478,63 @@ func (s *TicketStore) RequestCancelJob(
 	return updated, true, nil
 }
 
+// CancelIfQueued cancels a job strictly if it has not yet been claimed (status = 'queued'),
+// wiping any ephemeral secret ciphertext. If the job is already running or finished, it is left untouched.
+func (s *TicketStore) CancelIfQueued(
+	ctx context.Context,
+	serverID, jobID, actor, detail string,
+	now time.Time,
+) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	job, found, err := getJobByIDTx(ctx, tx, serverID, jobID)
+	if err != nil || !found || job.Status != "queued" {
+		return false, err
+	}
+
+	nowMs := now.UTC().UnixMilli()
+	res, err := tx.ExecContext(ctx, `
+		UPDATE jobs
+		SET status = 'cancelled',
+		    cancel_requested_at = ?,
+		    finished_at = ?,
+		    duration_ms = 0,
+		    ephemeral_secret_ciphertext = NULL
+		WHERE id = ? AND server_id = ? AND status = 'queued'
+	`, nowMs, nowMs, jobID, serverID)
+	if err != nil {
+		return false, err
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return false, nil
+	}
+	if strings.TrimSpace(detail) == "" {
+		detail = fmt.Sprintf("Cancelled queued job %s before execution started", job.ID)
+	}
+	_ = insertAuditTx(ctx, tx, AuditEventRecord{
+		ServerID:       serverID,
+		DatabaseID:     job.DatabaseID,
+		JobID:          job.ID,
+		ActorType:      "admin",
+		ActorName:      actor,
+		Action:         "ticket.cancelled",
+		Outcome:        "succeeded",
+		Target:         serverID,
+		TargetSnapshot: job.TargetSnapshot,
+		Detail:         detail,
+		CreatedAt:      now.UTC(),
+	})
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // ReconcileJob records the administrator's manual verification note on a job in needs_reconciliation
 // and transitions its status to 'succeeded' (confirmed committed) or 'failed' (confirmed rolled back / not applied).
 func (s *TicketStore) ReconcileJob(
@@ -521,13 +578,37 @@ func (s *TicketStore) ReconcileJob(
 	if resolvedStatus != "succeeded" {
 		outcome = "failed"
 	}
+	auditAction := "ticket.reconciled"
+	if job.Kind == "backup" {
+		auditAction = "backup.reconciled"
+		// If a repository initialization/verification job expired into needs_reconciliation while the
+		// repository was still in 'verifying', advance the repository status to match the reconciled outcome.
+		var repoID, backupAction string
+		if scanErr := tx.QueryRowContext(ctx, `
+			SELECT repository_id, action FROM backup_runs WHERE job_id = ? AND server_id = ?
+		`, job.ID, serverID).Scan(&repoID, &backupAction); scanErr == nil && backupAction == "verify_and_init" {
+			if resolvedStatus == "succeeded" {
+				_, _ = tx.ExecContext(ctx, `
+					UPDATE backup_repositories
+					SET status = 'active', verified_at = COALESCE(verified_at, ?), last_error = NULL, updated_at = ?
+					WHERE id = ? AND server_id = ? AND status = 'verifying'
+				`, nowMs, nowMs, repoID, serverID)
+			} else {
+				_, _ = tx.ExecContext(ctx, `
+					UPDATE backup_repositories
+					SET status = 'check_failed', last_error = ?, updated_at = ?
+					WHERE id = ? AND server_id = ? AND status = 'verifying'
+				`, note, nowMs, repoID, serverID)
+			}
+		}
+	}
 	if err := insertAuditTx(ctx, tx, AuditEventRecord{
 		ServerID:       serverID,
 		DatabaseID:     job.DatabaseID,
 		JobID:          job.ID,
 		ActorType:      "admin",
 		ActorName:      actor,
-		Action:         "ticket.reconciled",
+		Action:         auditAction,
 		Outcome:        outcome,
 		Target:         serverID,
 		TargetSnapshot: job.TargetSnapshot,

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -86,10 +85,9 @@ func (p *Prober) Probe(ctx context.Context, input ProbeInput) ProbeDiagnostic {
 		Detail:  "Pending pgBackRest repository configuration",
 	}
 
-	// Stage 1: TCP network reachability
-	dialer := &net.Dialer{Timeout: p.DialTimeout}
+	// Stage 1: TCP network reachability (rejecting link-local / multicast / unspecified targets)
 	tcpStart := time.Now()
-	tcpConn, err := dialer.DialContext(ctx, "tcp", address)
+	tcpConn, err := safeDialTCP(ctx, address, p.DialTimeout)
 	latencyMs := max(1, time.Since(tcpStart).Milliseconds())
 	if err != nil {
 		return ProbeDiagnostic{
@@ -415,6 +413,13 @@ func makeConnConfig(
 	cfg.User = user
 	cfg.Password = password
 	cfg.ConnectTimeout = dialTimeout
+	cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if strings.HasPrefix(network, "tcp") {
+			return safeDialTCP(ctx, addr, dialTimeout)
+		}
+		d := &net.Dialer{Timeout: dialTimeout}
+		return d.DialContext(ctx, network, addr)
+	}
 	cfg.TLSConfig = tlsCfg
 	cfg.Fallbacks = nil
 	if fallbackTLS != nil {
@@ -447,7 +452,7 @@ func buildTLSConfigs(host, tlsMode, caRef string) (*tls.Config, *tls.Config, err
 	case "verify-ca", "verify-full":
 		var roots *x509.CertPool
 		if strings.TrimSpace(caRef) != "" {
-			pemBytes, err := os.ReadFile(strings.TrimSpace(caRef))
+			pemBytes, err := readBoundedRegularFile(strings.TrimSpace(caRef), maxCACertFileBytes)
 			if err != nil {
 				return nil, nil, fmt.Errorf("read CA certificate %q: %v", caRef, sanitizeError(err))
 			}
@@ -463,46 +468,50 @@ func buildTLSConfigs(host, tlsMode, caRef string) (*tls.Config, *tls.Config, err
 				roots = sysPool
 			}
 		}
-
-		if tlsMode == "verify-full" {
-			return &tls.Config{
-				RootCAs:    roots,
-				ServerName: cleanHost,
-				MinVersion: tls.VersionTLS12,
-			}, nil, nil
-		}
-
-		// verify-ca: verify chain against RootCAs without hostname matching
-		return &tls.Config{
-			InsecureSkipVerify: true,
-			RootCAs:            roots,
-			MinVersion:         tls.VersionTLS12,
-			VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-				if len(rawCerts) == 0 {
-					return errors.New("x509: server presented no TLS certificates")
-				}
-				certs := make([]*x509.Certificate, len(rawCerts))
-				for i, asn1Data := range rawCerts {
-					cert, err := x509.ParseCertificate(asn1Data)
-					if err != nil {
-						return fmt.Errorf("x509: failed to parse server certificate: %w", err)
-					}
-					certs[i] = cert
-				}
-				intermediates := x509.NewCertPool()
-				for _, cert := range certs[1:] {
-					intermediates.AddCert(cert)
-				}
-				_, err := certs[0].Verify(x509.VerifyOptions{
-					Roots:         roots,
-					Intermediates: intermediates,
-				})
-				return err
-			},
-		}, nil, nil
+		return buildTLSConfigsWithRoots(cleanHost, tlsMode, roots)
 	default:
 		return nil, nil, fmt.Errorf("unsupported TLS mode %q", tlsMode)
 	}
+}
+
+func buildTLSConfigsWithRoots(host, tlsMode string, roots *x509.CertPool) (*tls.Config, *tls.Config, error) {
+	cleanHost := strings.Trim(host, "[]")
+	if tlsMode == "verify-full" {
+		return &tls.Config{
+			RootCAs:    roots,
+			ServerName: cleanHost,
+			MinVersion: tls.VersionTLS12,
+		}, nil, nil
+	}
+
+	// verify-ca: verify chain against RootCAs without hostname matching
+	return &tls.Config{
+		InsecureSkipVerify: true,
+		RootCAs:            roots,
+		MinVersion:         tls.VersionTLS12,
+		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+			if len(rawCerts) == 0 {
+				return errors.New("x509: server presented no TLS certificates")
+			}
+			certs := make([]*x509.Certificate, len(rawCerts))
+			for i, asn1Data := range rawCerts {
+				cert, err := x509.ParseCertificate(asn1Data)
+				if err != nil {
+					return fmt.Errorf("x509: failed to parse server certificate: %w", err)
+				}
+				certs[i] = cert
+			}
+			intermediates := x509.NewCertPool()
+			for _, cert := range certs[1:] {
+				intermediates.AddCert(cert)
+			}
+			_, err := certs[0].Verify(x509.VerifyOptions{
+				Roots:         roots,
+				Intermediates: intermediates,
+			})
+			return err
+		},
+	}, nil, nil
 }
 
 func describeTLSStage(tlsMode, caRef string, negotiated bool, version uint16) StageStatus {
@@ -611,4 +620,57 @@ func sanitizeError(err error) string {
 		return msg[:idx] + "password=[REDACTED]"
 	}
 	return msg
+}
+
+// IsBlockedTargetIP rejects link-local (e.g. 169.254.0.0/16 cloud metadata, fe80::/10),
+// multicast, and unspecified (0.0.0.0, ::) addresses while permitting loopback, RFC1918 LAN,
+// and public PostgreSQL hosts for self-hosted deployments.
+func IsBlockedTargetIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	return ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()
+}
+
+func safeDialTCP(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	cleanHost := strings.Trim(host, "[]")
+	dialer := &net.Dialer{Timeout: timeout}
+
+	if ip := net.ParseIP(cleanHost); ip != nil {
+		if IsBlockedTargetIP(ip) {
+			return nil, fmt.Errorf("target IP %s is not permitted (link-local, multicast, or unspecified)", ip.String())
+		}
+		return dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), port))
+	}
+
+	resolveCtx, cancel := context.WithTimeout(ctx, timeout)
+	ips, err := net.DefaultResolver.LookupIPAddr(resolveCtx, cleanHost)
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no IP addresses resolved for %s", cleanHost)
+	}
+	var allowed []net.IP
+	for _, item := range ips {
+		if IsBlockedTargetIP(item.IP) {
+			return nil, fmt.Errorf("host %s resolved to blocked address %s", cleanHost, item.IP.String())
+		}
+		allowed = append(allowed, item.IP)
+	}
+
+	var lastErr error
+	for _, ip := range allowed {
+		conn, dErr := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), port))
+		if dErr == nil {
+			return conn, nil
+		}
+		lastErr = dErr
+	}
+	return nil, lastErr
 }

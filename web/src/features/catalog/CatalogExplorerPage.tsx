@@ -1,6 +1,9 @@
 import {
+  memo,
+  useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type CSSProperties,
   type FormEvent,
@@ -17,6 +20,7 @@ import { Input } from "@/shared/ui/input";
 import { Label } from "@/shared/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/shared/ui/tabs";
+import { useVirtualRows } from "@/shared/ui/useVirtualRows";
 import { serverPath, type ManagedServer } from "../servers/api";
 import { useWorkspaceDrafts } from "../workspace/draftContext";
 import {
@@ -27,10 +31,12 @@ import {
   listDatabaseSchemas,
   listServerDatabases,
   previewRelationRows,
+  type CatalogColumn,
   type CatalogDatabase,
   type CatalogRelationDetail,
   type CatalogRelationSummary,
   type CatalogSchema,
+  type PreviewFilterOperator,
 } from "./api";
 
 export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
@@ -46,19 +52,22 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
   const [showTemplates, setShowTemplates] = useState(false);
   const [showSystemSchemas, setShowSystemSchemas] = useState(false);
   const [treeWidth, setTreeWidth] = useState(296);
+  const splitLayoutRef = useRef<HTMLDivElement | null>(null);
 
   function startTreeResize(event: ReactMouseEvent) {
     event.preventDefault();
     const startX = event.clientX;
     const startWidth = treeWidth;
+    let latestWidth = startWidth;
 
     function onMove(moveEvent: MouseEvent) {
-      const next = Math.min(520, Math.max(230, startWidth + (moveEvent.clientX - startX)));
-      setTreeWidth(next);
+      latestWidth = Math.min(520, Math.max(230, startWidth + (moveEvent.clientX - startX)));
+      splitLayoutRef.current?.style.setProperty("--tree-w", `${latestWidth}px`);
     }
     function onUp() {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      setTreeWidth(latestWidth);
     }
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
@@ -180,25 +189,39 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
   const activeTab = searchParams.get("tab") === "data" ? "data" : "structure";
   const [copiedNotice, setCopiedNotice] = useState("");
   const [filterCol, setFilterCol] = useState<string>("__all__");
-  const [filterOp, setFilterOp] = useState<"contains" | "eq" | "is_null" | "not_null">("contains");
+  const [filterOp, setFilterOp] = useState<PreviewFilterOperator>("contains");
   const [filterVal, setFilterVal] = useState("");
+  const [debouncedFilterVal, setDebouncedFilterVal] = useState("");
   const [sortCol, setSortCol] = useState<string>("__pk__");
   const [sortDir, setSortDir] = useState<"ASC" | "DESC">("ASC");
   const [pageSize, setPageSize] = useState<"50" | "100" | "200">("50");
   const [pageIndex, setPageIndex] = useState(0);
   const [expandedCell, setExpandedCell] = useState<{ title: string; content: string } | null>(null);
+  const handleExpandPreviewCell = useCallback((title: string, content: string) => {
+    setExpandedCell({ title, content });
+  }, []);
+
+  useEffect(() => {
+    if (!filterVal) {
+      setDebouncedFilterVal("");
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedFilterVal(filterVal), 250);
+    return () => window.clearTimeout(timer);
+  }, [filterVal]);
 
   // Reset column filter/sort/page when switching relation
   useEffect(() => {
     setFilterCol("__all__");
     setFilterVal("");
+    setDebouncedFilterVal("");
     setSortCol("__pk__");
     setPageIndex(0);
   }, [relationOid, databaseId]);
 
   useEffect(() => {
     setPageIndex(0);
-  }, [filterCol, filterOp, filterVal, sortCol, sortDir, pageSize]);
+  }, [filterCol, filterOp, debouncedFilterVal, sortCol, sortDir, pageSize]);
 
   // 4. Live Parameterized READ ONLY Data Preview
   const numericLimit = Number(pageSize) || 50;
@@ -211,7 +234,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
       "relation",
       relationOid,
       "preview",
-      { filterCol, filterOp, filterVal, sortCol, sortDir, limit: numericLimit, offset: pageIndex * numericLimit },
+      { filterCol, filterOp, filterVal: debouncedFilterVal, sortCol, sortDir, limit: numericLimit, offset: pageIndex * numericLimit },
     ] as const,
     queryFn: ({ signal }) =>
       previewRelationRows(
@@ -221,7 +244,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
         {
           filterColumn: filterCol,
           filterOperator: filterOp,
-          filterValue: filterVal,
+          filterValue: debouncedFilterVal,
           sortColumn: sortCol,
           sortDirection: sortDir,
           limit: numericLimit,
@@ -344,10 +367,11 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
         whereClause = `\n WHERE ${colIdent} IS NOT NULL`;
       } else if (filterVal.trim()) {
         const escaped = filterVal.trim().replace(/'/g, "''");
-        whereClause =
-          filterOp === "eq"
-            ? `\n WHERE ${colIdent}::text = '${escaped}'`
-            : `\n WHERE ${colIdent}::text ILIKE '%${escaped}%'`;
+        const opMap: Record<string, string> = { eq: "=", neq: "<>", gt: ">", gte: ">=", lt: "<", lte: "<=" };
+        const sqlOp = opMap[filterOp];
+        whereClause = sqlOp
+          ? `\n WHERE ${colIdent} ${sqlOp} '${escaped}'`
+          : `\n WHERE ${colIdent}::text ILIKE '%${escaped}%'`;
       }
     }
 
@@ -365,7 +389,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
   }
 
   function handleCopyQualified(rel: CatalogRelationDetail) {
-    const qualified = `"${rel.schema}"."${rel.name}"`;
+    const qualified = `\"${rel.schema.replace(/\"/g, '\"\"')}\".\"${rel.name.replace(/\"/g, '\"\"')}\"`;
     void navigator.clipboard?.writeText(qualified);
     setCopiedNotice(`Copied ${qualified}`);
     window.setTimeout(() => setCopiedNotice(""), 1800);
@@ -527,6 +551,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
 
       {/* Main Split Workspace: Left Multi-Level Object Tree (resizable) + Right Context View */}
       <div
+        ref={splitLayoutRef}
         className="grid items-start gap-4 lg:grid-cols-[var(--tree-w)_1fr]"
         style={{ "--tree-w": `${treeWidth}px` } as CSSProperties}
       >
@@ -1028,6 +1053,11 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                             <SelectContent>
                               <SelectItem value="contains">ILIKE %…%</SelectItem>
                               <SelectItem value="eq">= equals</SelectItem>
+                              <SelectItem value="neq">&lt;&gt; not eq</SelectItem>
+                              <SelectItem value="gt">&gt; greater</SelectItem>
+                              <SelectItem value="gte">&gt;= at least</SelectItem>
+                              <SelectItem value="lt">&lt; less</SelectItem>
+                              <SelectItem value="lte">&lt;= at most</SelectItem>
                               <SelectItem value="is_null">IS NULL</SelectItem>
                               <SelectItem value="not_null">IS NOT NULL</SelectItem>
                             </SelectContent>
@@ -1103,60 +1133,12 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                     )}
 
                     {/* Data Grid */}
-                    <div className="overflow-x-auto rounded-md border border-border">
-                      <table className="w-full border-collapse text-left text-xs">
-                        <thead>
-                          <tr className="border-b border-border bg-[#fbfbf9] text-muted-foreground">
-                            {selectedRelation.columns.map((col) => (
-                              <th key={col.name} className="px-3 py-2.5 whitespace-nowrap">
-                                <span className="font-mono font-semibold text-foreground">{col.name}</span>
-                                <span className="ml-1.5 font-mono text-[10px] font-normal text-muted-foreground">
-                                  {col.type}
-                                </span>
-                              </th>
-                            ))}
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-border font-mono">
-                          {previewQuery.isLoading ? (
-                            <tr>
-                              <td
-                                colSpan={Math.max(1, selectedRelation.columns.length)}
-                                className="px-4 py-8 text-center font-sans text-muted-foreground"
-                              >
-                                Running READ ONLY preview query…
-                              </td>
-                            </tr>
-                          ) : previewRows.length === 0 ? (
-                            <tr>
-                              <td
-                                colSpan={Math.max(1, selectedRelation.columns.length)}
-                                className="px-4 py-8 text-center font-sans text-muted-foreground"
-                              >
-                                0 rows matched the current filter criteria.
-                              </td>
-                            </tr>
-                          ) : (
-                            previewRows.map((row, rIdx) => (
-                              <tr key={rIdx} className="hover:bg-accent/30">
-                                {selectedRelation.columns.map((col) => {
-                                  const raw = row[col.name];
-                                  return (
-                                    <td key={col.name} className="max-w-[240px] px-3 py-2 align-top">
-                                      <CellValue
-                                        column={col.name}
-                                        value={raw}
-                                        onExpand={(title, content) => setExpandedCell({ title, content })}
-                                      />
-                                    </td>
-                                  );
-                                })}
-                              </tr>
-                            ))
-                          )}
-                        </tbody>
-                      </table>
-                    </div>
+                    <PreviewDataGrid
+                      columns={selectedRelation.columns}
+                      rows={previewRows}
+                      isLoading={previewQuery.isLoading}
+                      onExpandCell={handleExpandPreviewCell}
+                    />
 
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
                       <span>
@@ -1616,7 +1598,7 @@ function ClusterCatalogPanel({
 
                 {db.connectable && dbRels.length > 0 && (
                   <div className="mt-3 flex flex-wrap items-center gap-1.5">
-                    {dbRels.map((rel) => (
+                    {dbRels.slice(0, 16).map((rel) => (
                       <Link
                         key={rel.oid}
                         to={`${base}/databases/${db.id}/relations/${rel.oid}?tab=structure`}
@@ -1629,6 +1611,14 @@ function ClusterCatalogPanel({
                         </span>
                       </Link>
                     ))}
+                    {dbRels.length > 16 && (
+                      <Link
+                        to={`${base}/databases/${db.id}`}
+                        className="inline-flex items-center rounded-md border border-dashed border-border px-2.5 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+                      >
+                        +{dbRels.length - 16} more
+                      </Link>
+                    )}
                   </div>
                 )}
               </li>
@@ -1639,6 +1629,89 @@ function ClusterCatalogPanel({
     </div>
   );
 }
+
+const PreviewDataGrid = memo(function PreviewDataGrid({
+  columns,
+  rows,
+  isLoading,
+  onExpandCell,
+}: {
+  columns: CatalogColumn[];
+  rows: Record<string, unknown>[];
+  isLoading: boolean;
+  onExpandCell: (title: string, content: string) => void;
+}) {
+  const virtual = useVirtualRows(isLoading ? 0 : rows.length, 36, 16, 540);
+  const colSpan = Math.max(1, columns.length);
+  const visibleRows = virtual.isVirtualized ? rows.slice(virtual.startIndex, virtual.endIndex) : rows;
+
+  return (
+    <div
+      ref={virtual.containerRef}
+      onScroll={virtual.onScroll}
+      className={
+        virtual.isVirtualized
+          ? "max-h-[540px] overflow-auto rounded-md border border-border"
+          : "overflow-x-auto rounded-md border border-border"
+      }
+    >
+      <table className="w-full border-collapse text-left text-xs">
+        <thead className={virtual.isVirtualized ? "sticky top-0 z-10" : undefined}>
+          <tr className="border-b border-border bg-[#fbfbf9] text-muted-foreground">
+            {columns.map((col) => (
+              <th key={col.name} className="px-3 py-2.5 whitespace-nowrap">
+                <span className="font-mono font-semibold text-foreground">{col.name}</span>
+                <span className="ml-1.5 font-mono text-[10px] font-normal text-muted-foreground">
+                  {col.type}
+                </span>
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-border font-mono">
+          {isLoading ? (
+            <tr>
+              <td colSpan={colSpan} className="px-4 py-8 text-center font-sans text-muted-foreground">
+                Running READ ONLY preview query…
+              </td>
+            </tr>
+          ) : rows.length === 0 ? (
+            <tr>
+              <td colSpan={colSpan} className="px-4 py-8 text-center font-sans text-muted-foreground">
+                0 rows matched the current filter criteria.
+              </td>
+            </tr>
+          ) : (
+            <>
+              {virtual.topPaddingPx > 0 && (
+                <tr aria-hidden="true">
+                  <td colSpan={colSpan} style={{ height: virtual.topPaddingPx, padding: 0, border: 0 }} />
+                </tr>
+              )}
+              {visibleRows.map((row, idx) => {
+                const rIdx = virtual.startIndex + idx;
+                return (
+                  <tr key={rIdx} className="hover:bg-accent/30">
+                    {columns.map((col) => (
+                      <td key={col.name} className="max-w-[240px] px-3 py-2 align-top">
+                        <CellValue column={col.name} value={row[col.name]} onExpand={onExpandCell} />
+                      </td>
+                    ))}
+                  </tr>
+                );
+              })}
+              {virtual.bottomPaddingPx > 0 && (
+                <tr aria-hidden="true">
+                  <td colSpan={colSpan} style={{ height: virtual.bottomPaddingPx, padding: 0, border: 0 }} />
+                </tr>
+              )}
+            </>
+          )}
+        </tbody>
+      </table>
+    </div>
+  );
+});
 
 function CellValue({
   column,

@@ -311,34 +311,112 @@ func isTxControlStatement(toks []Token) bool {
 }
 
 func isSessionRoleEscapeStatement(toks []Token) bool {
-	if len(toks) == 0 || toks[0].Kind != TokenWord {
+	return isSessionRoleEscapeDepth(toks, 0)
+}
+
+func isSessionRoleEscapeDepth(toks []Token, depth int) bool {
+	if len(toks) == 0 || depth > 3 {
+		return false
+	}
+
+	// 1. Scan entire statement for set_config('role' | 'session_authorization' | <dynamic>, ...)
+	for i := 0; i < len(toks); i++ {
+		if fn, ok := identUpper(toks[i]); ok && fn == "SET_CONFIG" && i+1 < len(toks) && toks[i+1].Kind == TokenLParen {
+			if i+3 >= len(toks) || toks[i+3].Kind != TokenSymbol || toks[i+3].Value != "," {
+				// Dynamic GUC name expression (e.g. set_config('ro'||'le', ...)) cannot be proven safe
+				return true
+			}
+			gucStr, isConstStr := unquoteStringLiteral(toks[i+2])
+			if !isConstStr {
+				return true
+			}
+			gucNorm := strings.ToUpper(strings.TrimSpace(gucStr))
+			if gucNorm == "ROLE" || gucNorm == "SESSION_AUTHORIZATION" {
+				return true
+			}
+		}
+	}
+
+	if toks[0].Kind != TokenWord {
 		return false
 	}
 	switch toks[0].Value {
 	case "SET":
 		idx := 1
 		if idx < len(toks) && toks[idx].Kind == TokenWord && (toks[idx].Value == "LOCAL" || toks[idx].Value == "SESSION") {
-			if idx+1 < len(toks) && toks[idx+1].Kind == TokenWord && toks[idx+1].Value == "AUTHORIZATION" {
-				return true
+			if idx+1 < len(toks) {
+				if nextIdent, ok := identUpper(toks[idx+1]); ok && nextIdent == "AUTHORIZATION" {
+					return true
+				}
 			}
 			idx++
 		}
-		if idx < len(toks) && toks[idx].Kind == TokenWord && toks[idx].Value == "ROLE" {
-			return true
-		}
-	case "RESET":
-		if len(toks) > 1 && toks[1].Kind == TokenWord {
-			if toks[1].Value == "ROLE" || toks[1].Value == "ALL" {
+		if idx < len(toks) {
+			if gucIdent, ok := identUpper(toks[idx]); ok && (gucIdent == "ROLE" || gucIdent == "SESSION_AUTHORIZATION") {
 				return true
 			}
-			if toks[1].Value == "SESSION" && len(toks) > 2 && toks[2].Kind == TokenWord && toks[2].Value == "AUTHORIZATION" {
-				return true
+		}
+	case "RESET":
+		if len(toks) > 1 {
+			if gucIdent, ok := identUpper(toks[1]); ok {
+				if gucIdent == "ROLE" || gucIdent == "ALL" || gucIdent == "SESSION_AUTHORIZATION" {
+					return true
+				}
+				if gucIdent == "SESSION" && len(toks) > 2 {
+					if authIdent, ok2 := identUpper(toks[2]); ok2 && authIdent == "AUTHORIZATION" {
+						return true
+					}
+				}
 			}
 		}
 	case "DISCARD":
 		return true
+	case "DO", "EXECUTE":
+		// Inspect PL/pgSQL / dynamic SQL string bodies for inline SET/RESET ROLE, SESSION AUTHORIZATION, or set_config('role', ...)
+		for _, t := range toks[1:] {
+			if body, ok := unquoteStringLiteral(t); ok {
+				if plpgsqlBodyEscapesRole(body, depth+1) {
+					return true
+				}
+			}
+		}
 	}
 	return false
+}
+
+func plpgsqlBodyEscapesRole(body string, depth int) bool {
+	if depth > 3 {
+		return false
+	}
+	innerToks, err := Tokenize(body)
+	if err != nil {
+		lower := strings.ToLower(body)
+		return strings.Contains(lower, "role") || strings.Contains(lower, "authorization") || strings.Contains(lower, "set_config") || strings.Contains(lower, "discard")
+	}
+	// Split on semicolons and also strip PL/pgSQL block headers (DECLARE / BEGIN / EXCEPTION / THEN / LOOP)
+	var cur []Token
+	checkChunk := func(chunk []Token) bool {
+		for len(chunk) > 0 && chunk[0].Kind == TokenWord {
+			switch chunk[0].Value {
+			case "DECLARE", "BEGIN", "THEN", "ELSE", "LOOP":
+				chunk = chunk[1:]
+				continue
+			}
+			break
+		}
+		return isSessionRoleEscapeDepth(chunk, depth)
+	}
+	for _, tok := range innerToks {
+		if tok.Kind == TokenSemicolon {
+			if checkChunk(cur) {
+				return true
+			}
+			cur = nil
+			continue
+		}
+		cur = append(cur, tok)
+	}
+	return checkChunk(cur)
 }
 
 func containsTopLevelWord(toks []Token, word string) bool {

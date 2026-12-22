@@ -35,7 +35,7 @@ func OpenSQLite(ctx context.Context, path string) (*sql.DB, error) {
 	}
 	uri := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
 	query := uri.Query()
-	for _, pragma := range []string{"busy_timeout(5000)", "foreign_keys(ON)", "journal_mode(WAL)"} {
+	for _, pragma := range []string{"busy_timeout(5000)", "foreign_keys(ON)", "journal_mode(WAL)", "synchronous(NORMAL)"} {
 		query.Add("_pragma", pragma)
 	}
 	uri.RawQuery = query.Encode()

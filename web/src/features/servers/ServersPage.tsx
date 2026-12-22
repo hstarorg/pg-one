@@ -50,9 +50,19 @@ export function ServersPage({ servers, currentServerId }: { servers: ManagedServ
                           {server.probe.pgVersion}
                         </span>
                       )}
-                      <span className="rounded border border-[#a9d5ba] bg-[#edf8f1] px-2 py-0.5 text-xs font-medium text-[#1b6539]">
-                        Connected
-                      </span>
+                      {server.probe?.overall === "error" ? (
+                        <span className="rounded border border-[#e3b2b9] bg-[#fcf0f1] px-2 py-0.5 text-xs font-medium text-[#812231]">
+                          Connection issue
+                        </span>
+                      ) : server.probe?.overall === "ok" ? (
+                        <span className="rounded border border-[#a9d5ba] bg-[#edf8f1] px-2 py-0.5 text-xs font-medium text-[#1b6539]">
+                          Connected
+                        </span>
+                      ) : (
+                        <span className="rounded border border-border bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">
+                          Registered
+                        </span>
+                      )}
                     </div>
                     <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-xs text-muted-foreground">
                       <span>

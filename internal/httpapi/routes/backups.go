@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/hstarorg/pg-one/internal/biz"
@@ -57,11 +58,11 @@ func (r backupRoutes) getOverview(c *echo.Context, _ biz.Session) error {
 }
 
 func (r backupRoutes) getAgentStatus(c *echo.Context, _ biz.Session) error {
-	overview, err := r.backups.GetOverview(c.Request().Context(), c.Param("serverId"))
+	agent, err := r.backups.GetAgentStatus(c.Request().Context(), c.Param("serverId"))
 	if err != nil {
 		return err
 	}
-	return c.JSON(http.StatusOK, overview.Agent)
+	return c.JSON(http.StatusOK, agent)
 }
 
 func (r backupRoutes) issueAgentToken(c *echo.Context, session biz.Session) error {
@@ -73,13 +74,13 @@ func (r backupRoutes) issueAgentToken(c *echo.Context, session biz.Session) erro
 }
 
 func (r backupRoutes) getRepository(c *echo.Context, _ biz.Session) error {
-	overview, err := r.backups.GetOverview(c.Request().Context(), c.Param("serverId"))
+	active, retired, err := r.backups.GetRepositories(c.Request().Context(), c.Param("serverId"))
 	if err != nil {
 		return err
 	}
 	return c.JSON(http.StatusOK, map[string]any{
-		"repository":          overview.Repository,
-		"retiredRepositories": overview.RetiredRepositories,
+		"repository":          active,
+		"retiredRepositories": retired,
 	})
 }
 
@@ -107,11 +108,11 @@ func (r backupRoutes) verifyRepository(c *echo.Context, session biz.Session) err
 }
 
 func (r backupRoutes) getSchedules(c *echo.Context, _ biz.Session) error {
-	overview, err := r.backups.GetOverview(c.Request().Context(), c.Param("serverId"))
+	schedules, err := r.backups.GetSchedules(c.Request().Context(), c.Param("serverId"))
 	if err != nil {
 		return err
 	}
-	return c.JSON(http.StatusOK, map[string]any{"schedules": overview.Schedules})
+	return c.JSON(http.StatusOK, map[string]any{"schedules": schedules})
 }
 
 func (r backupRoutes) saveSchedules(c *echo.Context, session biz.Session) error {
@@ -127,11 +128,22 @@ func (r backupRoutes) saveSchedules(c *echo.Context, session biz.Session) error 
 }
 
 func (r backupRoutes) listRuns(c *echo.Context, _ biz.Session) error {
-	overview, err := r.backups.GetOverview(c.Request().Context(), c.Param("serverId"))
+	limit := 30
+	if raw := c.QueryParam("limit"); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+	page, err := r.backups.ListRunsPage(
+		c.Request().Context(),
+		c.Param("serverId"),
+		c.QueryParam("cursor"),
+		limit,
+	)
 	if err != nil {
 		return err
 	}
-	return c.JSON(http.StatusOK, map[string]any{"runs": overview.Runs})
+	return c.JSON(http.StatusOK, page)
 }
 
 func (r backupRoutes) triggerRun(c *echo.Context, session biz.Session) error {
@@ -150,11 +162,11 @@ func (r backupRoutes) triggerRun(c *echo.Context, session biz.Session) error {
 }
 
 func (r backupRoutes) listSets(c *echo.Context, _ biz.Session) error {
-	overview, err := r.backups.GetOverview(c.Request().Context(), c.Param("serverId"))
+	sets, err := r.backups.ListSets(c.Request().Context(), c.Param("serverId"))
 	if err != nil {
 		return err
 	}
-	return c.JSON(http.StatusOK, map[string]any{"sets": overview.Sets})
+	return c.JSON(http.StatusOK, map[string]any{"sets": sets})
 }
 
 func (r backupRoutes) recordRestoreDrill(c *echo.Context, session biz.Session) error {
@@ -207,7 +219,7 @@ func (r backupRoutes) agentHeartbeatJob(c *echo.Context) error {
 		return err
 	}
 	var input biz.AgentHeartbeatRequest
-	if err := reply.DecodeJSON(c, &input); err != nil {
+	if err := reply.DecodeJSONWithLimit(c, &input, reply.MaxAgentHeartbeatBytes); err != nil {
 		return err
 	}
 	res, err := r.backups.AgentHeartbeatJob(c.Request().Context(), token, c.Param("jobId"), input)
@@ -223,7 +235,7 @@ func (r backupRoutes) agentCompleteJob(c *echo.Context) error {
 		return err
 	}
 	var input biz.AgentCompleteRequest
-	if err := reply.DecodeJSON(c, &input); err != nil {
+	if err := reply.DecodeJSONWithLimit(c, &input, reply.MaxAgentReportJSONBytes); err != nil {
 		return err
 	}
 	res, err := r.backups.AgentCompleteJob(c.Request().Context(), token, c.Param("jobId"), input)

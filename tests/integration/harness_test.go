@@ -243,8 +243,10 @@ type TestServer struct {
 	Origin   string
 	Server   *httptest.Server
 	Client   *http.Client
-	Executor *postgres.TicketExecutor
-	Backups  *biz.Backups
+	Executor    *postgres.TicketExecutor
+	Pools       *postgres.PoolManager
+	Backups     *biz.Backups
+	Maintenance *biz.Maintenance
 }
 
 func NewTestServer(t *testing.T, publicOrigin string, assets fs.FS) *TestServer {
@@ -270,25 +272,36 @@ func NewTestServerWithDBPath(t *testing.T, dbPath, publicOrigin string, assets f
 		t.Fatalf("new secretbox: %v", err)
 	}
 
-	auth := biz.NewAuth(data.NewAuthStore(db))
+	pgPools := postgres.NewPoolManager()
+
+	authStore := data.NewAuthStore(db)
+	auth := biz.NewAuth(authStore)
 	serverStore := data.NewServerStore(db)
 	dbRefStore := data.NewDatabaseRefStore(db)
 	historyStore := data.NewQueryHistoryStore(db)
+	maintenance := biz.NewMaintenance(authStore, historyStore, biz.DefaultQueryHistoryRetentionDays)
 	auditStore := data.NewAuditStore(db)
+	auth.SetAuditStore(auditStore)
 	ticketStore := data.NewTicketStore(db)
 	pgCatalog := postgres.NewCatalog()
+	pgCatalog.SetPoolManager(pgPools)
+	queryRunner := postgres.NewQueryRunner()
+	queryRunner.SetPoolManager(pgPools)
+	rolesMgr := postgres.NewRolesManager()
+	rolesMgr.SetPoolManager(pgPools)
 	servers := biz.NewServers(serverStore, auditStore, postgres.NewProber(), box)
 	servers.SetActiveJobCounter(ticketStore)
+	servers.SetPoolEvictor(pgPools)
 	catalog := biz.NewCatalog(serverStore, dbRefStore, historyStore, auditStore, pgCatalog, box)
-	queries := biz.NewQueries(serverStore, dbRefStore, historyStore, data.NewSavedQueryStore(db), postgres.NewQueryRunner(), box)
-	roles := biz.NewRoles(serverStore, auditStore, pgCatalog, postgres.NewRolesManager(), box)
+	queries := biz.NewQueries(serverStore, dbRefStore, historyStore, data.NewSavedQueryStore(db), queryRunner, box)
+	roles := biz.NewRoles(serverStore, auditStore, pgCatalog, rolesMgr, box)
 	ticketExecutor := postgres.NewTicketExecutor()
 	tickets := biz.NewTickets(serverStore, dbRefStore, ticketStore, auditStore, pgCatalog, ticketExecutor, box)
 	catalog.SetTicketRunner(tickets)
 	roles.SetTicketRunner(tickets)
 
 	workerCtx, cancelWorker := context.WithCancel(context.Background())
-	t.Cleanup(cancelWorker)
+	maintenance.Start(workerCtx)
 	tickets.StartWorker(workerCtx)
 
 	backupStore := data.NewBackupStore(db)
@@ -316,17 +329,27 @@ func NewTestServerWithDBPath(t *testing.T, dbPath, publicOrigin string, assets f
 		ts.Config.Handler = httpapi.New(auth, servers, catalog, queries, roles, tickets, backups, db.PingContext, assets, "")
 		start()
 	}
-	t.Cleanup(ts.Close)
+	t.Cleanup(func() {
+		backups.Shutdown()
+		ts.Close()
+		cancelWorker()
+		tickets.Wait()
+		backups.Wait()
+		maintenance.Wait()
+		pgPools.Close()
+	})
 
 	return &TestServer{
-		T:        t,
-		DBPath:   dbPath,
-		DB:       db,
-		Origin:   origin,
-		Server:   ts,
-		Client:   ts.Client(),
-		Executor: ticketExecutor,
-		Backups:  backups,
+		T:           t,
+		DBPath:      dbPath,
+		DB:          db,
+		Origin:      origin,
+		Server:      ts,
+		Client:      ts.Client(),
+		Executor:    ticketExecutor,
+		Pools:       pgPools,
+		Backups:     backups,
+		Maintenance: maintenance,
 	}
 }
 

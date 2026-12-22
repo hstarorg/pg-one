@@ -16,6 +16,7 @@ import {
   formatRepositoryLocation,
   getServerBackupOverview,
   issueBackupAgentToken,
+  listServerBackupRunsPage,
   reconcileBackupJob,
   recordBackupRestoreDrill,
   saveBackupRepository,
@@ -58,7 +59,53 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
   const agent = overview?.agent;
   const schedules = overview?.schedules ?? [];
   const sets = overview?.sets ?? [];
-  const runs = overview?.runs ?? [];
+  const baseRuns = overview?.runs ?? [];
+
+  const [olderRuns, setOlderRuns] = useState<{
+    serverId: string;
+    baseTopId: string;
+    runs: BackupRunItem[];
+    hasMore: boolean;
+    nextCursor?: string;
+  } | null>(null);
+  const [loadingOlderRuns, setLoadingOlderRuns] = useState(false);
+
+  const baseTopRunId = baseRuns[0]?.id ?? "";
+  const validOlderRuns =
+    olderRuns && olderRuns.serverId === server.id && olderRuns.baseTopId === baseTopRunId ? olderRuns : null;
+
+  const runs = useMemo(() => {
+    if (!validOlderRuns || validOlderRuns.runs.length === 0) return baseRuns;
+    const seen = new Set(baseRuns.map((r) => r.id));
+    return [...baseRuns, ...validOlderRuns.runs.filter((r) => !seen.has(r.id))];
+  }, [baseRuns, validOlderRuns]);
+
+  const runsHasMore = validOlderRuns ? validOlderRuns.hasMore : Boolean(overview?.runsHasMore);
+  const runsNextCursor = validOlderRuns ? validOlderRuns.nextCursor : overview?.runsNextCursor;
+
+  async function handleLoadOlderRuns() {
+    if (!runsNextCursor || loadingOlderRuns) return;
+    setLoadingOlderRuns(true);
+    try {
+      const nextPage = await listServerBackupRunsPage(server.id, {
+        cursor: runsNextCursor,
+        limit: 30,
+      });
+      setOlderRuns((prev) => {
+        const existing =
+          prev && prev.serverId === server.id && prev.baseTopId === baseTopRunId ? prev.runs : [];
+        return {
+          serverId: server.id,
+          baseTopId: baseTopRunId,
+          runs: [...existing, ...nextPage.runs],
+          hasMore: nextPage.hasMore,
+          nextCursor: nextPage.nextCursor,
+        };
+      });
+    } finally {
+      setLoadingOlderRuns(false);
+    }
+  }
 
   const [bannerError, setBannerError] = useState("");
   const [busyAction, setBusyAction] = useState<string>("");
@@ -457,7 +504,8 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
               type="button"
               size="sm"
               variant="outline"
-              disabled={busyAction === "sync"}
+              disabled={busyAction === "sync" || !agent?.online || hasActiveRun}
+              title={!agent?.online ? "Bring pg-one agent online before syncing repository info" : undefined}
               onClick={() => void handleTriggerRun("sync_info")}
             >
               {busyAction === "sync" ? "Syncing…" : "Sync repository info"}
@@ -712,7 +760,8 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
         <section className="rounded-lg border border-border bg-card" aria-labelledby="runs-heading">
           <div className="border-b border-border px-5 py-3.5">
             <h2 id="runs-heading" className="font-semibold">
-              Execution history ({runs.length})
+              Execution history ({runs.length}
+              {runsHasMore ? "+" : ""})
             </h2>
             <p className="text-xs text-muted-foreground">
               Verification, manual backups, scheduled runs, and reconciliation state
@@ -792,6 +841,20 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                 </li>
               ))}
             </ul>
+          )}
+          {runs.length > 0 && runsHasMore && (
+            <div className="border-t border-border px-5 py-3">
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                className="w-full"
+                disabled={loadingOlderRuns}
+                onClick={() => void handleLoadOlderRuns()}
+              >
+                {loadingOlderRuns ? "Loading…" : "Load older runs"}
+              </Button>
+            </div>
           )}
         </section>
       </div>

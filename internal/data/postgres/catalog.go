@@ -19,13 +19,17 @@ import (
 )
 
 type Endpoint struct {
-	Host     string
-	Port     int
-	Database string
-	TLSMode  string
-	CARef    string
-	Username string
-	Password string
+	ServerID       string
+	Purpose        string // "admin" | "query"
+	TargetRevision int
+	ConnRevision   int
+	Host           string
+	Port           int
+	Database       string
+	TLSMode        string
+	CARef          string
+	Username       string
+	Password       string
 }
 
 type DatabaseMeta struct {
@@ -99,7 +103,7 @@ type RelationDetail struct {
 
 type PreviewRequest struct {
 	FilterColumn   string
-	FilterOperator string // "contains" | "eq" | "is_null" | "not_null"
+	FilterOperator string // "contains" | "eq" | "neq" | "gt" | "gte" | "lt" | "lte" | "is_null" | "not_null"
 	FilterValue    string
 	SortColumn     string // "__pk__" or verified column name
 	SortDirection  string // "ASC" | "DESC"
@@ -120,6 +124,7 @@ type PreviewResult struct {
 type Catalog struct {
 	DialTimeout  time.Duration
 	QueryTimeout time.Duration
+	pools        *PoolManager
 }
 
 func NewCatalog() *Catalog {
@@ -129,28 +134,24 @@ func NewCatalog() *Catalog {
 	}
 }
 
-func (c *Catalog) openConn(ctx context.Context, ep Endpoint) (*pgx.Conn, error) {
-	tlsCfg, fallbackCfg, err := buildTLSConfigs(ep.Host, ep.TLSMode, ep.CARef)
-	if err != nil {
-		return nil, err
-	}
-	connCfg, err := makeConnConfig(ep.Host, ep.Port, ep.Database, ep.Username, ep.Password, tlsCfg, fallbackCfg, c.DialTimeout)
-	if err != nil {
-		return nil, err
-	}
-	connCfg.RuntimeParams["application_name"] = "pg-one-catalog"
-	return pgx.ConnectConfig(ctx, connCfg)
+func (c *Catalog) SetPoolManager(pm *PoolManager) {
+	c.pools = pm
+}
+
+func (c *Catalog) acquireConn(ctx context.Context, ep Endpoint) (*PooledConn, error) {
+	return acquireConn(ctx, c.pools, ep, "pg-one-catalog", c.DialTimeout)
 }
 
 func (c *Catalog) ListDatabases(ctx context.Context, ep Endpoint) ([]DatabaseMeta, error) {
 	qCtx, cancel := context.WithTimeout(ctx, c.QueryTimeout)
 	defer cancel()
 
-	conn, err := c.openConn(qCtx, ep)
+	pconn, err := c.acquireConn(qCtx, ep)
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close(context.Background())
+	defer pconn.Release()
+	conn := pconn.Conn()
 
 	rows, err := conn.Query(qCtx, `
 		SELECT
@@ -205,11 +206,12 @@ func (c *Catalog) ListRoleNames(ctx context.Context, ep Endpoint) ([]string, err
 	qCtx, cancel := context.WithTimeout(ctx, c.QueryTimeout)
 	defer cancel()
 
-	conn, err := c.openConn(qCtx, ep)
+	pconn, err := c.acquireConn(qCtx, ep)
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close(context.Background())
+	defer pconn.Release()
+	conn := pconn.Conn()
 
 	rows, err := conn.Query(qCtx, `
 		SELECT rolname
@@ -237,11 +239,12 @@ func (c *Catalog) ListSchemas(ctx context.Context, ep Endpoint) ([]SchemaMeta, e
 	qCtx, cancel := context.WithTimeout(ctx, c.QueryTimeout)
 	defer cancel()
 
-	conn, err := c.openConn(qCtx, ep)
+	pconn, err := c.acquireConn(qCtx, ep)
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close(context.Background())
+	defer pconn.Release()
+	conn := pconn.Conn()
 
 	rows, err := conn.Query(qCtx, `
 		SELECT
@@ -275,11 +278,12 @@ func (c *Catalog) ListRelations(ctx context.Context, ep Endpoint, includeColumns
 	qCtx, cancel := context.WithTimeout(ctx, c.QueryTimeout)
 	defer cancel()
 
-	conn, err := c.openConn(qCtx, ep)
+	pconn, err := c.acquireConn(qCtx, ep)
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close(context.Background())
+	defer pconn.Release()
+	conn := pconn.Conn()
 
 	rows, err := conn.Query(qCtx, `
 		SELECT
@@ -346,13 +350,13 @@ func (c *Catalog) GetRelationDetail(ctx context.Context, ep Endpoint, relationOI
 	qCtx, cancel := context.WithTimeout(ctx, c.QueryTimeout)
 	defer cancel()
 
-	conn, err := c.openConn(qCtx, ep)
+	pconn, err := c.acquireConn(qCtx, ep)
 	if err != nil {
 		return RelationDetail{}, err
 	}
-	defer conn.Close(context.Background())
+	defer pconn.Release()
 
-	return loadRelationDetailWithConn(qCtx, conn, relationOID)
+	return loadRelationDetailWithConn(qCtx, pconn.Conn(), relationOID)
 }
 
 func loadRelationDetailWithConn(ctx context.Context, conn *pgx.Conn, relationOID int64) (RelationDetail, error) {
@@ -528,20 +532,22 @@ func (c *Catalog) PreviewRelation(
 	qCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	adminConn, err := c.openConn(qCtx, adminEndpoint)
+	adminConn, err := c.acquireConn(qCtx, adminEndpoint)
 	if err != nil {
 		return PreviewResult{}, err
 	}
-	detail, err := loadRelationDetailWithConn(qCtx, adminConn, relationOID)
-	_ = adminConn.Close(context.Background())
+	detail, err := loadRelationDetailWithConn(qCtx, adminConn.Conn(), relationOID)
+	adminConn.Release()
 	if err != nil {
 		return PreviewResult{}, err
 	}
 
 	colSet := make(map[string]bool, len(detail.Columns))
+	colTypes := make(map[string]string, len(detail.Columns))
 	var pkCols []string
 	for _, col := range detail.Columns {
 		colSet[col.Name] = true
+		colTypes[col.Name] = col.Type
 		if col.IsPrimaryKey {
 			pkCols = append(pkCols, col.Name)
 		}
@@ -569,6 +575,7 @@ func (c *Catalog) PreviewRelation(
 		}
 		qCol := QuoteIdentifier(filterCol)
 		dCol := FormatIdentifierDisplay(filterCol)
+		colType := colTypes[filterCol]
 
 		switch req.FilterOperator {
 		case "is_null":
@@ -577,17 +584,31 @@ func (c *Catalog) PreviewRelation(
 		case "not_null":
 			execWhere = fmt.Sprintf(" WHERE %s IS NOT NULL", qCol)
 			displayWhere = fmt.Sprintf("\n WHERE %s IS NOT NULL", dCol)
-		case "eq":
+		case "eq", "neq", "gt", "gte", "lt", "lte":
 			if req.FilterValue != "" {
+				sqlOp := sqlComparisonOperator(req.FilterOperator)
 				args = append(args, req.FilterValue)
-				execWhere = fmt.Sprintf(" WHERE %s::text = $%d", qCol, len(args))
-				displayWhere = fmt.Sprintf("\n WHERE %s::text = %s", dCol, QuoteLiteralDisplay(req.FilterValue))
+				if isTextLikePGType(colType) {
+					execWhere = fmt.Sprintf(" WHERE %s %s $%d", qCol, sqlOp, len(args))
+					displayWhere = fmt.Sprintf("\n WHERE %s %s %s", dCol, sqlOp, QuoteLiteralDisplay(req.FilterValue))
+				} else if castType, ok := safeIndexablePGCastType(colType); ok {
+					execWhere = fmt.Sprintf(" WHERE %s %s $%d::%s", qCol, sqlOp, len(args), castType)
+					displayWhere = fmt.Sprintf("\n WHERE %s %s %s::%s", dCol, sqlOp, QuoteLiteralDisplay(req.FilterValue), castType)
+				} else {
+					execWhere = fmt.Sprintf(" WHERE %s::text %s $%d", qCol, sqlOp, len(args))
+					displayWhere = fmt.Sprintf("\n WHERE %s::text %s %s", dCol, sqlOp, QuoteLiteralDisplay(req.FilterValue))
+				}
 			}
 		default: // "contains"
 			if strings.TrimSpace(req.FilterValue) != "" {
 				args = append(args, "%"+strings.TrimSpace(req.FilterValue)+"%")
-				execWhere = fmt.Sprintf(" WHERE %s::text ILIKE $%d", qCol, len(args))
-				displayWhere = fmt.Sprintf("\n WHERE %s::text ILIKE %s", dCol, QuoteLiteralDisplay("%"+strings.TrimSpace(req.FilterValue)+"%"))
+				if isTextLikePGType(colType) {
+					execWhere = fmt.Sprintf(" WHERE %s ILIKE $%d", qCol, len(args))
+					displayWhere = fmt.Sprintf("\n WHERE %s ILIKE %s", dCol, QuoteLiteralDisplay("%"+strings.TrimSpace(req.FilterValue)+"%"))
+				} else {
+					execWhere = fmt.Sprintf(" WHERE %s::text ILIKE $%d", qCol, len(args))
+					displayWhere = fmt.Sprintf("\n WHERE %s::text ILIKE %s", dCol, QuoteLiteralDisplay("%"+strings.TrimSpace(req.FilterValue)+"%"))
+				}
 			}
 		}
 	}
@@ -644,11 +665,12 @@ func (c *Catalog) PreviewRelation(
 	)
 
 	start := time.Now()
-	previewConn, err := c.openConn(qCtx, previewEndpoint)
+	previewPoolConn, err := c.acquireConn(qCtx, previewEndpoint)
 	if err != nil {
 		return PreviewResult{}, err
 	}
-	defer previewConn.Close(context.Background())
+	defer previewPoolConn.Release()
+	previewConn := previewPoolConn.Conn()
 
 	tx, err := previewConn.BeginTx(qCtx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
@@ -854,4 +876,60 @@ func DescribePgError(err error) (code string, status int, message string) {
 		}
 	}
 	return "", 0, ""
+}
+
+func sqlComparisonOperator(op string) string {
+	switch op {
+	case "neq":
+		return "<>"
+	case "gt":
+		return ">"
+	case "gte":
+		return ">="
+	case "lt":
+		return "<"
+	case "lte":
+		return "<="
+	default:
+		return "="
+	}
+}
+
+func isTextLikePGType(pgType string) bool {
+	norm := strings.ToLower(strings.TrimSpace(pgType))
+	return norm == "text" ||
+		norm == "name" ||
+		norm == "citext" ||
+		norm == "bpchar" ||
+		norm == "varchar" ||
+		strings.HasPrefix(norm, "character varying") ||
+		strings.HasPrefix(norm, "character(") ||
+		norm == "character"
+}
+
+// safeIndexablePGCastType validates that pgType (originating from pg_catalog.format_type)
+// is a scalar B-tree-indexable PostgreSQL type with safe syntax so `$1::<type>` enables
+// index scans without forcing `col::text`.
+func safeIndexablePGCastType(pgType string) (string, bool) {
+	norm := strings.ToLower(strings.TrimSpace(pgType))
+	if norm == "" || strings.HasSuffix(norm, "[]") {
+		return "", false
+	}
+	for _, r := range norm {
+		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == ' ' || r == '(' || r == ')' || r == ',') {
+			return "", false
+		}
+	}
+	prefixes := []string{
+		"smallint", "integer", "bigint", "int2", "int4", "int8",
+		"numeric", "decimal", "real", "double precision", "float4", "float8",
+		"uuid", "boolean", "bool",
+		"date", "timestamp", "time", "inet", "cidr", "macaddr",
+	}
+	for _, p := range prefixes {
+		if norm == p || strings.HasPrefix(norm, p+" ") || strings.HasPrefix(norm, p+"(") {
+			return norm, true
+		}
+	}
+	return "", false
 }

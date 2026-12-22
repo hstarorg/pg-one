@@ -403,7 +403,7 @@ func (c *Catalog) PreviewRelation(
 		return postgres.PreviewResult{}, ErrRelationNotFound
 	}
 	switch req.FilterOperator {
-	case "", "contains", "eq", "is_null", "not_null":
+	case "", "contains", "eq", "neq", "gt", "gte", "lt", "lte", "is_null", "not_null":
 	default:
 		return postgres.PreviewResult{}, &FieldError{
 			Field:   "filterOperator",
@@ -511,13 +511,17 @@ func (c *Catalog) adminEndpoint(srv data.ServerRecord, database string) (postgre
 		return postgres.Endpoint{}, err
 	}
 	return postgres.Endpoint{
-		Host:     srv.Host,
-		Port:     srv.Port,
-		Database: database,
-		TLSMode:  srv.TLSMode,
-		CARef:    srv.CARef,
-		Username: srv.AdminConn.Username,
-		Password: pw,
+		ServerID:       srv.ID,
+		Purpose:        "admin",
+		TargetRevision: srv.TargetRevision,
+		ConnRevision:   srv.AdminConn.Revision,
+		Host:           srv.Host,
+		Port:           srv.Port,
+		Database:       database,
+		TLSMode:        srv.TLSMode,
+		CARef:          srv.CARef,
+		Username:       srv.AdminConn.Username,
+		Password:       pw,
 	}, nil
 }
 
@@ -528,13 +532,17 @@ func (c *Catalog) previewEndpoint(srv data.ServerRecord, database string) (postg
 			return postgres.Endpoint{}, err
 		}
 		return postgres.Endpoint{
-			Host:     srv.Host,
-			Port:     srv.Port,
-			Database: database,
-			TLSMode:  srv.TLSMode,
-			CARef:    srv.CARef,
-			Username: srv.QueryConn.Username,
-			Password: pw,
+			ServerID:       srv.ID,
+			Purpose:        "query",
+			TargetRevision: srv.TargetRevision,
+			ConnRevision:   srv.QueryConn.Revision,
+			Host:           srv.Host,
+			Port:           srv.Port,
+			Database:       database,
+			TLSMode:        srv.TLSMode,
+			CARef:          srv.CARef,
+			Username:       srv.QueryConn.Username,
+			Password:       pw,
 		}, nil
 	}
 	return c.adminEndpoint(srv, database)

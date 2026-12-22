@@ -5,6 +5,7 @@ import (
 	"strconv"
 
 	"github.com/hstarorg/pg-one/internal/biz"
+	"github.com/hstarorg/pg-one/internal/data"
 	"github.com/hstarorg/pg-one/internal/httpapi/reply"
 	"github.com/labstack/echo/v5"
 )
@@ -36,7 +37,7 @@ func (r queryRoutes) listSaved(c *echo.Context, _ biz.Session) error {
 
 func (r queryRoutes) save(c *echo.Context, _ biz.Session) error {
 	var input biz.SaveQueryRequest
-	if err := reply.DecodeJSON(c, &input); err != nil {
+	if err := reply.DecodeJSONWithLimit(c, &input, reply.MaxSQLJSONBytes); err != nil {
 		return err
 	}
 	item, err := r.queries.SaveQuery(c.Request().Context(), c.Param("serverId"), input)
@@ -55,7 +56,7 @@ func (r queryRoutes) deleteSaved(c *echo.Context, _ biz.Session) error {
 
 func (r queryRoutes) execute(c *echo.Context, session biz.Session) error {
 	var input biz.RunQueryRequest
-	if err := reply.DecodeJSON(c, &input); err != nil {
+	if err := reply.DecodeJSONWithLimit(c, &input, reply.MaxSQLJSONBytes); err != nil {
 		return err
 	}
 	res, err := r.queries.Execute(
@@ -92,14 +93,17 @@ func (r queryRoutes) history(c *echo.Context, _ biz.Session) error {
 			limit = parsed
 		}
 	}
-	items, err := r.queries.ListHistory(
+	page, err := r.queries.ListHistoryPage(
 		c.Request().Context(),
 		c.Param("serverId"),
-		c.QueryParam("databaseId"),
-		limit,
+		data.QueryHistoryFilter{
+			DatabaseID: c.QueryParam("databaseId"),
+			Cursor:     c.QueryParam("cursor"),
+			Limit:      limit,
+		},
 	)
 	if err != nil {
 		return err
 	}
-	return c.JSON(http.StatusOK, map[string]any{"items": items})
+	return c.JSON(http.StatusOK, page)
 }

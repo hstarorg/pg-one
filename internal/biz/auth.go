@@ -9,18 +9,21 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/hstarorg/pg-one/internal/data"
 	"golang.org/x/crypto/argon2"
+	"golang.org/x/time/rate"
 )
 
 var (
-	ErrInitialized = errors.New("administrator already exists")
-	ErrCredentials = errors.New("incorrect username or password")
-	ErrSession     = errors.New("session is missing or expired")
-	ErrAuthBusy    = errors.New("authentication is busy")
+	ErrInitialized     = errors.New("administrator already exists")
+	ErrCredentials     = errors.New("incorrect username or password")
+	ErrSession         = errors.New("session is missing or expired")
+	ErrAuthBusy        = errors.New("authentication is busy")
+	ErrAuthRateLimited = errors.New("too many failed sign-in attempts")
 )
 
 const SessionLifetime = 12 * time.Hour
@@ -33,16 +36,43 @@ type Session struct {
 
 func (s Session) Username() string { return s.admin.Username }
 
+type clientIPKey struct{}
+
+func WithClientIP(ctx context.Context, ip string) context.Context {
+	return context.WithValue(ctx, clientIPKey{}, strings.TrimSpace(ip))
+}
+
+func clientIPFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(clientIPKey{}).(string); ok && v != "" {
+		return v
+	}
+	return "unknown"
+}
+
+type ipFailBucket struct {
+	limiter  *rate.Limiter
+	lastSeen time.Time
+}
+
 type Auth struct {
 	store     *data.AuthStore
+	audit     *data.AuditStore
 	hashSlots chan struct{}
+
+	rateMu      sync.Mutex
+	failBuckets map[string]*ipFailBucket
 }
 
 func NewAuth(store *data.AuthStore) *Auth {
 	return &Auth{
-		store:     store,
-		hashSlots: make(chan struct{}, 2),
+		store:       store,
+		hashSlots:   make(chan struct{}, 2),
+		failBuckets: make(map[string]*ipFailBucket),
 	}
+}
+
+func (a *Auth) SetAuditStore(audit *data.AuditStore) {
+	a.audit = audit
 }
 
 func (a *Auth) Initialized(ctx context.Context) (bool, error) {
@@ -80,6 +110,7 @@ func (a *Auth) Setup(ctx context.Context, username, password string) error {
 	if !created {
 		return ErrInitialized
 	}
+	a.recordAuthAudit(ctx, username, "auth.setup", "succeeded", fmt.Sprintf("Initialized administrator account %q (ip=%s)", username, clientIPFromContext(ctx)))
 	return nil
 }
 
@@ -90,7 +121,14 @@ type SignIn struct {
 }
 
 func (a *Auth) Login(ctx context.Context, username, password string) (SignIn, error) {
+	clientIP := clientIPFromContext(ctx)
+	if !a.hasLoginBudget(clientIP) {
+		a.recordAuthAudit(ctx, strings.TrimSpace(username), "auth.login", "failed", fmt.Sprintf("Rate-limited sign-in attempt (ip=%s)", clientIP))
+		return SignIn{}, ErrAuthRateLimited
+	}
 	if len(username) > 64 || len(password) > 1024 {
+		a.consumeLoginFailure(clientIP)
+		a.recordAuthAudit(ctx, "admin", "auth.login", "failed", fmt.Sprintf("Rejected sign-in with out-of-bounds credentials (ip=%s)", clientIP))
 		return SignIn{}, ErrCredentials
 	}
 	admin, found, err := a.store.Admin(ctx)
@@ -104,6 +142,14 @@ func (a *Auth) Login(ctx context.Context, username, password string) (SignIn, er
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, ErrCredentials) {
+			a.consumeLoginFailure(clientIP)
+			actor := strings.TrimSpace(username)
+			if actor == "" || len(actor) > 64 {
+				actor = "anonymous"
+			}
+			a.recordAuthAudit(ctx, actor, "auth.login", "failed", fmt.Sprintf("Failed sign-in attempt (ip=%s)", clientIP))
+		}
 		return SignIn{}, err
 	}
 	token, err := randomToken()
@@ -125,6 +171,8 @@ func (a *Auth) Login(ctx context.Context, username, password string) (SignIn, er
 	if !created {
 		return SignIn{}, ErrCredentials
 	}
+	a.clearLoginFailures(clientIP)
+	a.recordAuthAudit(ctx, admin.Username, "auth.login", "succeeded", fmt.Sprintf("Administrator signed in (ip=%s)", clientIP))
 	return signIn, nil
 }
 
@@ -147,14 +195,18 @@ func (a *Auth) Authenticate(ctx context.Context, token string) (Session, error) 
 }
 
 func (a *Auth) Logout(ctx context.Context, session Session) error {
-	return a.store.RevokeSession(ctx, session.tokenHash, time.Now())
+	if err := a.store.RevokeSession(ctx, session.tokenHash, time.Now()); err != nil {
+		return err
+	}
+	a.recordAuthAudit(ctx, session.Username(), "auth.logout", "succeeded", fmt.Sprintf("Administrator signed out (ip=%s)", clientIPFromContext(ctx)))
+	return nil
 }
 
 func (a *Auth) ChangePassword(ctx context.Context, session Session, currentPassword, newPassword string) error {
 	if err := validatePassword(newPassword); err != nil {
 		return err
 	}
-	return a.withHashSlot(func() error {
+	err := a.withHashSlot(func() error {
 		if len(currentPassword) > 1024 || !passwordMatches(session.admin.PasswordHash, currentPassword) {
 			return ErrCredentials
 		}
@@ -171,6 +223,15 @@ func (a *Auth) ChangePassword(ctx context.Context, session Session, currentPassw
 		}
 		return nil
 	})
+	if errors.Is(err, ErrCredentials) {
+		a.recordAuthAudit(ctx, session.Username(), "auth.password_changed", "failed", fmt.Sprintf("Password change rejected due to incorrect current password (ip=%s)", clientIPFromContext(ctx)))
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	a.recordAuthAudit(ctx, session.Username(), "auth.password_changed", "succeeded", fmt.Sprintf("Rotated administrator password and revoked active sessions (ip=%s)", clientIPFromContext(ctx)))
+	return nil
 }
 
 type FieldError struct {
@@ -230,4 +291,78 @@ func randomToken() (string, error) {
 func tokenHash(token string) string {
 	hash := sha256.Sum256([]byte(token))
 	return base64.RawURLEncoding.EncodeToString(hash[:])
+}
+
+const (
+	loginFailRefillInterval = 12 * time.Second // 5 failed attempts / min sustained
+	loginFailBurst          = 8
+	maxTrackedLoginIPs      = 1024
+)
+
+func (a *Auth) getOrCreateFailLimiterLocked(ip string, now time.Time) *rate.Limiter {
+	if b, ok := a.failBuckets[ip]; ok {
+		b.lastSeen = now
+		return b.limiter
+	}
+	if len(a.failBuckets) >= maxTrackedLoginIPs {
+		cutoff := now.Add(-30 * time.Minute)
+		for k, v := range a.failBuckets {
+			if v.lastSeen.Before(cutoff) {
+				delete(a.failBuckets, k)
+			}
+		}
+		if len(a.failBuckets) >= maxTrackedLoginIPs {
+			for k := range a.failBuckets {
+				delete(a.failBuckets, k)
+				break
+			}
+		}
+	}
+	lim := rate.NewLimiter(rate.Every(loginFailRefillInterval), loginFailBurst)
+	a.failBuckets[ip] = &ipFailBucket{limiter: lim, lastSeen: now}
+	return lim
+}
+
+func (a *Auth) hasLoginBudget(ip string) bool {
+	now := time.Now()
+	a.rateMu.Lock()
+	defer a.rateMu.Unlock()
+	b, ok := a.failBuckets[ip]
+	if !ok {
+		return true
+	}
+	b.lastSeen = now
+	return b.limiter.TokensAt(now) >= 1
+}
+
+func (a *Auth) consumeLoginFailure(ip string) {
+	now := time.Now()
+	a.rateMu.Lock()
+	lim := a.getOrCreateFailLimiterLocked(ip, now)
+	lim.AllowN(now, 1)
+	a.rateMu.Unlock()
+}
+
+func (a *Auth) clearLoginFailures(ip string) {
+	a.rateMu.Lock()
+	delete(a.failBuckets, ip)
+	a.rateMu.Unlock()
+}
+
+func (a *Auth) recordAuthAudit(ctx context.Context, actor, action, outcome, detail string) {
+	if a.audit == nil {
+		return
+	}
+	if strings.TrimSpace(actor) == "" {
+		actor = "admin"
+	}
+	_, _ = a.audit.Append(context.Background(), data.AuditEventRecord{
+		ActorType: "admin",
+		ActorName: actor,
+		Action:    action,
+		Outcome:   outcome,
+		Target:    "account:" + actor,
+		Detail:    detail,
+		CreatedAt: time.Now().UTC(),
+	})
 }

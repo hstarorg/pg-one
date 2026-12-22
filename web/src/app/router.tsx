@@ -1,19 +1,27 @@
 import { lazy, Suspense } from "react";
 import { Navigate, Outlet, Route, Routes, useMatch, useNavigate } from "react-router";
 import { Button } from "@/shared/ui/button";
-import { AccountPage } from "../features/auth/AccountPage";
 import { AuthPage } from "../features/auth/AuthPage";
 import { signOut } from "../features/auth/api";
 import { useSession, useUpdateSession } from "../features/auth/session";
-import { NewServerPage } from "../features/servers/NewServerPage";
-import { ServerHomePage } from "../features/servers/ServerHomePage";
-import { ServersPage } from "../features/servers/ServersPage";
 import { WorkspaceDraftProvider } from "../features/workspace/draftContext";
 import { serverPath, useServers, type ManagedServer } from "../features/servers/api";
 import { APIError, errorMessage } from "../shared/api/client";
 import { Panel } from "../shared/ui/Panel";
 import { Shell } from "./Shell";
 
+const AccountPage = lazy(() =>
+  import("../features/auth/AccountPage").then((m) => ({ default: m.AccountPage }))
+);
+const ServersPage = lazy(() =>
+  import("../features/servers/ServersPage").then((m) => ({ default: m.ServersPage }))
+);
+const NewServerPage = lazy(() =>
+  import("../features/servers/NewServerPage").then((m) => ({ default: m.NewServerPage }))
+);
+const ServerHomePage = lazy(() =>
+  import("../features/servers/ServerHomePage").then((m) => ({ default: m.ServerHomePage }))
+);
 const CatalogExplorerPage = lazy(() =>
   import("../features/catalog/CatalogExplorerPage").then((m) => ({ default: m.CatalogExplorerPage }))
 );

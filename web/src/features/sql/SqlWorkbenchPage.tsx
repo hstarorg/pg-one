@@ -1,5 +1,5 @@
 import type { EditorView } from "@codemirror/view";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
 import { APIError, errorMessage } from "@/shared/api/client";
@@ -7,6 +7,7 @@ import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogTitle } from "@/shared/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/select";
+import { useVirtualRows } from "@/shared/ui/useVirtualRows";
 import { listDatabaseRelations, listServerDatabases } from "../catalog/api";
 import { serverPath, type ManagedServer } from "../servers/api";
 import { useWorkspaceDrafts, type SqlTab } from "../workspace/draftContext";
@@ -185,6 +186,40 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
     updateTabById(activeTab.id, patch);
   }
 
+  const pendingSqlFlushRef = useRef<{ tabId: string; sql: string; timer: number } | null>(null);
+  const flushPendingSql = useCallback(() => {
+    const pending = pendingSqlFlushRef.current;
+    if (!pending) return;
+    window.clearTimeout(pending.timer);
+    pendingSqlFlushRef.current = null;
+    setTabs((prev) => prev.map((t) => (t.id === pending.tabId ? { ...t, sql: pending.sql } : t)));
+  }, [setTabs]);
+
+  useEffect(() => {
+    return () => {
+      flushPendingSql();
+    };
+  }, [activeTab.id, flushPendingSql]);
+
+  const handleEditorSqlChange = useCallback(
+    (nextSql: string) => {
+      const tabId = activeTab.id;
+      if (pendingSqlFlushRef.current) {
+        window.clearTimeout(pendingSqlFlushRef.current.timer);
+        if (pendingSqlFlushRef.current.tabId !== tabId) {
+          const prevPending = pendingSqlFlushRef.current;
+          setTabs((prev) => prev.map((t) => (t.id === prevPending.tabId ? { ...t, sql: prevPending.sql } : t)));
+        }
+      }
+      const timer = window.setTimeout(() => {
+        pendingSqlFlushRef.current = null;
+        setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, sql: nextSql } : t)));
+      }, 220);
+      pendingSqlFlushRef.current = { tabId, sql: nextSql, timer };
+    },
+    [activeTab.id, setTabs],
+  );
+
   function getSelectedOrFullSql(): string {
     const state = editorRef.current?.state;
     const selection = state?.selection.main;
@@ -291,7 +326,7 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
     navigate(`${serverPath(activeTab.serverId)}/tickets/new`);
   }
 
-  function copyCellText(raw: unknown) {
+  const copyCellText = useCallback((raw: unknown) => {
     const text =
       raw === null || raw === undefined
         ? "NULL"
@@ -301,7 +336,11 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
     void navigator.clipboard?.writeText(text);
     setCopiedNotice("Copied cell");
     window.setTimeout(() => setCopiedNotice(""), 1500);
-  }
+  }, []);
+
+  const handleExpandCell = useCallback((title: string, content: string) => {
+    setExpandedCell({ title, content });
+  }, []);
 
   const isRunningActiveTab = runningQueryInfo?.tabId === activeTab.id;
   const isAnyRunning = runningQueryInfo !== null;
@@ -446,15 +485,21 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
               editorRef={editorRef}
               value={activeTab.sql}
               schema={editorSchema}
-              onChange={(sql) => updateActiveTab({ sql })}
-              onRun={() => void executeQuery()}
+              onChange={handleEditorSqlChange}
+              onRun={() => {
+                flushPendingSql();
+                void executeQuery();
+              }}
             />
 
             <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
                 <Button
                   type="button"
-                  onClick={() => void executeQuery()}
+                  onClick={() => {
+                    flushPendingSql();
+                    void executeQuery();
+                  }}
                   disabled={isAnyRunning || !targetAvailable}
                   className="min-h-9 px-4"
                 >
@@ -462,7 +507,10 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                 </Button>
                 <Button type="button" variant="outline" className="min-h-9"
                   disabled={isAnyRunning || !targetAvailable}
-                  onClick={() => void executeQuery(true)}>
+                  onClick={() => {
+                    flushPendingSql();
+                    void executeQuery(true);
+                  }}>
                   Explain query
                 </Button>
                 {isRunningActiveTab && (
@@ -479,7 +527,10 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                   type="button"
                   variant="outline"
                   className="min-h-9"
-                  onClick={() => convertToTicket(activeTab.sql)}
+                  onClick={() => {
+                    flushPendingSql();
+                    convertToTicket(getSelectedOrFullSql());
+                  }}
                   disabled={!targetAvailable}
                 >
                   Send to DDL/DML ticket
@@ -584,53 +635,12 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                   )}
                 </div>
 
-                <div className="overflow-x-auto rounded-md border border-border">
-                  <table className="w-full border-collapse text-left font-mono text-xs">
-                    <thead>
-                      <tr className="border-b border-border bg-[#fbfbf9] text-muted-foreground">
-                        {(activeTab.result.columns ?? []).map((col, idx) => (
-                          <th key={`${col.name}-${idx}`} className="px-3 py-2 font-semibold text-foreground">
-                            {col.name}
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-border">
-                      {(activeTab.result.rows ?? []).length === 0 ? (
-                        <tr>
-                          <td
-                            colSpan={Math.max(1, activeTab.result.columns?.length ?? 1)}
-                            className="px-4 py-6 text-center font-sans text-muted-foreground"
-                          >
-                            Query succeeded and returned 0 rows.
-                          </td>
-                        </tr>
-                      ) : (
-                        (activeTab.result.rows ?? []).map((r, rIdx) => (
-                          <tr key={rIdx} className="hover:bg-accent/30">
-                            {r.map((cell, cIdx) => {
-                              const colName = activeTab.result?.columns?.[cIdx]?.name ?? `col_${cIdx + 1}`;
-                              return (
-                                <td
-                                  key={cIdx}
-                                  className="max-w-[260px] px-3 py-2 align-top"
-                                  onDoubleClick={() => copyCellText(cell)}
-                                  title="Double-click to copy cell value"
-                                >
-                                  <ResultCell
-                                    column={colName}
-                                    value={cell}
-                                    onExpand={(title, content) => setExpandedCell({ title, content })}
-                                  />
-                                </td>
-                              );
-                            })}
-                          </tr>
-                        ))
-                      )}
-                    </tbody>
-                  </table>
-                </div>
+                <QueryResultGrid
+                  columns={activeTab.result.columns ?? []}
+                  rows={activeTab.result.rows ?? []}
+                  onCopyCell={copyCellText}
+                  onExpandCell={handleExpandCell}
+                />
               </div>
             )}
           </div>
@@ -797,6 +807,88 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
     </section>
   );
 }
+
+const QueryResultGrid = memo(function QueryResultGrid({
+  columns,
+  rows,
+  onCopyCell,
+  onExpandCell,
+}: {
+  columns: { name: string }[];
+  rows: unknown[][];
+  onCopyCell: (raw: unknown) => void;
+  onExpandCell: (title: string, content: string) => void;
+}) {
+  const virtual = useVirtualRows(rows.length, 36, 16, 560);
+  const colSpan = Math.max(1, columns.length);
+  const visibleRows = virtual.isVirtualized ? rows.slice(virtual.startIndex, virtual.endIndex) : rows;
+
+  return (
+    <div
+      ref={virtual.containerRef}
+      onScroll={virtual.onScroll}
+      className={
+        virtual.isVirtualized
+          ? "max-h-[560px] overflow-auto rounded-md border border-border"
+          : "overflow-x-auto rounded-md border border-border"
+      }
+    >
+      <table className="w-full border-collapse text-left font-mono text-xs">
+        <thead className={virtual.isVirtualized ? "sticky top-0 z-10" : undefined}>
+          <tr className="border-b border-border bg-[#fbfbf9] text-muted-foreground">
+            {columns.map((col, idx) => (
+              <th key={`${col.name}-${idx}`} className="px-3 py-2 font-semibold text-foreground">
+                {col.name}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-border">
+          {rows.length === 0 ? (
+            <tr>
+              <td colSpan={colSpan} className="px-4 py-6 text-center font-sans text-muted-foreground">
+                Query succeeded and returned 0 rows.
+              </td>
+            </tr>
+          ) : (
+            <>
+              {virtual.topPaddingPx > 0 && (
+                <tr aria-hidden="true">
+                  <td colSpan={colSpan} style={{ height: virtual.topPaddingPx, padding: 0, border: 0 }} />
+                </tr>
+              )}
+              {visibleRows.map((r, idx) => {
+                const rIdx = virtual.startIndex + idx;
+                return (
+                  <tr key={rIdx} className="hover:bg-accent/30">
+                    {r.map((cell, cIdx) => {
+                      const colName = columns[cIdx]?.name ?? `col_${cIdx + 1}`;
+                      return (
+                        <td
+                          key={cIdx}
+                          className="max-w-[260px] px-3 py-2 align-top"
+                          onDoubleClick={() => onCopyCell(cell)}
+                          title="Double-click to copy cell value"
+                        >
+                          <ResultCell column={colName} value={cell} onExpand={onExpandCell} />
+                        </td>
+                      );
+                    })}
+                  </tr>
+                );
+              })}
+              {virtual.bottomPaddingPx > 0 && (
+                <tr aria-hidden="true">
+                  <td colSpan={colSpan} style={{ height: virtual.bottomPaddingPx, padding: 0, border: 0 }} />
+                </tr>
+              )}
+            </>
+          )}
+        </tbody>
+      </table>
+    </div>
+  );
+});
 
 function ResultCell({
   column,

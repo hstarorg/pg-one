@@ -250,14 +250,18 @@ func TestCatalogDatabasesSchemasRelationsAndPreviewIntegration(t *testing.T) {
 		t.Fatalf("expected huge int64 string '9007199254740999', got %T (%v)", preview.Rows[0]["external_ledger_id"], preview.Rows[0]["external_ledger_id"])
 	}
 
-	// Filter operators: eq, contains, is_null, not_null
+	// Filter operators: eq, neq, gt, lte, contains, is_null, not_null (preserving typed numeric comparison without ::text cast)
 	for _, opCase := range []struct {
-		col      string
-		op       string
-		val      string
-		wantRows int
+		col        string
+		op         string
+		val        string
+		wantRows   int
+		forbidText bool
 	}{
-		{col: "email", op: "eq", val: "lin.mei@acme.io", wantRows: 1},
+		{col: "email", op: "eq", val: "lin.mei@acme.io", wantRows: 1, forbidText: true},
+		{col: "external_ledger_id", op: "gt", val: "100", wantRows: 2, forbidText: true},
+		{col: "external_ledger_id", op: "lte", val: "108", wantRows: 2, forbidText: true},
+		{col: "external_ledger_id", op: "neq", val: "42", wantRows: 2, forbidText: true},
 		{col: "full_name", op: "contains", val: "lin", wantRows: 1},
 		{col: "note", op: "is_null", wantRows: 1},
 		{col: "note", op: "not_null", wantRows: 2},
@@ -278,7 +282,10 @@ func TestCatalogDatabasesSchemasRelationsAndPreviewIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 		if len(pr.Rows) != opCase.wantRows {
-			t.Fatalf("filter %s %s rows = %d, want %d", opCase.col, opCase.op, len(pr.Rows), opCase.wantRows)
+			t.Fatalf("filter %s %s rows = %d, want %d (sql=%s)", opCase.col, opCase.op, len(pr.Rows), opCase.wantRows, pr.GeneratedSQL)
+		}
+		if opCase.forbidText && strings.Contains(pr.GeneratedSQL, "::text") {
+			t.Fatalf("expected index-friendly typed predicate without ::text cast, got:\n%s", pr.GeneratedSQL)
 		}
 	}
 

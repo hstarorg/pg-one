@@ -244,7 +244,7 @@ func TestSQLiteRestartPersistenceStaticHEADAndFailureHandlingIntegration(t *test
 	assets := fstest.MapFS{
 		"index.html":    {Data: []byte("<!doctype html><title>PGOne</title>")},
 		"favicon.svg":   {Data: []byte("<svg></svg>")},
-		"assets/app.js": {Data: []byte("export default 1;")},
+		"assets/app.js": {Data: []byte("export default 1;\n" + strings.Repeat("// bundle payload line\n", 120))},
 	}
 
 	// Boot #1: initialize admin and sign in
@@ -278,18 +278,25 @@ func TestSQLiteRestartPersistenceStaticHEADAndFailureHandlingIntegration(t *test
 		t.Fatal(err)
 	}
 	_ = favRes.Body.Close()
-	if favRes.StatusCode != http.StatusOK || strings.Contains(favRes.Header.Get("Cache-Control"), "immutable") {
+	if favRes.StatusCode != http.StatusOK || strings.Contains(favRes.Header.Get("Cache-Control"), "immutable") || !strings.Contains(favRes.Header.Get("Cache-Control"), "max-age=86400") {
 		t.Fatalf("unexpected /favicon.svg response: status=%d cache=%q", favRes.StatusCode, favRes.Header.Get("Cache-Control"))
 	}
 
+	rawNoAutoDecompress := &http.Client{
+		Transport: &http.Transport{DisableCompression: true},
+	}
 	assetReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts2.Server.URL+"/assets/app.js", nil)
-	assetRes, err := ts2.Client.Do(assetReq)
+	assetReq.Header.Set("Accept-Encoding", "gzip")
+	assetRes, err := rawNoAutoDecompress.Do(assetReq)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = assetRes.Body.Close()
 	if !strings.Contains(assetRes.Header.Get("Cache-Control"), "immutable") {
 		t.Fatalf("expected immutable Cache-Control on /assets/app.js, got %q", assetRes.Header.Get("Cache-Control"))
+	}
+	if assetRes.Header.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected gzip Content-Encoding on >1KiB static asset, got %q", assetRes.Header.Get("Content-Encoding"))
 	}
 
 	headSpaReq, _ := http.NewRequestWithContext(t.Context(), http.MethodHead, ts2.Server.URL+"/servers", nil)

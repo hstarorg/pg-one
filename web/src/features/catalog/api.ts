@@ -77,9 +77,20 @@ export interface CatalogRelationDetail {
   indexes: CatalogIndex[];
 }
 
+export type PreviewFilterOperator =
+  | "contains"
+  | "eq"
+  | "neq"
+  | "gt"
+  | "gte"
+  | "lt"
+  | "lte"
+  | "is_null"
+  | "not_null";
+
 export interface PreviewFilterInput {
   filterColumn?: string;
-  filterOperator?: "contains" | "eq" | "is_null" | "not_null";
+  filterOperator?: PreviewFilterOperator;
   filterValue?: string;
   sortColumn?: string;
   sortDirection?: "ASC" | "DESC";

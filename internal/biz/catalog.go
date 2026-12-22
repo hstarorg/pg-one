@@ -403,7 +403,7 @@ func (c *Catalog) PreviewRelation(
 		return postgres.PreviewResult{}, ErrRelationNotFound
 	}
 	switch req.FilterOperator {
-	case "", "contains", "eq", "is_null", "not_null":
+	case "", "contains", "eq", "neq", "gt", "gte", "lt", "lte", "is_null", "not_null":
 	default:
 		return postgres.PreviewResult{}, &FieldError{
 			Field:   "filterOperator",

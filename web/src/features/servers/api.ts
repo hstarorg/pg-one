@@ -164,12 +164,36 @@ export function retireServerConnection(serverId: string) {
   });
 }
 
-export async function listServerAuditEvents(serverId: string, limit = 40, signal?: AbortSignal) {
-  const res = await request<{ events: ServerAuditEvent[] }>(
-    `/servers/${encodeURIComponent(serverId)}/audit-events?limit=${limit}`,
+export interface ServerAuditEventPage {
+  events: ServerAuditEvent[];
+  hasMore: boolean;
+  nextCursor?: string;
+}
+
+export async function listServerAuditEventsPage(
+  serverId: string,
+  options?: { action?: string; outcome?: string; cursor?: string; limit?: number },
+  signal?: AbortSignal,
+): Promise<ServerAuditEventPage> {
+  const params = new URLSearchParams();
+  if (options?.action) params.set("action", options.action);
+  if (options?.outcome) params.set("outcome", options.outcome);
+  if (options?.cursor) params.set("cursor", options.cursor);
+  params.set("limit", String(options?.limit ?? 40));
+  const res = await request<{ events: ServerAuditEvent[]; hasMore?: boolean; nextCursor?: string }>(
+    `/servers/${encodeURIComponent(serverId)}/audit-events?${params.toString()}`,
     { signal },
   );
-  return res.events ?? [];
+  return {
+    events: res.events ?? [],
+    hasMore: Boolean(res.hasMore),
+    nextCursor: res.nextCursor,
+  };
+}
+
+export async function listServerAuditEvents(serverId: string, limit = 40, signal?: AbortSignal) {
+  const page = await listServerAuditEventsPage(serverId, { limit }, signal);
+  return page.events;
 }
 
 function readRecentServerId(): string | undefined {

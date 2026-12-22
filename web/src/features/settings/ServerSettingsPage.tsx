@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
 import { APIError, errorMessage } from "@/shared/api/client";
@@ -11,13 +11,14 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import {
   TLS_MODES,
   formatServerAddress,
-  listServerAuditEvents,
+  listServerAuditEventsPage,
   retireServerConnection,
   testServerConnection,
   updateServerConfig,
   type ManagedServer,
   type ProbeDiagnostic,
   type ProbeStageStatus,
+  type ServerAuditEvent,
   type TlsMode,
 } from "../servers/api";
 
@@ -68,13 +69,74 @@ export function ServerSettingsPage({
     setConfirmRetire(false);
   }, [server.id]);
 
-  const auditQueryKey = ["servers", server.id, "audit-events"] as const;
+  const [auditActionFilter, setAuditActionFilter] = useState<string>("__all__");
+  const [auditOutcomeFilter, setAuditOutcomeFilter] = useState<string>("__all__");
+  const [olderAudit, setOlderAudit] = useState<{
+    scopeKey: string;
+    baseTopId: string;
+    events: ServerAuditEvent[];
+    hasMore: boolean;
+    nextCursor?: string;
+  } | null>(null);
+  const [loadingOlderAudit, setLoadingOlderAudit] = useState(false);
+
+  const auditScopeKey = `${server.id}:${auditActionFilter}:${auditOutcomeFilter}`;
+  const auditQueryKey = ["servers", server.id, "audit-events", auditActionFilter, auditOutcomeFilter] as const;
   const auditQuery = useQuery({
     queryKey: auditQueryKey,
-    queryFn: ({ signal }) => listServerAuditEvents(server.id, 40, signal),
+    queryFn: ({ signal }) =>
+      listServerAuditEventsPage(
+        server.id,
+        {
+          action: auditActionFilter === "__all__" ? undefined : auditActionFilter,
+          outcome: auditOutcomeFilter === "__all__" ? undefined : auditOutcomeFilter,
+          limit: 40,
+        },
+        signal,
+      ),
     staleTime: 5_000,
   });
-  const auditEvents = auditQuery.data ?? [];
+
+  const firstAuditPage = auditQuery.data;
+  const baseAuditTopId = firstAuditPage?.events[0]?.id ?? "";
+  const validOlderAudit =
+    olderAudit && olderAudit.scopeKey === auditScopeKey && olderAudit.baseTopId === baseAuditTopId ? olderAudit : null;
+
+  const auditEvents = useMemo(() => {
+    const base = firstAuditPage?.events ?? [];
+    if (!validOlderAudit || validOlderAudit.events.length === 0) return base;
+    const seen = new Set(base.map((e) => e.id));
+    return [...base, ...validOlderAudit.events.filter((e) => !seen.has(e.id))];
+  }, [firstAuditPage?.events, validOlderAudit]);
+
+  const auditHasMore = validOlderAudit ? validOlderAudit.hasMore : Boolean(firstAuditPage?.hasMore);
+  const auditNextCursor = validOlderAudit ? validOlderAudit.nextCursor : firstAuditPage?.nextCursor;
+
+  async function handleLoadOlderAudit() {
+    if (!auditNextCursor || loadingOlderAudit) return;
+    setLoadingOlderAudit(true);
+    try {
+      const nextPage = await listServerAuditEventsPage(server.id, {
+        action: auditActionFilter === "__all__" ? undefined : auditActionFilter,
+        outcome: auditOutcomeFilter === "__all__" ? undefined : auditOutcomeFilter,
+        cursor: auditNextCursor,
+        limit: 40,
+      });
+      setOlderAudit((prev) => {
+        const existing =
+          prev && prev.scopeKey === auditScopeKey && prev.baseTopId === baseAuditTopId ? prev.events : [];
+        return {
+          scopeKey: auditScopeKey,
+          baseTopId: baseAuditTopId,
+          events: [...existing, ...nextPage.events],
+          hasMore: nextPage.hasMore,
+          nextCursor: nextPage.nextCursor,
+        };
+      });
+    } finally {
+      setLoadingOlderAudit(false);
+    }
+  }
 
   const needsCa = tlsMode === "verify-ca" || tlsMode === "verify-full";
 
@@ -474,36 +536,108 @@ export function ServerSettingsPage({
 
           {/* 2. Persisted Server Audit Events */}
           <section className="rounded-lg border border-border bg-card" aria-labelledby="audit-log-heading">
-            <div className="border-b border-border px-5 py-3.5">
-              <h2 id="audit-log-heading" className="font-semibold">
-                Server operation events ({auditEvents.length})
-              </h2>
-              <p className="text-xs text-muted-foreground">Append-only SQLite audit log with credential redaction</p>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-5 py-3.5">
+              <div>
+                <h2 id="audit-log-heading" className="font-semibold">
+                  Server operation events ({auditEvents.length}
+                  {auditHasMore ? "+" : ""})
+                </h2>
+                <p className="text-xs text-muted-foreground">Append-only SQLite audit log with credential redaction</p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Select
+                  value={auditActionFilter}
+                  onValueChange={(v) => {
+                    if (v) setAuditActionFilter(v);
+                  }}
+                >
+                  <SelectTrigger className="h-7 w-28 bg-card text-[11px]" aria-label="Filter audit events by category">
+                    <SelectValue>
+                      {(val: string | null) => {
+                        switch (val) {
+                          case "server.":
+                            return "Server";
+                          case "role.":
+                            return "Roles";
+                          case "ticket.":
+                            return "Tickets";
+                          case "backup.":
+                            return "Backups";
+                          default:
+                            return "All actions";
+                        }
+                      }}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__all__">All actions</SelectItem>
+                    <SelectItem value="server.">Server</SelectItem>
+                    <SelectItem value="role.">Roles</SelectItem>
+                    <SelectItem value="ticket.">Tickets</SelectItem>
+                    <SelectItem value="backup.">Backups</SelectItem>
+                  </SelectContent>
+                </Select>
+                <Select
+                  value={auditOutcomeFilter}
+                  onValueChange={(v) => {
+                    if (v) setAuditOutcomeFilter(v);
+                  }}
+                >
+                  <SelectTrigger className="h-7 w-28 bg-card text-[11px]" aria-label="Filter audit events by outcome">
+                    <SelectValue>
+                      {(val: string | null) =>
+                        val === "succeeded" ? "Succeeded" : val === "failed" ? "Failed" : "All outcomes"
+                      }
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__all__">All outcomes</SelectItem>
+                    <SelectItem value="succeeded">Succeeded</SelectItem>
+                    <SelectItem value="failed">Failed</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
             </div>
             {auditQuery.isLoading ? (
               <p className="px-5 py-4 text-xs text-muted-foreground">Loading audit events…</p>
             ) : auditEvents.length === 0 ? (
               <p className="px-5 py-4 text-xs text-muted-foreground">
-                No audited operations recorded for this server yet.
+                No audited operations matched the selected filters.
               </p>
             ) : (
-              <ul className="max-h-72 divide-y divide-border overflow-y-auto text-xs">
-                {auditEvents.map((evt) => (
-                  <li key={evt.id} className="px-5 py-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5">
-                        <span className="font-mono font-semibold">{evt.action}</span>
-                        {evt.outcome === "failed" && <Badge variant="error">failed</Badge>}
+              <>
+                <ul className="max-h-72 divide-y divide-border overflow-y-auto text-xs">
+                  {auditEvents.map((evt) => (
+                    <li key={evt.id} className="px-5 py-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-mono font-semibold">{evt.action}</span>
+                          {evt.outcome === "failed" && <Badge variant="error">failed</Badge>}
+                        </div>
+                        <Badge variant="mono">{evt.actor}</Badge>
                       </div>
-                      <Badge variant="mono">{evt.actor}</Badge>
-                    </div>
-                    <p className="mt-1 text-muted-foreground">{evt.detail}</p>
-                    <p className="mt-0.5 font-mono text-[10px] text-muted-foreground">
-                      {evt.target} · {new Date(evt.createdAt).toLocaleString()}
-                    </p>
-                  </li>
-                ))}
-              </ul>
+                      <p className="mt-1 text-muted-foreground">{evt.detail}</p>
+                      <p className="mt-0.5 font-mono text-[10px] text-muted-foreground">
+                        {evt.target} · {new Date(evt.createdAt).toLocaleString()}
+                      </p>
+                    </li>
+                  ))}
+                </ul>
+                {auditHasMore && (
+                  <div className="border-t border-border px-5 py-2.5">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      className="w-full"
+                      disabled={loadingOlderAudit}
+                      onClick={() => void handleLoadOlderAudit()}
+                    >
+                      {loadingOlderAudit ? "Loading…" : "Load older events"}
+                    </Button>
+                  </div>
+                )}
+              </>
             )}
           </section>
 

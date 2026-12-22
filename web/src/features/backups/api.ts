@@ -176,9 +176,36 @@ export interface BackupOverview {
   schedules: BackupScheduleItem[];
   sets: BackupSetItem[];
   runs: BackupRunItem[];
+  runsHasMore?: boolean;
+  runsNextCursor?: string;
   hasFullBackup: boolean;
   awaitingReconcile: boolean;
   archiveConfigSnippet: string;
+}
+
+export interface BackupRunPage {
+  runs: BackupRunItem[];
+  hasMore: boolean;
+  nextCursor?: string;
+}
+
+export async function listServerBackupRunsPage(
+  serverId: string,
+  options?: { cursor?: string; limit?: number },
+  signal?: AbortSignal,
+): Promise<BackupRunPage> {
+  const params = new URLSearchParams();
+  if (options?.cursor) params.set("cursor", options.cursor);
+  params.set("limit", String(options?.limit ?? 30));
+  const res = await request<{ runs: BackupRunItem[]; hasMore?: boolean; nextCursor?: string }>(
+    `/servers/${encodeURIComponent(serverId)}/backup/runs?${params.toString()}`,
+    { signal },
+  );
+  return {
+    runs: res.runs ?? [],
+    hasMore: Boolean(res.hasMore),
+    nextCursor: res.nextCursor,
+  };
 }
 
 export function getServerBackupOverview(serverId: string, signal?: AbortSignal) {

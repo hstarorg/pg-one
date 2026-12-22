@@ -50,6 +50,16 @@ test("create database and schema, preview rows, run read-only SQL workbench, and
   await expect(page.getByRole("region", { name: "Execution plan" })).toContainText("Node Type");
 
   const sqlEditor = page.getByRole("textbox", { name: "SQL query editor" });
+  await sqlEditor.fill("SELECT (-49.50)::numeric AS balance, '=CMD()' AS unsafe_cell;");
+  await page.getByRole("button", { name: "Run read-only query" }).click();
+  await expect(page.getByText("-49.50")).toBeVisible();
+  const signedCsvDownload = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Export CSV" }).click();
+  const signedCsv = await signedCsvDownload;
+  const signedCsvText = await readFile(await signedCsv.path(), "utf8");
+  expect(signedCsvText).toContain('"-49.50"');
+  expect(signedCsvText).toContain('"\'=CMD()"');
+
   await sqlEditor.fill("SELECT public.customers.em");
   await sqlEditor.press("End");
   await sqlEditor.press("Control+Space");

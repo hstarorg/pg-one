@@ -1,21 +1,39 @@
 import { expect, test, uniqueSuffix } from "../fixtures";
 
-test("create LOGIN role, apply app_ro grant template, and record tagged tickets with redacted password SQL", async ({
+test("create LOGIN and NOLOGIN group roles, manage memberships, apply app_ro grant template, and redact password SQL", async ({
   authedPage: page,
 }) => {
+  const groupName = `readers_grp_${uniqueSuffix()}`;
   const roleName = `report_bot_${uniqueSuffix()}`;
   const secretPass = "ReportBot88!Secret";
 
-  // 1. Navigate to Roles & Grants and create a SCRAM-SHA-256 LOGIN role
+  // 1. Navigate to Roles & Grants and create a NOLOGIN group role first
   await page.getByRole("link", { name: "Roles & Grants", exact: true }).click();
   await expect(page).toHaveURL(/\/roles$/);
 
+  await page.getByRole("button", { name: "Create role" }).click();
+  await page.getByLabel("Role name").fill(groupName);
+  await page.getByRole("checkbox", { name: /Allow direct client login/ }).click();
+  await expect(page.getByLabel("Initial password")).not.toBeVisible();
+  await page.getByRole("button", { name: "Create role", exact: true }).last().click();
+  await expect(page).toHaveURL(/\/roles\/\d+$/);
+  await expect(page.getByRole("heading", { name: groupName })).toBeVisible();
+
+  // 2. Create a SCRAM-SHA-256 LOGIN role and grant + revoke membership in the NOLOGIN group role
   await page.getByRole("button", { name: "Create role" }).click();
   await page.getByLabel("Role name").fill(roleName);
   await page.getByLabel("Initial password").fill(secretPass);
   await page.getByRole("button", { name: "Create role", exact: true }).last().click();
   await expect(page).toHaveURL(/\/roles\/\d+$/);
   await expect(page.getByRole("heading", { name: roleName })).toBeVisible();
+
+  await page.getByRole("combobox", { name: "Select group role" }).click();
+  await page.getByRole("option", { name: new RegExp(`^${groupName}`) }).click();
+  await page.getByRole("button", { name: "Add membership" }).click();
+  await expect(page.getByText(`Added "${roleName}" to role "${groupName}".`)).toBeVisible();
+
+  await page.getByRole("button", { name: `Revoke membership in ${groupName}` }).click();
+  await expect(page.getByText(`Revoked "${groupName}" membership from "${roleName}".`)).toBeVisible();
 
   // 2. Apply app_ro template (granting CONNECT, USAGE, SELECT, default privileges, and bound search_path)
   await page.getByRole("button", { name: "Grant template" }).click();

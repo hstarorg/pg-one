@@ -16,10 +16,20 @@ import { SavedQueries } from "./SavedQueries";
 import { downloadQueryCSV } from "./csv";
 import {
   cancelRunningQuery,
-  listServerQueryHistory,
+  listServerQueryHistoryPage,
   runReadOnlyQuery,
+  type QueryHistoryItem,
   type QuerySessionMode,
 } from "./api";
+
+const INITIAL_TAB_BOILERPLATE_SQL =
+  "SELECT current_database(), current_user, current_setting('transaction_read_only') AS read_only, now();";
+const NEW_TAB_BOILERPLATE_SQL = "SELECT current_database(), current_user, now();";
+
+function isBoilerplateOrEmptySql(raw: string): boolean {
+  const trimmed = raw.trim();
+  return trimmed === "" || trimmed === INITIAL_TAB_BOILERPLATE_SQL || trimmed === NEW_TAB_BOILERPLATE_SQL;
+}
 
 function quoteIdent(ident: string) {
   return /^[a-z_][a-z0-9_]*$/.test(ident) ? ident : `"${ident.replace(/"/g, '""')}"`;
@@ -49,7 +59,7 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
     serverName: server.name,
     databaseId: defaultDb?.id ?? "",
     databaseName: defaultDb?.name ?? server.maintenanceDatabase,
-    sql: "SELECT current_database(), current_user, current_setting('transaction_read_only') AS read_only, now();",
+    sql: INITIAL_TAB_BOILERPLATE_SQL,
   }), [server.id, server.name, server.maintenanceDatabase, defaultDb]);
 
   useEffect(() => {
@@ -127,12 +137,13 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
     return Object.fromEntries(schemas);
   }, [dbRelations]);
 
-  // 3. Live Persisted Query History (30-day retention in SQLite)
+  // 3. Live Persisted Query History (30-day retention in SQLite, cursor-paginated)
+  const historyScopeKey = `${server.id}:${historyDbFilter}`;
   const historyQueryKey = ["queries", server.id, "history", historyDbFilter] as const;
   const historyQuery = useQuery({
     queryKey: historyQueryKey,
     queryFn: ({ signal }) =>
-      listServerQueryHistory(
+      listServerQueryHistoryPage(
         server.id,
         {
           databaseId: historyDbFilter === "__all__" ? undefined : historyDbFilter,
@@ -143,6 +154,59 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
     staleTime: 5_000,
   });
 
+  const [olderHistory, setOlderHistory] = useState<{
+    scopeKey: string;
+    baseTopId: string;
+    items: QueryHistoryItem[];
+    hasMore: boolean;
+    nextCursor?: string;
+  } | null>(null);
+  const [loadingOlderHistory, setLoadingOlderHistory] = useState(false);
+
+  const firstHistoryPage = historyQuery.data;
+  const baseHistoryTopId = firstHistoryPage?.items[0]?.id ?? "";
+  const validOlderHistory =
+    olderHistory && olderHistory.scopeKey === historyScopeKey && olderHistory.baseTopId === baseHistoryTopId
+      ? olderHistory
+      : null;
+
+  const historyItems = useMemo(() => {
+    const base = firstHistoryPage?.items ?? [];
+    if (!validOlderHistory || validOlderHistory.items.length === 0) return base;
+    const seen = new Set(base.map((i) => i.id));
+    return [...base, ...validOlderHistory.items.filter((i) => !seen.has(i.id))];
+  }, [firstHistoryPage?.items, validOlderHistory]);
+
+  const historyHasMore = validOlderHistory ? validOlderHistory.hasMore : Boolean(firstHistoryPage?.hasMore);
+  const historyNextCursor = validOlderHistory ? validOlderHistory.nextCursor : firstHistoryPage?.nextCursor;
+
+  async function handleLoadOlderHistory() {
+    if (!historyNextCursor || loadingOlderHistory) return;
+    setLoadingOlderHistory(true);
+    try {
+      const nextPage = await listServerQueryHistoryPage(server.id, {
+        databaseId: historyDbFilter === "__all__" ? undefined : historyDbFilter,
+        cursor: historyNextCursor,
+        limit: 25,
+      });
+      setOlderHistory((prev) => {
+        const existing =
+          prev && prev.scopeKey === historyScopeKey && prev.baseTopId === baseHistoryTopId ? prev.items : [];
+        return {
+          scopeKey: historyScopeKey,
+          baseTopId: baseHistoryTopId,
+          items: [...existing, ...nextPage.items],
+          hasMore: nextPage.hasMore,
+          nextCursor: nextPage.nextCursor,
+        };
+      });
+    } finally {
+      setLoadingOlderHistory(false);
+    }
+  }
+
+  const nextTabSeqRef = useRef(1);
+
   function makeClientId(prefix: string): string {
     if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
       return `${prefix}_${crypto.randomUUID()}`;
@@ -152,20 +216,29 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
   }
 
   function addTab() {
-    const idx = tabs.length + 1;
+    flushPendingSql();
     const id = makeClientId("tab");
-    setTabs((prev) => [
-      ...prev,
-      {
-        id,
-        title: `Query ${idx}`,
-        serverId: server.id,
-        serverName: server.name,
-        databaseId: defaultDb?.id ?? "",
-        databaseName: defaultDb?.name ?? server.maintenanceDatabase,
-        sql: "SELECT current_database(), current_user, now();",
-      },
-    ]);
+    setTabs((prev) => {
+      let maxNum = nextTabSeqRef.current;
+      for (const t of prev) {
+        const m = /^Query (\d+)$/.exec(t.title);
+        if (m) maxNum = Math.max(maxNum, Number(m[1]));
+      }
+      const nextNum = maxNum + 1;
+      nextTabSeqRef.current = nextNum;
+      return [
+        ...prev,
+        {
+          id,
+          title: `Query ${nextNum}`,
+          serverId: server.id,
+          serverName: server.name,
+          databaseId: defaultDb?.id ?? "",
+          databaseName: defaultDb?.name ?? server.maintenanceDatabase,
+          sql: NEW_TAB_BOILERPLATE_SQL,
+        },
+      ];
+    });
     setActiveTabId(id);
   }
 
@@ -684,11 +757,29 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                   <li key={rel.oid} className="flex items-center justify-between gap-2">
                     <button
                       type="button"
-                      onClick={() =>
-                        updateActiveTab({
-                          sql: `SELECT *\n  FROM ${quoteIdent(rel.schema)}.${quoteIdent(rel.name)}\n LIMIT 50;`,
-                        })
-                      }
+                      onClick={() => {
+                        flushPendingSql();
+                        const nextSql = `SELECT *\n  FROM ${quoteIdent(rel.schema)}.${quoteIdent(rel.name)}\n LIMIT 50;`;
+                        const liveSql = editorRef.current?.state.doc.toString() ?? activeTab.sql;
+                        if (isBoilerplateOrEmptySql(liveSql)) {
+                          updateActiveTab({ sql: nextSql });
+                          return;
+                        }
+                        const id = makeClientId("tab");
+                        setTabs((prev) => [
+                          ...prev,
+                          {
+                            id,
+                            title: `${rel.schema}.${rel.name}`,
+                            serverId: activeTab.serverId,
+                            serverName: activeTab.serverName,
+                            databaseId: effectiveDatabaseId,
+                            databaseName: effectiveDatabaseName,
+                            sql: nextSql,
+                          },
+                        ]);
+                        setActiveTabId(id);
+                      }}
                       className="truncate font-mono text-primary hover:underline"
                     >
                       {rel.schema}.{rel.name}
@@ -730,55 +821,72 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
 
             {historyQuery.isLoading ? (
               <p className="mt-2.5 text-xs text-muted-foreground">Loading query history…</p>
-            ) : (historyQuery.data ?? []).length === 0 ? (
+            ) : historyItems.length === 0 ? (
               <p className="mt-2.5 text-xs text-muted-foreground">No queries recorded on this server yet.</p>
             ) : (
-              <ul className="mt-2.5 max-h-80 divide-y divide-border overflow-y-auto text-xs">
-                {(historyQuery.data ?? []).map((item) => (
-                  <li key={item.id} className="py-2.5 first:pt-0 last:pb-0">
-                    <div className="flex items-center justify-between gap-1.5">
-                      <div className="flex items-center gap-1.5">
-                        <Badge
-                          variant={
-                            item.status === "succeeded"
-                              ? "ok"
-                              : item.status === "cancelled"
-                                ? "warn"
-                                : "error"
-                          }
-                        >
-                          {item.status}
-                        </Badge>
-                        {item.kind === "preview" && <Badge variant="mono">preview</Badge>}
-                        {item.explained && <Badge variant="mono">explain</Badge>}
+              <>
+                <ul className="mt-2.5 max-h-80 divide-y divide-border overflow-y-auto text-xs">
+                  {historyItems.map((item) => (
+                    <li key={item.id} className="py-2.5 first:pt-0 last:pb-0">
+                      <div className="flex items-center justify-between gap-1.5">
+                        <div className="flex items-center gap-1.5">
+                          <Badge
+                            variant={
+                              item.status === "succeeded"
+                                ? "ok"
+                                : item.status === "cancelled"
+                                  ? "warn"
+                                  : "error"
+                            }
+                          >
+                            {item.status}
+                          </Badge>
+                          {item.kind === "preview" && <Badge variant="mono">preview</Badge>}
+                          {item.explained && <Badge variant="mono">explain</Badge>}
+                        </div>
+                        <span className="font-mono text-[10px] text-muted-foreground">
+                          {item.databaseName} · {item.durationMs}ms
+                        </span>
                       </div>
-                      <span className="font-mono text-[10px] text-muted-foreground">
-                        {item.databaseName} · {item.durationMs}ms
-                      </span>
-                    </div>
-                    <p className="mt-1 line-clamp-2 font-mono text-[11px] text-foreground">{item.sqlText}</p>
-                    <button
+                      <p className="mt-1 line-clamp-2 font-mono text-[11px] text-foreground">{item.sqlText}</p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          flushPendingSql();
+                          const id = makeClientId("tab");
+                          setTabs((current) => [...current, {
+                            id,
+                            title: "History · " + item.databaseName,
+                            serverId: server.id,
+                            serverName: server.name,
+                            databaseId: item.databaseId,
+                            databaseName: item.databaseName,
+                            sql: item.sqlText,
+                          }]);
+                          setActiveTabId(id);
+                        }}
+                        className="mt-1 text-[11px] font-semibold text-primary hover:underline"
+                      >
+                        Load into editor
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+                {historyHasMore && (
+                  <div className="mt-2.5 border-t border-border pt-2.5">
+                    <Button
                       type="button"
-                      onClick={() => {
-                        const id = makeClientId("tab");
-                        setTabs((current) => [...current, {
-                          id,
-                          title: "History · " + item.databaseName,
-                          serverId: server.id,
-                          serverName: server.name,
-                          databaseId: item.databaseId,
-                          databaseName: item.databaseName,
-                          sql: item.sqlText,
-                        }]);
-                        setActiveTabId(id);
-                      }}
-                      className="mt-1 text-[11px] font-semibold text-primary hover:underline"
+                      variant="outline"
+                      size="xs"
+                      className="w-full"
+                      disabled={loadingOlderHistory}
+                      onClick={() => void handleLoadOlderHistory()}
                     >
-                      Load into editor
-                    </button>
-                  </li>
-                ))}
-              </ul>
+                      {loadingOlderHistory ? "Loading…" : "Load older queries"}
+                    </Button>
+                  </div>
+                )}
+              </>
             )}
           </section>
         </aside>

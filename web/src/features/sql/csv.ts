@@ -1,8 +1,18 @@
+const SIGNED_NUMERIC_LITERAL_RE = /^\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\s*$/;
+
+function shouldEscapeFormula(value: unknown, text: string): boolean {
+  if (typeof value !== "string") return false;
+  if (!/^[\s\t\r]*[=+\-@]/.test(text)) return false;
+  // PostgreSQL numeric/decimal/bigint columns arrive as strings (e.g. "-49.50"); keep pure numbers intact.
+  if (SIGNED_NUMERIC_LITERAL_RE.test(text)) return false;
+  return true;
+}
+
 function csvField(value: unknown): string {
   if (value === null || value === undefined) return "";
   let text = typeof value === "object" ? JSON.stringify(value) : String(value);
-  // Spreadsheet imports can interpret text starting with a formula marker.
-  if (typeof value === "string" && /^[\s]*[=+\-@]/.test(text)) text = "'" + text;
+  // Spreadsheet imports can interpret non-numeric text starting with a formula marker.
+  if (shouldEscapeFormula(value, text)) text = "'" + text;
   return '"' + text.replaceAll('"', '""') + '"';
 }
 

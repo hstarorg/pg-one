@@ -33,6 +33,7 @@ export function Shell({
   username,
   onSignOut,
   activeServer,
+  serverCount = 0,
   showServerNav = false,
   children,
 }: {
@@ -40,12 +41,26 @@ export function Shell({
   username?: string;
   onSignOut?: () => void;
   activeServer?: ManagedServer;
+  serverCount?: number;
   showServerNav?: boolean;
   children: ReactNode;
 }) {
   const navigate = useNavigate();
   const base = activeServer ? serverPath(activeServer.id) : "";
   const displayName = username ?? "admin";
+  const showSwitchControl = serverCount > 1;
+  const serverDotClass =
+    activeServer?.probe?.overall === "error"
+      ? "bg-destructive"
+      : activeServer?.probe?.overall === "ok"
+        ? "bg-[#1b6539]"
+        : "bg-[#b45309]";
+  const serverStatusTitle =
+    activeServer?.probe?.overall === "error"
+      ? "Last connection check failed"
+      : activeServer?.probe?.overall === "ok"
+        ? "Connection verified"
+        : "Connection not verified yet";
 
   return (
     <div className="shell">
@@ -59,11 +74,18 @@ export function Shell({
               <Link
                 className="flex min-h-9 min-w-0 max-w-full items-center gap-3 rounded-md border border-border bg-card px-3 text-sm hover:bg-accent"
                 to="/servers"
-                aria-label={`Switch server, current server ${activeServer.name}`}
+                title={serverStatusTitle}
+                aria-label={
+                  showSwitchControl
+                    ? `Switch server, current server ${activeServer.name}`
+                    : `Current server ${activeServer.name}`
+                }
               >
-                <span className="size-2 shrink-0 rounded-full bg-[#1b6539]" aria-hidden="true" />
+                <span className={`size-2 shrink-0 rounded-full ${serverDotClass}`} aria-hidden="true" />
                 <span className="min-w-0 truncate font-semibold">{activeServer.name}</span>
-                <span className="shrink-0 border-l border-border pl-3 text-primary">Switch</span>
+                {showSwitchControl && (
+                  <span className="shrink-0 border-l border-border pl-3 text-primary">Switch</span>
+                )}
               </Link>
             )}
           </div>
@@ -105,6 +127,9 @@ export function Shell({
                     </DropdownMenuLabel>
                   </DropdownMenuGroup>
                   <DropdownMenuSeparator />
+                  <DropdownMenuItem onClick={() => navigate("/servers")}>
+                    PostgreSQL servers
+                  </DropdownMenuItem>
                   <DropdownMenuItem onClick={() => navigate("/account")}>
                     Account settings
                   </DropdownMenuItem>

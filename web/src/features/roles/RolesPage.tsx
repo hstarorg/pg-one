@@ -15,9 +15,11 @@ import {
   applyServerRoleGrantTemplate,
   createServerRole,
   getServerRole,
+  grantServerRoleMembership,
   listServerRoles,
   resetServerRolePassword,
   revokeServerRoleGrant,
+  revokeServerRoleMembership,
   updateServerRoleLogin,
   type AppRoleTemplate,
   type RoleDatabaseSetting,
@@ -74,9 +76,14 @@ export function RolesPage({ server }: { server: ManagedServer }) {
   // Create Role Modal state
   const [createOpen, setCreateOpen] = useState(false);
   const [roleName, setRoleName] = useState("");
+  const [newRoleCanLogin, setNewRoleCanLogin] = useState(true);
   const [initialPassword, setInitialPassword] = useState("");
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState("");
+
+  // Role Membership state
+  const [membershipSelection, setMembershipSelection] = useState<string>("");
+  const [mutatingMembership, setMutatingMembership] = useState<string | null>(null);
 
   // Reset Password Modal state
   const [resetOpen, setResetOpen] = useState(false);
@@ -168,6 +175,22 @@ export function RolesPage({ server }: { server: ManagedServer }) {
     return out;
   }
 
+  const assignableGroupRoles = useMemo(() => {
+    if (!selectedRole) return [];
+    const currentMemberships = new Set(selectedRole.memberOf);
+    return roles
+      .filter((r) => !r.isSuperuser && r.name !== selectedRole.name && !currentMemberships.has(r.name))
+      .sort((a, b) => Number(a.canLogin) - Number(b.canLogin) || a.name.localeCompare(b.name));
+  }, [roles, selectedRole]);
+
+  useEffect(() => {
+    if (assignableGroupRoles.length === 0) {
+      setMembershipSelection("");
+    } else if (!assignableGroupRoles.some((r) => r.name === membershipSelection)) {
+      setMembershipSelection(assignableGroupRoles[0]!.name);
+    }
+  }, [assignableGroupRoles, membershipSelection]);
+
   async function handleCreateRole(e: FormEvent) {
     e.preventDefault();
     const trimmed = roleName.trim();
@@ -177,22 +200,57 @@ export function RolesPage({ server }: { server: ManagedServer }) {
     try {
       const created = await createServerRole(server.id, {
         name: trimmed,
-        canLogin: true,
-        password: initialPassword,
+        canLogin: newRoleCanLogin,
+        password: newRoleCanLogin ? initialPassword : undefined,
       });
       await refreshRolesAndAudit(created.oid);
       setCreateOpen(false);
       setRoleName("");
+      setNewRoleCanLogin(true);
       setInitialPassword("");
       setErrorBanner("");
       setFeedbackBanner(
-        `Created LOGIN role "${created.name}" using SCRAM-SHA-256 verifier. Click "Grant template" to scope its database or schema privileges.`,
+        newRoleCanLogin
+          ? `Created LOGIN role "${created.name}" using SCRAM-SHA-256 verifier. Click "Grant template" to scope its database or schema privileges.`
+          : `Created NOLOGIN group role "${created.name}". Assign shared privileges via "Grant template", then add LOGIN roles as members.`,
       );
       navigate(`${base}/roles/${created.oid}`);
     } catch (cause) {
       setCreateError(errorMessage(cause));
     } finally {
       setCreating(false);
+    }
+  }
+
+  async function handleGrantMembership() {
+    if (!selectedRole || selectedRole.isSuperuser || !membershipSelection) return;
+    setErrorBanner("");
+    setMutatingMembership(membershipSelection);
+    try {
+      const updated = await grantServerRoleMembership(server.id, selectedRole.oid, membershipSelection);
+      queryClient.setQueryData(["roles", server.id, "detail", selectedRole.oid], updated);
+      await refreshRolesAndAudit(selectedRole.oid);
+      setFeedbackBanner(`Added "${selectedRole.name}" to role "${membershipSelection}".`);
+    } catch (cause) {
+      setErrorBanner(errorMessage(cause));
+    } finally {
+      setMutatingMembership(null);
+    }
+  }
+
+  async function handleRevokeMembership(groupRole: string) {
+    if (!selectedRole || selectedRole.isSuperuser) return;
+    setErrorBanner("");
+    setMutatingMembership(groupRole);
+    try {
+      const updated = await revokeServerRoleMembership(server.id, selectedRole.oid, groupRole);
+      queryClient.setQueryData(["roles", server.id, "detail", selectedRole.oid], updated);
+      await refreshRolesAndAudit(selectedRole.oid);
+      setFeedbackBanner(`Revoked "${groupRole}" membership from "${selectedRole.name}".`);
+    } catch (cause) {
+      setErrorBanner(errorMessage(cause));
+    } finally {
+      setMutatingMembership(null);
     }
   }
 
@@ -622,19 +680,70 @@ export function RolesPage({ server }: { server: ManagedServer }) {
                     ))}
                   </ul>
                 )}
-                {selectedRole.memberOf.length > 0 && (
-                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                <div className="mt-2.5 grid gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <span className="text-muted-foreground">Inherited roles:</span>
-                    {selectedRole.memberOf.map((grp) => (
-                      <span
-                        key={grp}
-                        className="inline-flex items-center rounded border border-border bg-card px-2 py-0.5 font-mono text-[11px]"
-                      >
-                        {grp}
-                      </span>
-                    ))}
+                    {selectedRole.memberOf.length === 0 ? (
+                      <span className="text-[11px] text-muted-foreground">none</span>
+                    ) : (
+                      selectedRole.memberOf.map((grp) => (
+                        <span
+                          key={grp}
+                          className="inline-flex items-center gap-1.5 rounded border border-border bg-card px-2 py-0.5 font-mono text-[11px]"
+                        >
+                          <span>{grp}</span>
+                          {!selectedRole.isSuperuser && (
+                            <button
+                              type="button"
+                              disabled={mutatingMembership !== null}
+                              onClick={() => void handleRevokeMembership(grp)}
+                              className="text-muted-foreground hover:text-destructive"
+                              aria-label={`Revoke membership in ${grp}`}
+                              title={`Revoke ${grp} membership`}
+                            >
+                              ×
+                            </button>
+                          )}
+                        </span>
+                      ))
+                    )}
                   </div>
-                )}
+                  {!selectedRole.isSuperuser && assignableGroupRoles.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Select
+                        value={membershipSelection || null}
+                        onValueChange={(val) => {
+                          if (val) setMembershipSelection(val);
+                        }}
+                      >
+                        <SelectTrigger
+                          className="h-7 w-44 bg-card font-mono text-[11px]"
+                          aria-label="Select group role"
+                        >
+                          <SelectValue>{() => membershipSelection || "Select role"}</SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          {assignableGroupRoles.map((r) => (
+                            <SelectItem key={r.oid} value={r.name}>
+                              <span className="font-mono">
+                                {r.name} {!r.canLogin ? "(group)" : ""}
+                              </span>
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        disabled={!membershipSelection || mutatingMembership !== null}
+                        onClick={() => void handleGrantMembership()}
+                      >
+                        {mutatingMembership === membershipSelection ? "Adding…" : "Add membership"}
+                      </Button>
+                    </div>
+                  )}
+                </div>
               </div>
 
               <div>
@@ -771,8 +880,9 @@ export function RolesPage({ server }: { server: ManagedServer }) {
           <div>
             <DialogTitle>Create PostgreSQL user role</DialogTitle>
             <DialogDescription className="mt-1">
-              Creates a standard non-superuser <code className="font-mono text-xs">LOGIN</code> role authenticated via
-              SCRAM-SHA-256. Sensitive attributes (SUPERUSER, REPLICATION, BYPASSRLS) are never granted from the Web UI.
+              Creates a non-superuser <code className="font-mono text-xs">LOGIN</code> role (authenticated via
+              SCRAM-SHA-256) or a <code className="font-mono text-xs">NOLOGIN</code> group role. Sensitive attributes
+              (SUPERUSER, REPLICATION, BYPASSRLS) are never granted from the Web UI.
             </DialogDescription>
           </div>
           <form onSubmit={(e) => void handleCreateRole(e)} className="grid gap-4">
@@ -782,38 +892,61 @@ export function RolesPage({ server }: { server: ManagedServer }) {
                 id="new-role-name"
                 value={roleName}
                 onChange={(e) => setRoleName(e.target.value)}
-                placeholder="blog_owner / blog_rw / blog_ro"
+                placeholder="blog_owner / blog_rw / analytics_grp"
                 className="font-mono"
                 maxLength={63}
                 required
               />
             </div>
 
-            <div className="field">
-              <div className="flex items-center justify-between gap-2">
-                <Label htmlFor="new-role-pass">Initial password</Label>
-                <button
-                  type="button"
-                  className="text-xs font-semibold text-primary hover:underline"
-                  onClick={() => {
-                    const generated = generateRandomClientPassword();
-                    setInitialPassword(generated);
-                    void navigator.clipboard?.writeText(generated);
-                  }}
-                >
-                  Generate &amp; copy random
-                </button>
-              </div>
-              <Input
-                id="new-role-pass"
-                type="password"
-                value={initialPassword}
-                onChange={(e) => setInitialPassword(e.target.value)}
-                placeholder="At least 8 characters (transmitted once)"
-                autoComplete="new-password"
-                required
+            <Label htmlFor="new-role-can-login" className="flex cursor-pointer items-center gap-2 text-xs">
+              <Checkbox
+                id="new-role-can-login"
+                checked={newRoleCanLogin}
+                onCheckedChange={(checked) => {
+                  const next = Boolean(checked);
+                  setNewRoleCanLogin(next);
+                  if (!next) setInitialPassword("");
+                }}
               />
-            </div>
+              <span>
+                Allow direct client login (<code className="font-mono">LOGIN</code>) — uncheck for a{" "}
+                <code className="font-mono">NOLOGIN</code> group role
+              </span>
+            </Label>
+
+            {newRoleCanLogin ? (
+              <div className="field">
+                <div className="flex items-center justify-between gap-2">
+                  <Label htmlFor="new-role-pass">Initial password</Label>
+                  <button
+                    type="button"
+                    className="text-xs font-semibold text-primary hover:underline"
+                    onClick={() => {
+                      const generated = generateRandomClientPassword();
+                      setInitialPassword(generated);
+                      void navigator.clipboard?.writeText(generated);
+                    }}
+                  >
+                    Generate &amp; copy random
+                  </button>
+                </div>
+                <Input
+                  id="new-role-pass"
+                  type="password"
+                  value={initialPassword}
+                  onChange={(e) => setInitialPassword(e.target.value)}
+                  placeholder="At least 8 characters (transmitted once)"
+                  autoComplete="new-password"
+                  required
+                />
+              </div>
+            ) : (
+              <p className="rounded-md border border-border bg-[#fbfbf9] px-3 py-2 text-xs text-muted-foreground">
+                Group roles (<code className="font-mono">NOLOGIN</code>) cannot accept direct client connections; grant
+                templates to this group and add <code className="font-mono">LOGIN</code> roles as members.
+              </p>
+            )}
 
             {createError && (
               <p

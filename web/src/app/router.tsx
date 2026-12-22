@@ -138,6 +138,7 @@ export function AppRouter() {
       username={current.username}
       onSignOut={() => void handleSignOut()}
       activeServer={currentServer}
+      serverCount={servers.length}
       showServerNav={current.authenticated && Boolean(routeServer)}
     >
       <Suspense fallback={<div className="w-full text-sm text-muted-foreground">Loading module…</div>}>

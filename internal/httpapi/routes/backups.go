@@ -207,7 +207,7 @@ func (r backupRoutes) agentHeartbeatJob(c *echo.Context) error {
 		return err
 	}
 	var input biz.AgentHeartbeatRequest
-	if err := reply.DecodeJSON(c, &input); err != nil {
+	if err := reply.DecodeJSONWithLimit(c, &input, reply.MaxAgentHeartbeatBytes); err != nil {
 		return err
 	}
 	res, err := r.backups.AgentHeartbeatJob(c.Request().Context(), token, c.Param("jobId"), input)
@@ -223,7 +223,7 @@ func (r backupRoutes) agentCompleteJob(c *echo.Context) error {
 		return err
 	}
 	var input biz.AgentCompleteRequest
-	if err := reply.DecodeJSON(c, &input); err != nil {
+	if err := reply.DecodeJSONWithLimit(c, &input, reply.MaxAgentReportJSONBytes); err != nil {
 		return err
 	}
 	res, err := r.backups.AgentCompleteJob(c.Request().Context(), token, c.Param("jobId"), input)

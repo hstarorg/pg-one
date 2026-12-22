@@ -259,6 +259,8 @@ func (t *Tickets) notifyWorker() {
 	}
 }
 
+const maxTicketSQLBytes = 256 * 1024
+
 func (t *Tickets) ReviewSQL(ctx context.Context, serverID string, req ReviewTicketSQLRequest) (sqlguard.TicketBatchAnalysis, error) {
 	_, found, err := t.servers.GetActive(ctx, strings.TrimSpace(serverID))
 	if err != nil {
@@ -266,6 +268,12 @@ func (t *Tickets) ReviewSQL(ctx context.Context, serverID string, req ReviewTick
 	}
 	if !found {
 		return sqlguard.TicketBatchAnalysis{}, ErrServerNotFound
+	}
+	if len(strings.TrimSpace(req.SQLText)) > maxTicketSQLBytes {
+		return sqlguard.TicketBatchAnalysis{}, &FieldError{
+			Field:   "sqlText",
+			Message: "Ticket SQL must be at most 256 KiB.",
+		}
 	}
 	kind := normalizeTicketKind(req.Kind)
 	txMode := normalizeTxMode(req.TransactionMode)
@@ -380,6 +388,13 @@ func (t *Tickets) Create(
 	)
 	if err != nil {
 		return TicketDTO{}, false, err
+	}
+
+	if len(strings.TrimSpace(req.RollbackSQL)) > maxTicketSQLBytes {
+		return TicketDTO{}, false, &FieldError{
+			Field:   "rollbackSql",
+			Message: "Rollback SQL must be at most 256 KiB.",
+		}
 	}
 
 	cfgBytes, _ := json.Marshal(cfg)
@@ -519,6 +534,13 @@ func (t *Tickets) UpdateDraft(
 
 	cfgBytes, _ := json.Marshal(cfg)
 	revBytes, _ := json.Marshal(analysis.Findings)
+
+	if len(strings.TrimSpace(req.RollbackSQL)) > maxTicketSQLBytes {
+		return TicketDTO{}, &FieldError{
+			Field:   "rollbackSql",
+			Message: "Rollback SQL must be at most 256 KiB.",
+		}
+	}
 
 	updated, err := t.store.UpdateDraft(ctx, data.TicketRecord{
 		ID:            strings.TrimSpace(ticketID),
@@ -1418,6 +1440,12 @@ func validateTicketFields(
 		return "", "", "", "", TicketConfig{}, sqlguard.TicketBatchAnalysis{}, &FieldError{
 			Field:   "sqlText",
 			Message: "Enter at least one DDL or DML SQL statement.",
+		}
+	}
+	if len(sqlText) > maxTicketSQLBytes {
+		return "", "", "", "", TicketConfig{}, sqlguard.TicketBatchAnalysis{}, &FieldError{
+			Field:   "sqlText",
+			Message: "Ticket SQL must be at most 256 KiB.",
 		}
 	}
 

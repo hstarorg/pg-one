@@ -36,7 +36,7 @@ func (r queryRoutes) listSaved(c *echo.Context, _ biz.Session) error {
 
 func (r queryRoutes) save(c *echo.Context, _ biz.Session) error {
 	var input biz.SaveQueryRequest
-	if err := reply.DecodeJSON(c, &input); err != nil {
+	if err := reply.DecodeJSONWithLimit(c, &input, reply.MaxSQLJSONBytes); err != nil {
 		return err
 	}
 	item, err := r.queries.SaveQuery(c.Request().Context(), c.Param("serverId"), input)
@@ -55,7 +55,7 @@ func (r queryRoutes) deleteSaved(c *echo.Context, _ biz.Session) error {
 
 func (r queryRoutes) execute(c *echo.Context, session biz.Session) error {
 	var input biz.RunQueryRequest
-	if err := reply.DecodeJSON(c, &input); err != nil {
+	if err := reply.DecodeJSONWithLimit(c, &input, reply.MaxSQLJSONBytes); err != nil {
 		return err
 	}
 	res, err := r.queries.Execute(

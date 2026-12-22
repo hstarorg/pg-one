@@ -2,12 +2,18 @@ package integration_test
 
 import (
 	"encoding/base64"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"testing/fstest"
+	"time"
+
+	"github.com/hstarorg/pg-one/internal/biz"
+	"github.com/hstarorg/pg-one/internal/infra/pgbackrest"
 )
 
 func TestJSONDecodingAndValidationBoundariesIntegration(t *testing.T) {
@@ -317,5 +323,223 @@ func TestSQLiteRestartPersistenceStaticHEADAndFailureHandlingIntegration(t *test
 	errRes, errBody := ts2.RequestJSON(http.MethodGet, "/api/v1/session", nil, nil)
 	if errRes.StatusCode != http.StatusInternalServerError || decodeAPIError(t, errBody).Code != "internal_error" {
 		t.Fatalf("/api/v1/session with closed DB: status=%d body=%s", errRes.StatusCode, string(errBody))
+	}
+}
+
+func TestPerRouteBodyLimitsAndLargeAgentReportIntegration(t *testing.T) {
+	pg := acquirePostgresTarget(t)
+	ts := NewTestServer(t, "", nil)
+	cookie := bootstrapSignedInAdmin(t, ts)
+
+	resp, body := ts.RequestJSON(http.MethodPost, "/api/v1/servers", biz.CreateServerRequest{
+		Name:                "Body Limit Primary",
+		Host:                pg.Host,
+		Port:                pg.Port,
+		MaintenanceDatabase: pg.Database,
+		TLSMode:             "disable",
+		AdminUsername:       pg.AdminUser,
+		AdminPassword:       pg.AdminPassword,
+	}, cookie)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create server = %d: %s", resp.StatusCode, string(body))
+	}
+	var srv biz.Server
+	if err := json.Unmarshal(body, &srv); err != nil {
+		t.Fatal(err)
+	}
+
+	// Discover database ref ID for postgres maintenance DB.
+	resp, body = ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/databases", srv.ID), nil, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list databases = %d: %s", resp.StatusCode, string(body))
+	}
+	var dbList struct {
+		Databases []biz.Database `json:"databases"`
+	}
+	if err := json.Unmarshal(body, &dbList); err != nil || len(dbList.Databases) == 0 {
+		t.Fatalf("decode databases: %v (%s)", err, string(body))
+	}
+	var dbID string
+	for _, d := range dbList.Databases {
+		if d.Name == pg.Database {
+			dbID = d.ID
+			break
+		}
+	}
+	if dbID == "" {
+		dbID = dbList.Databases[0].ID
+	}
+
+	// 1. SQL query > 16 KiB (e.g. 24 KiB comment + SELECT 1) succeeds (previously failed with 413).
+	largeReadSQL := "/* " + strings.Repeat("select_comment_", 1700) + " */\nSELECT 1 AS ok;"
+	resp, body = ts.RequestJSON(
+		http.MethodPost,
+		fmt.Sprintf("/api/v1/servers/%s/databases/%s/queries", srv.ID, dbID),
+		biz.RunQueryRequest{SQL: largeReadSQL},
+		cookie,
+	)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("24 KiB SQL query status = %d, want 200: %s", resp.StatusCode, string(body))
+	}
+
+	// 2. Ticket review & draft creation > 16 KiB (~40 KiB) succeed; > 512 KiB returns 413.
+	largeTicketSQL := "/* " + strings.Repeat("ddl_migration_block_", 2100) + " */\nCREATE TABLE IF NOT EXISTS public.body_limit_probe (id INT PRIMARY KEY);"
+	resp, body = ts.RequestJSON(
+		http.MethodPost,
+		fmt.Sprintf("/api/v1/servers/%s/ticket-reviews", srv.ID),
+		biz.ReviewTicketSQLRequest{Kind: "DDL", SQLText: largeTicketSQL},
+		cookie,
+	)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("40 KiB ticket review status = %d, want 200: %s", resp.StatusCode, string(body))
+	}
+
+	resp, body = ts.RequestJSON(
+		http.MethodPost,
+		fmt.Sprintf("/api/v1/servers/%s/tickets", srv.ID),
+		biz.CreateTicketRequest{
+			DatabaseID: dbID,
+			Kind:       "DDL",
+			Title:      "Large DDL draft",
+			Reason:     "Verify >16 KiB ticket payload",
+			SQLText:    largeTicketSQL,
+			AsDraft:    true,
+		},
+		cookie,
+	)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("40 KiB draft ticket create status = %d, want 201: %s", resp.StatusCode, string(body))
+	}
+
+	tooHugeTicketResp, _ := ts.RequestJSON(
+		http.MethodPost,
+		fmt.Sprintf("/api/v1/servers/%s/ticket-reviews", srv.ID),
+		biz.ReviewTicketSQLRequest{Kind: "DDL", SQLText: strings.Repeat("X", 600*1024)},
+		cookie,
+	)
+	if tooHugeTicketResp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("600 KiB ticket review status = %d, want 413", tooHugeTicketResp.StatusCode)
+	}
+
+	// 3. Agent /complete with > 16 KiB StanzaSnapshot (80 backup sets + log excerpt ~ 40 KiB) succeeds,
+	// and non-UTC IANA timezone schedules (Asia/Shanghai, America/New_York) validate via embedded tzdata.
+	resp, body = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/agent-token", srv.ID), nil, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("issue agent token = %d: %s", resp.StatusCode, string(body))
+	}
+	var tok biz.IssueAgentTokenResponse
+	_ = json.Unmarshal(body, &tok)
+
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	resp, body = ts.RequestJSON(http.MethodPut, fmt.Sprintf("/api/v1/servers/%s/backup/repository", srv.ID), biz.SaveRepositoryRequest{
+		Stanza:        "prod_main",
+		Kind:          "disk",
+		RepoPath:      repoDir,
+		RetentionFull: 90,
+	}, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("save repository = %d: %s", resp.StatusCode, string(body))
+	}
+
+	resp, body = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/repository/verify", srv.ID), nil, cookie)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("verify repository = %d: %s", resp.StatusCode, string(body))
+	}
+
+	waitZero := 0
+	claimResp, claimBody := agentRequestJSON(t, ts, tok.Token, "/api/v1/agent/jobs/claim", biz.AgentClaimRequest{
+		Hostname:          "db-host-01",
+		PGBackRestVersion: "2.53.1",
+		WaitSeconds:       &waitZero,
+	})
+	if claimResp.StatusCode != http.StatusOK {
+		t.Fatalf("claim verify job = %d: %s", claimResp.StatusCode, string(claimBody))
+	}
+	var claimed biz.AgentClaimedJobDTO
+	if err := json.Unmarshal(claimBody, &claimed); err != nil {
+		t.Fatal(err)
+	}
+
+	baseMs := time.Date(2026, 10, 1, 2, 0, 0, 0, time.UTC).UnixMilli()
+	sets := make([]pgbackrest.ObservedBackupSet, 0, 80)
+	var lastFull string
+	for i := 0; i < 80; i++ {
+		startMs := baseMs + int64(i)*3600_000
+		if i%7 == 0 {
+			lbl := fmt.Sprintf("20261001-%06dF", i)
+			lastFull = lbl
+			sets = append(sets, pgbackrest.ObservedBackupSet{
+				Label:         lbl,
+				BackupType:    "full",
+				StartedAtMs:   startMs,
+				StoppedAtMs:   startMs + 60_000,
+				SizeBytes:     536_870_912,
+				RepoSizeBytes: 268_435_456,
+				ArchiveStart:  "000000010000000100000001",
+				ArchiveStop:   "000000010000000100000009",
+			})
+		} else {
+			lbl := fmt.Sprintf("%s_20261001-%06dD", lastFull, i)
+			sets = append(sets, pgbackrest.ObservedBackupSet{
+				Label:         lbl,
+				BackupType:    "diff",
+				ParentLabel:   lastFull,
+				StartedAtMs:   startMs,
+				StoppedAtMs:   startMs + 20_000,
+				SizeBytes:     536_870_912,
+				RepoSizeBytes: 33_554_432,
+				ArchiveStart:  "00000001000000010000000A",
+				ArchiveStop:   "00000001000000010000000F",
+			})
+		}
+	}
+
+	completeReq := biz.AgentCompleteRequest{
+		LeaseID:      claimed.LeaseID,
+		CommandOK:    true,
+		WALArchiveOK: true,
+		LogExcerpt:   strings.Repeat("P00   INFO: check command end: completed successfully\n", 160),
+		Snapshot: &pgbackrest.StanzaSnapshot{
+			Stanza:        "prod_main",
+			StatusCode:    0,
+			StatusMessage: "ok",
+			PGSystemID:    claimed.SystemIdentifier,
+			Backups:       sets,
+		},
+	}
+	rawComplete, _ := json.Marshal(completeReq)
+	if len(rawComplete) <= 24*1024 {
+		t.Fatalf("expected agent complete payload > 24 KiB, got %d bytes", len(rawComplete))
+	}
+
+	compResp, compBody := agentRequestJSON(t, ts, tok.Token, fmt.Sprintf("/api/v1/agent/jobs/%s/complete", claimed.JobID), completeReq)
+	if compResp.StatusCode != http.StatusOK {
+		t.Fatalf("large agent complete (%d bytes) = %d, want 200: %s", len(rawComplete), compResp.StatusCode, string(compBody))
+	}
+
+	// Verify all 80 backup sets synced and non-UTC schedules save cleanly.
+	ovResp, ovBody := ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/backup/overview", srv.ID), nil, cookie)
+	if ovResp.StatusCode != http.StatusOK {
+		t.Fatalf("get overview = %d: %s", ovResp.StatusCode, string(ovBody))
+	}
+	var ov biz.BackupOverviewDTO
+	if err := json.Unmarshal(ovBody, &ov); err != nil {
+		t.Fatal(err)
+	}
+	if len(ov.Sets) != 80 {
+		t.Fatalf("synced backup sets = %d, want 80", len(ov.Sets))
+	}
+
+	for _, tz := range []string{"Asia/Shanghai", "America/New_York"} {
+		schedResp, schedBody := ts.RequestJSON(http.MethodPut, fmt.Sprintf("/api/v1/servers/%s/backup/schedules", srv.ID), biz.SaveSchedulesRequest{
+			Timezone: tz,
+			Schedules: []biz.BackupScheduleItemInput{
+				{BackupType: "full", Enabled: true, WeekDays: []int{0}, LocalTime: "03:00"},
+				{BackupType: "diff", Enabled: true, WeekDays: []int{1, 2, 3, 4, 5, 6}, LocalTime: "03:00"},
+			},
+		}, cookie)
+		if schedResp.StatusCode != http.StatusOK {
+			t.Fatalf("save non-UTC schedules (%s) = %d: %s", tz, schedResp.StatusCode, string(schedBody))
+		}
 	}
 }

@@ -52,10 +52,6 @@ func (s *QueryHistoryStore) Record(ctx context.Context, rec QueryHistoryRecord) 
 		truncInt = 1
 	}
 
-	// Prune entries older than 30 days on write
-	cutoffMs := rec.CreatedAt.Add(-30 * 24 * time.Hour).UnixMilli()
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM query_history WHERE server_id = ? AND created_at < ?`, rec.ServerID, cutoffMs)
-
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO query_history (
 			id, server_id, database_id, database_name, admin_id,
@@ -138,6 +134,17 @@ func (s *QueryHistoryStore) ListByServer(
 		out = append(out, rec)
 	}
 	return out, rows.Err()
+}
+
+// PruneOlderThan deletes query_history rows across all servers (including retired/idle servers)
+// whose created_at timestamp is strictly older than cutoff.
+func (s *QueryHistoryStore) PruneOlderThan(ctx context.Context, cutoff time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM query_history WHERE created_at < ?`, cutoff.UTC().UnixMilli())
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
 }
 
 func newQueryHistoryID() (string, error) {

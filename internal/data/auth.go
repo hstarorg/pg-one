@@ -97,6 +97,22 @@ func (s *AuthStore) ChangePassword(ctx context.Context, admin AdminRecord, hash 
 	return true, nil
 }
 
+// PruneExpiredSessions deletes expired sessions and revoked sessions older than revokedGrace.
+func (s *AuthStore) PruneExpiredSessions(ctx context.Context, now time.Time, revokedGrace time.Duration) (int64, error) {
+	nowMs := now.UTC().UnixMilli()
+	revokedCutoffMs := now.UTC().Add(-revokedGrace).UnixMilli()
+	res, err := s.db.ExecContext(ctx, `
+		DELETE FROM sessions
+		WHERE expires_at <= ?
+		   OR (revoked_at IS NOT NULL AND revoked_at <= ?)
+	`, nowMs, revokedCutoffMs)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 func affected(result sql.Result, err error) (bool, error) {
 	if err != nil {
 		return false, err

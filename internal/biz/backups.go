@@ -466,6 +466,130 @@ func (b *Backups) GetOverview(ctx context.Context, serverID string) (BackupOverv
 	}, nil
 }
 
+func (b *Backups) GetAgentStatus(ctx context.Context, serverID string) (BackupAgentStatusDTO, error) {
+	srv, found, err := b.servers.GetAny(ctx, strings.TrimSpace(serverID))
+	if err != nil {
+		return BackupAgentStatusDTO{}, err
+	}
+	if !found {
+		return BackupAgentStatusDTO{}, ErrServerNotFound
+	}
+	agentRec, hasAgent, err := b.store.GetAgentByServer(ctx, srv.ID)
+	if err != nil {
+		return BackupAgentStatusDTO{}, err
+	}
+	return toAgentStatusDTO(agentRec, hasAgent, srv.SystemIdentifier, b.now()), nil
+}
+
+func (b *Backups) GetRepositories(ctx context.Context, serverID string) (*BackupRepositoryDTO, []BackupRepositoryDTO, error) {
+	srv, found, err := b.servers.GetAny(ctx, strings.TrimSpace(serverID))
+	if err != nil {
+		return nil, nil, err
+	}
+	if !found {
+		return nil, nil, ErrServerNotFound
+	}
+	agentRec, hasAgent, err := b.store.GetAgentByServer(ctx, srv.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	online := toAgentStatusDTO(agentRec, hasAgent, srv.SystemIdentifier, b.now()).Online
+
+	var repoDTO *BackupRepositoryDTO
+	if repoRec, hasRepo, rErr := b.store.GetActiveRepository(ctx, srv.ID); rErr != nil {
+		return nil, nil, rErr
+	} else if hasRepo {
+		dto := toRepositoryDTO(repoRec, online)
+		repoDTO = &dto
+	}
+	retiredRecs, err := b.store.ListRetiredRepositories(ctx, srv.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	retiredDTOs := make([]BackupRepositoryDTO, 0, len(retiredRecs))
+	for _, r := range retiredRecs {
+		retiredDTOs = append(retiredDTOs, toRepositoryDTO(r, online))
+	}
+	return repoDTO, retiredDTOs, nil
+}
+
+func (b *Backups) GetSchedules(ctx context.Context, serverID string) ([]BackupScheduleDTO, error) {
+	srv, found, err := b.servers.GetAny(ctx, strings.TrimSpace(serverID))
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, ErrServerNotFound
+	}
+	repoRec, hasRepo, err := b.store.GetActiveRepository(ctx, srv.ID)
+	if err != nil {
+		return nil, err
+	}
+	if !hasRepo {
+		return []BackupScheduleDTO{}, nil
+	}
+	schedRecs, err := b.store.ListSchedules(ctx, srv.ID, repoRec.ID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]BackupScheduleDTO, 0, len(schedRecs))
+	for _, s := range schedRecs {
+		out = append(out, toScheduleDTO(s))
+	}
+	return out, nil
+}
+
+func (b *Backups) ListRuns(ctx context.Context, serverID string) ([]BackupRunDTO, error) {
+	srv, found, err := b.servers.GetAny(ctx, strings.TrimSpace(serverID))
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, ErrServerNotFound
+	}
+	runRecs, err := b.store.ListRuns(ctx, srv.ID, 30)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]BackupRunDTO, 0, len(runRecs))
+	for _, r := range runRecs {
+		out = append(out, toBackupRunDTO(r))
+	}
+	return out, nil
+}
+
+func (b *Backups) ListSets(ctx context.Context, serverID string) ([]BackupSetDTO, error) {
+	srv, found, err := b.servers.GetAny(ctx, strings.TrimSpace(serverID))
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, ErrServerNotFound
+	}
+	repoCfgByID := make(map[string]pgbackrest.RepositoryConfig)
+	if repoRec, hasRepo, rErr := b.store.GetActiveRepository(ctx, srv.ID); rErr == nil && hasRepo {
+		var cfg pgbackrest.RepositoryConfig
+		_ = json.Unmarshal([]byte(repoRec.ConfigJSON), &cfg)
+		repoCfgByID[repoRec.ID] = cfg
+	}
+	if retiredRecs, rErr := b.store.ListRetiredRepositories(ctx, srv.ID); rErr == nil {
+		for _, r := range retiredRecs {
+			var cfg pgbackrest.RepositoryConfig
+			_ = json.Unmarshal([]byte(r.ConfigJSON), &cfg)
+			repoCfgByID[r.ID] = cfg
+		}
+	}
+	setRecs, err := b.store.ListSets(ctx, srv.ID, "")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]BackupSetDTO, 0, len(setRecs))
+	for _, s := range setRecs {
+		out = append(out, toBackupSetDTO(s, repoCfgByID[s.RepositoryID]))
+	}
+	return out, nil
+}
+
 func (b *Backups) IssueOrRotateAgentToken(ctx context.Context, actor, serverID string) (IssueAgentTokenResponse, error) {
 	srv, found, err := b.servers.GetActive(ctx, strings.TrimSpace(serverID))
 	if err != nil {

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -57,6 +58,11 @@ type Agent struct {
 	client     *http.Client
 	serverBase string
 	hostname   string
+
+	mu              sync.Mutex
+	cachedVersion   string
+	versionCachedAt time.Time
+	lastLogPrunedAt time.Time
 }
 
 func NewAgent(cfg AgentConfig) (*Agent, error) {
@@ -156,7 +162,8 @@ func (a *Agent) Run(ctx context.Context) error {
 // PollOnce performs a single claim cycle (waiting up to waitSeconds for a job) and executes the
 // claimed job if one was returned. Returns executed=true when a job was claimed and processed.
 func (a *Agent) PollOnce(ctx context.Context, waitSeconds int) (bool, error) {
-	ver, _ := a.runner.Version(ctx)
+	a.maybePruneWorkDirLogs(false)
+	ver := a.cachedOrProbeVersion(ctx)
 	localSysID, _ := a.runner.ReadSystemIdentifier(ctx, a.cfg.PGDataPath)
 
 	claimBody := map[string]any{
@@ -183,7 +190,103 @@ func (a *Agent) PollOnce(ctx context.Context, waitSeconds int) (bool, error) {
 	}
 
 	a.executeAndReport(ctx, job, localSysID)
+	a.maybePruneWorkDirLogs(true)
 	return true, nil
+}
+
+const (
+	agentVersionCacheTTL = 10 * time.Minute
+	agentLogPrunePeriod  = 15 * time.Minute
+	agentLogRetentionAge = 14 * 24 * time.Hour
+	agentLogMaxBytes     = 10 << 20 // 10 MiB per log file
+	agentLogKeepTailByte = 2 << 20  // retain newest 2 MiB on truncation
+)
+
+func (a *Agent) cachedOrProbeVersion(ctx context.Context) string {
+	now := time.Now()
+	a.mu.Lock()
+	if a.cachedVersion != "" && now.Sub(a.versionCachedAt) < agentVersionCacheTTL {
+		v := a.cachedVersion
+		a.mu.Unlock()
+		return v
+	}
+	a.mu.Unlock()
+
+	ver, err := a.runner.Version(ctx)
+	if err != nil || strings.TrimSpace(ver) == "" {
+		a.mu.Lock()
+		prev := a.cachedVersion
+		a.mu.Unlock()
+		return prev
+	}
+	a.mu.Lock()
+	a.cachedVersion = ver
+	a.versionCachedAt = now
+	a.mu.Unlock()
+	return ver
+}
+
+// PruneWorkDirLogs removes stale (>14d) pgBackRest log files under <workDir>/logs and tail-truncates
+// any single .log file exceeding maxLogBytes down to keepTailBytes so archive-push logs never fill disk.
+func PruneWorkDirLogs(workDir string, now time.Time, maxAge time.Duration, maxLogBytes, keepTailBytes int64) {
+	logDir := filepath.Join(workDir, "logs")
+	entries, err := os.ReadDir(logDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".log") {
+			continue
+		}
+		fullPath := filepath.Join(logDir, entry.Name())
+		info, sErr := entry.Info()
+		if sErr != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if maxAge > 0 && now.Sub(info.ModTime()) > maxAge {
+			_ = os.Remove(fullPath)
+			continue
+		}
+		if maxLogBytes > 0 && info.Size() > maxLogBytes && keepTailBytes > 0 && keepTailBytes < maxLogBytes {
+			truncateLogFileTail(fullPath, info.Size(), keepTailBytes)
+		}
+	}
+}
+
+func truncateLogFileTail(path string, currentSize, keepTailBytes int64) {
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	offset := currentSize - keepTailBytes
+	if offset < 0 {
+		offset = 0
+	}
+	tail := make([]byte, currentSize-offset)
+	n, rErr := io.ReadFull(io.NewSectionReader(f, offset, currentSize-offset), tail)
+	_ = f.Close()
+	if rErr != nil && !errors.Is(rErr, io.ErrUnexpectedEOF) && !errors.Is(rErr, io.EOF) {
+		return
+	}
+	tmpPath := path + ".tmp"
+	if err := os.WriteFile(tmpPath, tail[:n], 0o600); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	_ = os.Rename(tmpPath, path)
+}
+
+func (a *Agent) maybePruneWorkDirLogs(force bool) {
+	now := time.Now()
+	a.mu.Lock()
+	if !force && !a.lastLogPrunedAt.IsZero() && now.Sub(a.lastLogPrunedAt) < agentLogPrunePeriod {
+		a.mu.Unlock()
+		return
+	}
+	a.lastLogPrunedAt = now
+	a.mu.Unlock()
+
+	PruneWorkDirLogs(a.cfg.WorkDir, now, agentLogRetentionAge, agentLogMaxBytes, agentLogKeepTailByte)
 }
 
 func (a *Agent) executeAndReport(parentCtx context.Context, job claimedJobPayload, localSysID string) {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -722,5 +723,146 @@ func TestGracefulLongPollShutdownAndQueuedActionCancelOnDisconnectIntegration(t 
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("parked agent long-poll did not drain within 2s after Backups.Shutdown()")
+	}
+}
+
+func TestSQLiteIndexesRetentionWorkerAndAgentLogPruningIntegration(t *testing.T) {
+	pg := acquirePostgresTarget(t)
+	ts := NewTestServer(t, "", nil)
+	cookie := bootstrapSignedInAdmin(t, ts)
+
+	// 1. Verify 0011 indexes are present in sqlite_master.
+	for _, idxName := range []string{
+		"audit_events_server_job_created_at",
+		"jobs_server_status_kind",
+		"query_history_created_at",
+		"sessions_expires_at",
+	} {
+		var exists int
+		if err := ts.DB.QueryRowContext(t.Context(), `SELECT COUNT(1) FROM sqlite_master WHERE type = 'index' AND name = ?`, idxName).Scan(&exists); err != nil {
+			t.Fatal(err)
+		}
+		if exists != 1 {
+			t.Fatalf("expected SQLite index %s to exist", idxName)
+		}
+	}
+
+	// 2. Seed an expired session, a 2-day-old revoked session, and verify Maintenance.RunOnce prunes both while preserving the active session.
+	now := time.Now().UTC()
+	_, err := ts.DB.ExecContext(t.Context(), `
+		INSERT INTO sessions (id, admin_id, token_hash, created_at, expires_at, revoked_at)
+		VALUES
+			('ses_expired_test', 1, 'hash_expired_1', ?, ?, NULL),
+			('ses_old_revoked_test', 1, 'hash_revoked_1', ?, ?, ?)
+	`,
+		now.Add(-20*time.Hour).UnixMilli(), now.Add(-1*time.Hour).UnixMilli(),
+		now.Add(-72*time.Hour).UnixMilli(), now.Add(6*time.Hour).UnixMilli(), now.Add(-48*time.Hour).UnixMilli(),
+	)
+	if err != nil {
+		t.Fatalf("seed stale sessions: %v", err)
+	}
+
+	// 3. Register a server, run a query (creating recent query_history), insert a 45-day-old query_history row, then retire the server!
+	resp, body := ts.RequestJSON(http.MethodPost, "/api/v1/servers", biz.CreateServerRequest{
+		Name:                "Retention Retired Server",
+		Host:                pg.Host,
+		Port:                pg.Port,
+		MaintenanceDatabase: pg.Database,
+		TLSMode:             "disable",
+		AdminUsername:       pg.AdminUser,
+		AdminPassword:       pg.AdminPassword,
+	}, cookie)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create server = %d: %s", resp.StatusCode, string(body))
+	}
+	var srv biz.Server
+	_ = json.Unmarshal(body, &srv)
+
+	resp, body = ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/databases", srv.ID), nil, cookie)
+	var dbList struct {
+		Databases []biz.Database `json:"databases"`
+	}
+	_ = json.Unmarshal(body, &dbList)
+	dbID := dbList.Databases[0].ID
+
+	qResp, qBody := ts.RequestJSON(
+		http.MethodPost,
+		fmt.Sprintf("/api/v1/servers/%s/databases/%s/queries", srv.ID, dbID),
+		biz.RunQueryRequest{SQL: "SELECT 42 AS answer;"},
+		cookie,
+	)
+	if qResp.StatusCode != http.StatusOK {
+		t.Fatalf("run query = %d: %s", qResp.StatusCode, string(qBody))
+	}
+
+	oldMs := now.Add(-45 * 24 * time.Hour).UnixMilli()
+	_, err = ts.DB.ExecContext(t.Context(), `
+		INSERT INTO query_history (
+			id, server_id, database_id, database_name, admin_id,
+			kind, sql_text, target_snapshot, status, duration_ms, returned_rows, truncated, created_at, finished_at
+		) VALUES ('qhy_stale_45d', ?, ?, ?, 1, 'sql', 'SELECT 0;', '{}', 'succeeded', 1, 1, 0, ?, ?)
+	`, srv.ID, dbID, pg.Database, oldMs, oldMs)
+	if err != nil {
+		t.Fatalf("seed stale query_history: %v", err)
+	}
+
+	retResp, _ := ts.RequestJSON(http.MethodDelete, "/api/v1/servers/"+srv.ID, nil, cookie)
+	if retResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("retire server = %d", retResp.StatusCode)
+	}
+
+	// Run maintenance sweep -> stale sessions and 45d query_history on retired server are pruned; active session & fresh query_history survive!
+	ts.Maintenance.RunOnce(t.Context(), now)
+
+	var staleSessionCount int
+	if err := ts.DB.QueryRowContext(t.Context(), `SELECT COUNT(1) FROM sessions WHERE id IN ('ses_expired_test', 'ses_old_revoked_test')`).Scan(&staleSessionCount); err != nil {
+		t.Fatal(err)
+	}
+	if staleSessionCount != 0 {
+		t.Fatalf("expected 0 stale sessions after Maintenance.RunOnce, got %d", staleSessionCount)
+	}
+
+	sResp, _ := ts.RequestJSON(http.MethodGet, "/api/v1/session", nil, cookie)
+	if sResp.StatusCode != http.StatusOK {
+		t.Fatalf("active session should remain valid after Maintenance.RunOnce, got %d", sResp.StatusCode)
+	}
+
+	var staleHistCount, freshHistCount int
+	_ = ts.DB.QueryRowContext(t.Context(), `SELECT COUNT(1) FROM query_history WHERE id = 'qhy_stale_45d'`).Scan(&staleHistCount)
+	_ = ts.DB.QueryRowContext(t.Context(), `SELECT COUNT(1) FROM query_history WHERE server_id = ?`, srv.ID).Scan(&freshHistCount)
+	if staleHistCount != 0 || freshHistCount != 1 {
+		t.Fatalf("expected staleHist=0 and freshHist=1 on retired server, got stale=%d fresh=%d", staleHistCount, freshHistCount)
+	}
+
+	// 4. Verify agent workDir log pruning deletes >14d old .log files and tail-truncates oversized .log files.
+	workDir := t.TempDir()
+	logDir := filepath.Join(workDir, "logs")
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	staleLog := filepath.Join(logDir, "prod-archive-old.log")
+	if err := os.WriteFile(staleLog, []byte("old wal push"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldMod := now.Add(-20 * 24 * time.Hour)
+	_ = os.Chtimes(staleLog, oldMod, oldMod)
+
+	bigLog := filepath.Join(logDir, "prod-archive-push.log")
+	rawBig := strings.Repeat("A", 4096) + "TAIL_SENTINEL_12345"
+	if err := os.WriteFile(bigLog, []byte(rawBig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pgbackrest.PruneWorkDirLogs(workDir, now, 14*24*time.Hour, 1024, 256)
+
+	if _, err := os.Stat(staleLog); !os.IsNotExist(err) {
+		t.Fatalf("expected >14d log file to be deleted, stat err = %v", err)
+	}
+	trimmed, err := os.ReadFile(bigLog)
+	if err != nil {
+		t.Fatalf("read truncated log: %v", err)
+	}
+	if len(trimmed) != 256 || !strings.HasSuffix(string(trimmed), "TAIL_SENTINEL_12345") {
+		t.Fatalf("unexpected truncated log len=%d content=%q", len(trimmed), string(trimmed))
 	}
 }

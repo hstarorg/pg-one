@@ -243,9 +243,10 @@ type TestServer struct {
 	Origin   string
 	Server   *httptest.Server
 	Client   *http.Client
-	Executor *postgres.TicketExecutor
-	Pools    *postgres.PoolManager
-	Backups  *biz.Backups
+	Executor    *postgres.TicketExecutor
+	Pools       *postgres.PoolManager
+	Backups     *biz.Backups
+	Maintenance *biz.Maintenance
 }
 
 func NewTestServer(t *testing.T, publicOrigin string, assets fs.FS) *TestServer {
@@ -273,10 +274,12 @@ func NewTestServerWithDBPath(t *testing.T, dbPath, publicOrigin string, assets f
 
 	pgPools := postgres.NewPoolManager()
 
-	auth := biz.NewAuth(data.NewAuthStore(db))
+	authStore := data.NewAuthStore(db)
+	auth := biz.NewAuth(authStore)
 	serverStore := data.NewServerStore(db)
 	dbRefStore := data.NewDatabaseRefStore(db)
 	historyStore := data.NewQueryHistoryStore(db)
+	maintenance := biz.NewMaintenance(authStore, historyStore, biz.DefaultQueryHistoryRetentionDays)
 	auditStore := data.NewAuditStore(db)
 	ticketStore := data.NewTicketStore(db)
 	pgCatalog := postgres.NewCatalog()
@@ -297,6 +300,7 @@ func NewTestServerWithDBPath(t *testing.T, dbPath, publicOrigin string, assets f
 	roles.SetTicketRunner(tickets)
 
 	workerCtx, cancelWorker := context.WithCancel(context.Background())
+	maintenance.Start(workerCtx)
 	tickets.StartWorker(workerCtx)
 
 	backupStore := data.NewBackupStore(db)
@@ -330,19 +334,21 @@ func NewTestServerWithDBPath(t *testing.T, dbPath, publicOrigin string, assets f
 		cancelWorker()
 		tickets.Wait()
 		backups.Wait()
+		maintenance.Wait()
 		pgPools.Close()
 	})
 
 	return &TestServer{
-		T:        t,
-		DBPath:   dbPath,
-		DB:       db,
-		Origin:   origin,
-		Server:   ts,
-		Client:   ts.Client(),
-		Executor: ticketExecutor,
-		Pools:    pgPools,
-		Backups:  backups,
+		T:           t,
+		DBPath:      dbPath,
+		DB:          db,
+		Origin:      origin,
+		Server:      ts,
+		Client:      ts.Client(),
+		Executor:    ticketExecutor,
+		Pools:       pgPools,
+		Backups:     backups,
+		Maintenance: maintenance,
 	}
 }
 

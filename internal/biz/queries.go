@@ -479,37 +479,6 @@ func (q *Queries) ListHistory(
 	return out, nil
 }
 
-// RecordPreviewHistory records a table data preview event in query_history.
-func (q *Queries) RecordPreviewHistory(
-	ctx context.Context,
-	serverID, databaseID, databaseName, sqlText string,
-	durationMs int64,
-	returnedRows int,
-	truncated bool,
-) {
-	now := time.Now().UTC()
-	snap, _ := json.Marshal(map[string]any{
-		"serverId":     serverID,
-		"databaseId":   databaseID,
-		"databaseName": databaseName,
-	})
-	_, _ = q.history.Record(ctx, data.QueryHistoryRecord{
-		ServerID:       serverID,
-		DatabaseID:     databaseID,
-		DatabaseName:   databaseName,
-		AdminID:        1,
-		Kind:           "preview",
-		SQLText:        sqlText,
-		TargetSnapshot: string(snap),
-		Status:         "succeeded",
-		DurationMs:     durationMs,
-		ReturnedRows:   returnedRows,
-		Truncated:      truncated,
-		CreatedAt:      now,
-		FinishedAt:     now,
-	})
-}
-
 func (q *Queries) requireTarget(ctx context.Context, serverID, databaseID string) (data.ServerRecord, data.DatabaseRefRecord, error) {
 	srv, found, err := q.servers.GetActive(ctx, strings.TrimSpace(serverID))
 	if err != nil {

@@ -31,10 +31,13 @@ func run(ctx context.Context, cfg config) error {
 	pgPools := postgres.NewPoolManager()
 	defer pgPools.Close()
 
-	auth := biz.NewAuth(data.NewAuthStore(db))
+	authStore := data.NewAuthStore(db)
+	auth := biz.NewAuth(authStore)
 	serverStore := data.NewServerStore(db)
 	dbRefStore := data.NewDatabaseRefStore(db)
 	historyStore := data.NewQueryHistoryStore(db)
+	maintenance := biz.NewMaintenance(authStore, historyStore, cfg.queryHistoryRetentionDays)
+	maintenance.Start(ctx)
 	auditStore := data.NewAuditStore(db)
 	ticketStore := data.NewTicketStore(db)
 	pgCatalog := postgres.NewCatalog()
@@ -80,6 +83,7 @@ func run(ctx context.Context, cfg config) error {
 		backups.Shutdown()
 		tickets.Wait()
 		backups.Wait()
+		maintenance.Wait()
 		return err
 	case <-ctx.Done():
 		// Wake any parked agent long-poll requests before draining active HTTP connections.
@@ -95,6 +99,7 @@ func run(ctx context.Context, cfg config) error {
 		go func() {
 			tickets.Wait()
 			backups.Wait()
+			maintenance.Wait()
 			close(workersDone)
 		}()
 		select {

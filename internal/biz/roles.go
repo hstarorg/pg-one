@@ -20,6 +20,7 @@ var (
 
 type PostgresRolesManager interface {
 	ListRoles(ctx context.Context, ep postgres.Endpoint) ([]postgres.RoleSummary, error)
+	GetRoleSummaryByOID(ctx context.Context, maintEP postgres.Endpoint, roleOID int64) (postgres.RoleSummary, error)
 	GetRoleByOID(ctx context.Context, maintEP postgres.Endpoint, connectableDatabases []string, roleOID int64) (postgres.RoleDetail, error)
 	PlanGrantTemplate(ctx context.Context, targetDBEP postgres.Endpoint, roleName string, input postgres.GrantTemplateInput) ([]string, error)
 }
@@ -256,40 +257,40 @@ func (r *Roles) Update(ctx context.Context, actor, serverID string, roleOID int6
 		return r.Get(ctx, serverID, roleOID)
 	}
 
-	srv, _, err := r.requireAdminEndpoint(ctx, serverID)
+	srv, adminEP, err := r.requireAdminEndpoint(ctx, serverID)
 	if err != nil {
 		return postgres.RoleDetail{}, err
 	}
 
-	roleDetail, err := r.Get(ctx, srv.ID, roleOID)
+	roleSummary, err := r.getRoleSummary(ctx, adminEP, roleOID)
 	if err != nil {
 		return postgres.RoleDetail{}, err
 	}
-	if roleDetail.IsSuperuser {
+	if roleSummary.IsSuperuser {
 		return postgres.RoleDetail{}, ErrSuperuserImmutable
 	}
 
 	attr := "NOLOGIN"
 	auditAction := "role.login_disabled"
-	detail := fmt.Sprintf("Disabled LOGIN attribute on role %q (existing active sessions remain open until terminated)", roleDetail.Name)
+	detail := fmt.Sprintf("Disabled LOGIN attribute on role %q (existing active sessions remain open until terminated)", roleSummary.Name)
 	if *req.CanLogin {
 		attr = "LOGIN"
 		auditAction = "role.login_enabled"
-		detail = fmt.Sprintf("Enabled LOGIN attribute on role %q", roleDetail.Name)
+		detail = fmt.Sprintf("Enabled LOGIN attribute on role %q", roleSummary.Name)
 	}
-	stmt := fmt.Sprintf("ALTER ROLE %s WITH %s", postgres.QuoteIdentifier(roleDetail.Name), attr)
+	stmt := fmt.Sprintf("ALTER ROLE %s WITH %s", postgres.QuoteIdentifier(roleSummary.Name), attr)
 
 	_, err = r.tickets.RunSystemAction(ctx, actor, srv.ID, SystemTicketActionRequest{
 		DatabaseName:    srv.MaintenanceDatabase,
 		Source:          TicketSourceUIRole,
 		ActionTag:       auditAction,
-		Title:           fmt.Sprintf("Set %s on role %q", attr, roleDetail.Name),
+		Title:           fmt.Sprintf("Set %s on role %q", attr, roleSummary.Name),
 		Reason:          detail,
 		RedactedSQLText: stmt + ";",
 		Statements:      []string{stmt},
 		TransactionMode: "single_tx",
 		AuditAction:     auditAction,
-		AuditTarget:     roleDetail.Name,
+		AuditTarget:     roleSummary.Name,
 		AuditDetail:     detail,
 	})
 	if err != nil {
@@ -303,7 +304,7 @@ func (r *Roles) ResetPassword(ctx context.Context, actor, serverID string, roleO
 	if roleOID <= 0 {
 		return ResetRolePasswordResponse{}, ErrRoleNotFound
 	}
-	srv, _, err := r.requireAdminEndpoint(ctx, serverID)
+	srv, adminEP, err := r.requireAdminEndpoint(ctx, serverID)
 	if err != nil {
 		return ResetRolePasswordResponse{}, err
 	}
@@ -324,11 +325,11 @@ func (r *Roles) ResetPassword(ctx context.Context, actor, serverID string, roleO
 		}
 	}
 
-	roleDetail, err := r.Get(ctx, srv.ID, roleOID)
+	roleSummary, err := r.getRoleSummary(ctx, adminEP, roleOID)
 	if err != nil {
 		return ResetRolePasswordResponse{}, err
 	}
-	if roleDetail.IsSuperuser {
+	if roleSummary.IsSuperuser {
 		return ResetRolePasswordResponse{}, ErrSuperuserImmutable
 	}
 
@@ -337,30 +338,30 @@ func (r *Roles) ResetPassword(ctx context.Context, actor, serverID string, roleO
 		return ResetRolePasswordResponse{}, err
 	}
 
-	qRole := postgres.QuoteIdentifier(roleDetail.Name)
+	qRole := postgres.QuoteIdentifier(roleSummary.Name)
 	execStmt := fmt.Sprintf("ALTER ROLE %s WITH PASSWORD %s", qRole, EphemeralSecretPlaceholder)
 	redactedStmt := fmt.Sprintf("ALTER ROLE %s WITH PASSWORD '********';", qRole)
-	detail := fmt.Sprintf("Reset password for role %q via SCRAM-SHA-256 verifier (secret redacted)", roleDetail.Name)
+	detail := fmt.Sprintf("Reset password for role %q via SCRAM-SHA-256 verifier (secret redacted)", roleSummary.Name)
 
 	_, err = r.tickets.RunSystemAction(ctx, actor, srv.ID, SystemTicketActionRequest{
 		DatabaseName:    srv.MaintenanceDatabase,
 		Source:          TicketSourceUIRole,
 		ActionTag:       "role.password_reset",
-		Title:           fmt.Sprintf("Rotate password for role %q", roleDetail.Name),
+		Title:           fmt.Sprintf("Rotate password for role %q", roleSummary.Name),
 		Reason:          detail,
 		RedactedSQLText: redactedStmt,
 		Statements:      []string{execStmt},
 		EphemeralSecret: verifier,
 		TransactionMode: "single_tx",
 		AuditAction:     "role.password_reset",
-		AuditTarget:     roleDetail.Name,
+		AuditTarget:     roleSummary.Name,
 		AuditDetail:     detail,
 	})
 	if err != nil {
 		return ResetRolePasswordResponse{}, err
 	}
 
-	res := ResetRolePasswordResponse{RoleName: roleDetail.Name}
+	res := ResetRolePasswordResponse{RoleName: roleSummary.Name}
 	if generated {
 		res.GeneratedPassword = newPass
 	}
@@ -389,24 +390,25 @@ func (r *Roles) changeMembership(ctx context.Context, actor, serverID string, ro
 		return postgres.RoleDetail{}, err
 	}
 
-	roleDetail, err := r.Get(ctx, srv.ID, roleOID)
-	if err != nil {
-		return postgres.RoleDetail{}, err
-	}
-	if roleDetail.IsSuperuser {
-		return postgres.RoleDetail{}, ErrSuperuserImmutable
-	}
-
 	allRoles, err := r.pgRoles.ListRoles(ctx, adminEP)
 	if err != nil {
 		return postgres.RoleDetail{}, wrapPgError(err)
 	}
+	var targetRole *postgres.RoleSummary
 	var foundGroup *postgres.RoleSummary
 	for i := range allRoles {
+		if allRoles[i].OID == roleOID {
+			targetRole = &allRoles[i]
+		}
 		if allRoles[i].Name == groupName {
 			foundGroup = &allRoles[i]
-			break
 		}
+	}
+	if targetRole == nil {
+		return postgres.RoleDetail{}, ErrRoleNotFound
+	}
+	if targetRole.IsSuperuser {
+		return postgres.RoleDetail{}, ErrSuperuserImmutable
 	}
 	if foundGroup == nil {
 		return postgres.RoleDetail{}, &FieldError{Field: "groupRole", Message: fmt.Sprintf("group role %q does not exist", groupName)}
@@ -417,15 +419,15 @@ func (r *Roles) changeMembership(ctx context.Context, actor, serverID string, ro
 
 	var stmt, auditAction, title, detail string
 	if grant {
-		stmt = fmt.Sprintf("GRANT %s TO %s", postgres.QuoteIdentifier(groupName), postgres.QuoteIdentifier(roleDetail.Name))
+		stmt = fmt.Sprintf("GRANT %s TO %s", postgres.QuoteIdentifier(groupName), postgres.QuoteIdentifier(targetRole.Name))
 		auditAction = "role.membership_granted"
-		title = fmt.Sprintf("Grant group role %q to %q", groupName, roleDetail.Name)
-		detail = fmt.Sprintf("Granted group role %q to %q", groupName, roleDetail.Name)
+		title = fmt.Sprintf("Grant group role %q to %q", groupName, targetRole.Name)
+		detail = fmt.Sprintf("Granted group role %q to %q", groupName, targetRole.Name)
 	} else {
-		stmt = fmt.Sprintf("REVOKE %s FROM %s", postgres.QuoteIdentifier(groupName), postgres.QuoteIdentifier(roleDetail.Name))
+		stmt = fmt.Sprintf("REVOKE %s FROM %s", postgres.QuoteIdentifier(groupName), postgres.QuoteIdentifier(targetRole.Name))
 		auditAction = "role.membership_revoked"
-		title = fmt.Sprintf("Revoke group role %q from %q", groupName, roleDetail.Name)
-		detail = fmt.Sprintf("Revoked group role %q from %q", groupName, roleDetail.Name)
+		title = fmt.Sprintf("Revoke group role %q from %q", groupName, targetRole.Name)
+		detail = fmt.Sprintf("Revoked group role %q from %q", groupName, targetRole.Name)
 	}
 
 	_, err = r.tickets.RunSystemAction(ctx, actor, srv.ID, SystemTicketActionRequest{
@@ -438,7 +440,7 @@ func (r *Roles) changeMembership(ctx context.Context, actor, serverID string, ro
 		Statements:      []string{stmt},
 		TransactionMode: "single_tx",
 		AuditAction:     auditAction,
-		AuditTarget:     roleDetail.Name,
+		AuditTarget:     targetRole.Name,
 		AuditDetail:     detail,
 	})
 	if err != nil {
@@ -500,17 +502,17 @@ func (r *Roles) ApplyGrantTemplate(ctx context.Context, actor, serverID string, 
 		return postgres.RoleDetail{}, err
 	}
 
-	roleDetail, err := r.Get(ctx, srv.ID, roleOID)
+	roleSummary, err := r.getRoleSummary(ctx, adminEP, roleOID)
 	if err != nil {
 		return postgres.RoleDetail{}, err
 	}
-	if roleDetail.IsSuperuser {
+	if roleSummary.IsSuperuser {
 		return postgres.RoleDetail{}, ErrSuperuserImmutable
 	}
 
 	targetDBEP := adminEP
 	targetDBEP.Database = dbName
-	stmts, err := r.pgRoles.PlanGrantTemplate(ctx, targetDBEP, roleDetail.Name, postgres.GrantTemplateInput{
+	stmts, err := r.pgRoles.PlanGrantTemplate(ctx, targetDBEP, roleSummary.Name, postgres.GrantTemplateInput{
 		DatabaseName:             dbName,
 		Scope:                    scope,
 		SchemaName:               schemaName,
@@ -548,19 +550,19 @@ func (r *Roles) ApplyGrantTemplate(ctx context.Context, actor, serverID string, 
 	if len(extras) > 0 {
 		extraSuffix = " (" + strings.Join(extras, ", ") + ")"
 	}
-	detail := fmt.Sprintf("Applied %s template on %s to role %q%s", templateName, scopeTarget, roleDetail.Name, extraSuffix)
+	detail := fmt.Sprintf("Applied %s template on %s to role %q%s", templateName, scopeTarget, roleSummary.Name, extraSuffix)
 
 	_, err = r.tickets.RunSystemAction(ctx, actor, srv.ID, SystemTicketActionRequest{
 		DatabaseName:    dbName,
 		Source:          TicketSourceUIRole,
 		ActionTag:       "role.grant_template_applied",
-		Title:           fmt.Sprintf("Apply %s template to %q on %s", templateName, roleDetail.Name, scopeTarget),
+		Title:           fmt.Sprintf("Apply %s template to %q on %s", templateName, roleSummary.Name, scopeTarget),
 		Reason:          detail,
 		RedactedSQLText: strings.Join(stmts, ";\n") + ";",
 		Statements:      stmts,
 		TransactionMode: "single_tx",
 		AuditAction:     "role.grant_template_applied",
-		AuditTarget:     fmt.Sprintf("%s @ %s", roleDetail.Name, scopeTarget),
+		AuditTarget:     fmt.Sprintf("%s @ %s", roleSummary.Name, scopeTarget),
 		AuditDetail:     detail,
 	})
 	if err != nil {
@@ -584,20 +586,20 @@ func (r *Roles) RevokeGrant(ctx context.Context, actor, serverID string, roleOID
 		return postgres.RoleDetail{}, &FieldError{Field: "scope", Message: "Unsupported grant scope for revocation."}
 	}
 
-	srv, _, err := r.requireAdminEndpoint(ctx, serverID)
+	srv, adminEP, err := r.requireAdminEndpoint(ctx, serverID)
 	if err != nil {
 		return postgres.RoleDetail{}, err
 	}
 
-	roleDetail, err := r.Get(ctx, srv.ID, roleOID)
+	roleSummary, err := r.getRoleSummary(ctx, adminEP, roleOID)
 	if err != nil {
 		return postgres.RoleDetail{}, err
 	}
-	if roleDetail.IsSuperuser {
+	if roleSummary.IsSuperuser {
 		return postgres.RoleDetail{}, ErrSuperuserImmutable
 	}
 
-	stmt, err := postgres.BuildRevokeGrantStatement(roleDetail.Name, postgres.RevokeGrantInput{
+	stmt, err := postgres.BuildRevokeGrantStatement(roleSummary.Name, postgres.RevokeGrantInput{
 		Scope:        req.Scope,
 		DatabaseName: dbName,
 		SchemaName:   strings.TrimSpace(req.SchemaName),
@@ -612,20 +614,20 @@ func (r *Roles) RevokeGrant(ctx context.Context, actor, serverID string, roleOID
 
 	detail := fmt.Sprintf(
 		"Revoked direct %s privileges (%s) on %s from role %q",
-		req.Scope, strings.Join(req.Privileges, ", "), dbName, roleDetail.Name,
+		req.Scope, strings.Join(req.Privileges, ", "), dbName, roleSummary.Name,
 	)
 
 	_, err = r.tickets.RunSystemAction(ctx, actor, srv.ID, SystemTicketActionRequest{
 		DatabaseName:    dbName,
 		Source:          TicketSourceUIRole,
 		ActionTag:       "role.grant_revoked",
-		Title:           fmt.Sprintf("Revoke %s privileges on %s from %q", req.Scope, dbName, roleDetail.Name),
+		Title:           fmt.Sprintf("Revoke %s privileges on %s from %q", req.Scope, dbName, roleSummary.Name),
 		Reason:          detail,
 		RedactedSQLText: stmt + ";",
 		Statements:      []string{stmt},
 		TransactionMode: "single_tx",
 		AuditAction:     "role.grant_revoked",
-		AuditTarget:     fmt.Sprintf("%s @ %s", roleDetail.Name, dbName),
+		AuditTarget:     fmt.Sprintf("%s @ %s", roleSummary.Name, dbName),
 		AuditDetail:     detail,
 	})
 	if err != nil {
@@ -633,6 +635,17 @@ func (r *Roles) RevokeGrant(ctx context.Context, actor, serverID string, roleOID
 	}
 
 	return r.Get(ctx, srv.ID, roleOID)
+}
+
+func (r *Roles) getRoleSummary(ctx context.Context, maintEP postgres.Endpoint, roleOID int64) (postgres.RoleSummary, error) {
+	summary, err := r.pgRoles.GetRoleSummaryByOID(ctx, maintEP, roleOID)
+	if errors.Is(err, postgres.ErrRoleNotFound) {
+		return postgres.RoleSummary{}, ErrRoleNotFound
+	}
+	if err != nil {
+		return postgres.RoleSummary{}, wrapPgError(err)
+	}
+	return summary, nil
 }
 
 func (r *Roles) requireAdminEndpoint(ctx context.Context, serverID string) (data.ServerRecord, postgres.Endpoint, error) {
@@ -648,11 +661,15 @@ func (r *Roles) requireAdminEndpoint(ctx context.Context, serverID string) (data
 		return data.ServerRecord{}, postgres.Endpoint{}, err
 	}
 	return srv, postgres.Endpoint{
-		Host:     srv.Host,
-		Port:     srv.Port,
-		Database: srv.MaintenanceDatabase,
-		TLSMode:  srv.TLSMode,
-		CARef:    srv.CARef,
+		ServerID:       srv.ID,
+		Purpose:        "admin",
+		TargetRevision: srv.TargetRevision,
+		ConnRevision:   srv.AdminConn.Revision,
+		Host:           srv.Host,
+		Port:           srv.Port,
+		Database:       srv.MaintenanceDatabase,
+		TLSMode:        srv.TLSMode,
+		CARef:          srv.CARef,
 		Username: srv.AdminConn.Username,
 		Password: pw,
 	}, nil

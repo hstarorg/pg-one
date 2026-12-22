@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -447,7 +446,7 @@ func buildTLSConfigs(host, tlsMode, caRef string) (*tls.Config, *tls.Config, err
 	case "verify-ca", "verify-full":
 		var roots *x509.CertPool
 		if strings.TrimSpace(caRef) != "" {
-			pemBytes, err := os.ReadFile(strings.TrimSpace(caRef))
+			pemBytes, err := readBoundedRegularFile(strings.TrimSpace(caRef), maxCACertFileBytes)
 			if err != nil {
 				return nil, nil, fmt.Errorf("read CA certificate %q: %v", caRef, sanitizeError(err))
 			}
@@ -463,46 +462,50 @@ func buildTLSConfigs(host, tlsMode, caRef string) (*tls.Config, *tls.Config, err
 				roots = sysPool
 			}
 		}
-
-		if tlsMode == "verify-full" {
-			return &tls.Config{
-				RootCAs:    roots,
-				ServerName: cleanHost,
-				MinVersion: tls.VersionTLS12,
-			}, nil, nil
-		}
-
-		// verify-ca: verify chain against RootCAs without hostname matching
-		return &tls.Config{
-			InsecureSkipVerify: true,
-			RootCAs:            roots,
-			MinVersion:         tls.VersionTLS12,
-			VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-				if len(rawCerts) == 0 {
-					return errors.New("x509: server presented no TLS certificates")
-				}
-				certs := make([]*x509.Certificate, len(rawCerts))
-				for i, asn1Data := range rawCerts {
-					cert, err := x509.ParseCertificate(asn1Data)
-					if err != nil {
-						return fmt.Errorf("x509: failed to parse server certificate: %w", err)
-					}
-					certs[i] = cert
-				}
-				intermediates := x509.NewCertPool()
-				for _, cert := range certs[1:] {
-					intermediates.AddCert(cert)
-				}
-				_, err := certs[0].Verify(x509.VerifyOptions{
-					Roots:         roots,
-					Intermediates: intermediates,
-				})
-				return err
-			},
-		}, nil, nil
+		return buildTLSConfigsWithRoots(cleanHost, tlsMode, roots)
 	default:
 		return nil, nil, fmt.Errorf("unsupported TLS mode %q", tlsMode)
 	}
+}
+
+func buildTLSConfigsWithRoots(host, tlsMode string, roots *x509.CertPool) (*tls.Config, *tls.Config, error) {
+	cleanHost := strings.Trim(host, "[]")
+	if tlsMode == "verify-full" {
+		return &tls.Config{
+			RootCAs:    roots,
+			ServerName: cleanHost,
+			MinVersion: tls.VersionTLS12,
+		}, nil, nil
+	}
+
+	// verify-ca: verify chain against RootCAs without hostname matching
+	return &tls.Config{
+		InsecureSkipVerify: true,
+		RootCAs:            roots,
+		MinVersion:         tls.VersionTLS12,
+		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+			if len(rawCerts) == 0 {
+				return errors.New("x509: server presented no TLS certificates")
+			}
+			certs := make([]*x509.Certificate, len(rawCerts))
+			for i, asn1Data := range rawCerts {
+				cert, err := x509.ParseCertificate(asn1Data)
+				if err != nil {
+					return fmt.Errorf("x509: failed to parse server certificate: %w", err)
+				}
+				certs[i] = cert
+			}
+			intermediates := x509.NewCertPool()
+			for _, cert := range certs[1:] {
+				intermediates.AddCert(cert)
+			}
+			_, err := certs[0].Verify(x509.VerifyOptions{
+				Roots:         roots,
+				Intermediates: intermediates,
+			})
+			return err
+		},
+	}, nil, nil
 }
 
 func describeTLSStage(tlsMode, caRef string, negotiated bool, version uint16) StageStatus {

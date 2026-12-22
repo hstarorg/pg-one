@@ -109,12 +109,17 @@ type ActiveJobCounter interface {
 	CountActiveJobsByServer(ctx context.Context, serverID string) (int, error)
 }
 
+type PoolEvictor interface {
+	EvictServer(serverID string)
+}
+
 type Servers struct {
-	store      *data.ServerStore
-	audit      *data.AuditStore
-	jobCounter ActiveJobCounter
-	prober     PostgresProber
-	box        *secretbox.Box
+	store       *data.ServerStore
+	audit       *data.AuditStore
+	jobCounter  ActiveJobCounter
+	poolEvictor PoolEvictor
+	prober      PostgresProber
+	box         *secretbox.Box
 }
 
 func NewServers(store *data.ServerStore, audit *data.AuditStore, prober PostgresProber, box *secretbox.Box) *Servers {
@@ -128,6 +133,10 @@ func NewServers(store *data.ServerStore, audit *data.AuditStore, prober Postgres
 
 func (s *Servers) SetActiveJobCounter(counter ActiveJobCounter) {
 	s.jobCounter = counter
+}
+
+func (s *Servers) SetPoolEvictor(evictor PoolEvictor) {
+	s.poolEvictor = evictor
 }
 
 func (s *Servers) List(ctx context.Context) ([]Server, error) {
@@ -584,6 +593,9 @@ func (s *Servers) Update(ctx context.Context, actor, serverID string, req Update
 	if !updated {
 		return Server{}, ErrServerNotFound
 	}
+	if s.poolEvictor != nil {
+		s.poolEvictor.EvictServer(rec.ID)
+	}
 
 	var changes []string
 	if rec.Name != prevName {
@@ -640,6 +652,9 @@ func (s *Servers) Retire(ctx context.Context, actor, serverID string) error {
 	}
 	if !retired {
 		return ErrServerNotFound
+	}
+	if s.poolEvictor != nil {
+		s.poolEvictor.EvictServer(rec.ID)
 	}
 	s.recordAudit(ctx, rec, actor, "server.retired", "succeeded", fmt.Sprintf(
 		"Retired PostgreSQL server connection %q (%s:%d/%s)",

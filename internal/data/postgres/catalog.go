@@ -19,13 +19,17 @@ import (
 )
 
 type Endpoint struct {
-	Host     string
-	Port     int
-	Database string
-	TLSMode  string
-	CARef    string
-	Username string
-	Password string
+	ServerID       string
+	Purpose        string // "admin" | "query"
+	TargetRevision int
+	ConnRevision   int
+	Host           string
+	Port           int
+	Database       string
+	TLSMode        string
+	CARef          string
+	Username       string
+	Password       string
 }
 
 type DatabaseMeta struct {
@@ -120,6 +124,7 @@ type PreviewResult struct {
 type Catalog struct {
 	DialTimeout  time.Duration
 	QueryTimeout time.Duration
+	pools        *PoolManager
 }
 
 func NewCatalog() *Catalog {
@@ -129,28 +134,24 @@ func NewCatalog() *Catalog {
 	}
 }
 
-func (c *Catalog) openConn(ctx context.Context, ep Endpoint) (*pgx.Conn, error) {
-	tlsCfg, fallbackCfg, err := buildTLSConfigs(ep.Host, ep.TLSMode, ep.CARef)
-	if err != nil {
-		return nil, err
-	}
-	connCfg, err := makeConnConfig(ep.Host, ep.Port, ep.Database, ep.Username, ep.Password, tlsCfg, fallbackCfg, c.DialTimeout)
-	if err != nil {
-		return nil, err
-	}
-	connCfg.RuntimeParams["application_name"] = "pg-one-catalog"
-	return pgx.ConnectConfig(ctx, connCfg)
+func (c *Catalog) SetPoolManager(pm *PoolManager) {
+	c.pools = pm
+}
+
+func (c *Catalog) acquireConn(ctx context.Context, ep Endpoint) (*PooledConn, error) {
+	return acquireConn(ctx, c.pools, ep, "pg-one-catalog", c.DialTimeout)
 }
 
 func (c *Catalog) ListDatabases(ctx context.Context, ep Endpoint) ([]DatabaseMeta, error) {
 	qCtx, cancel := context.WithTimeout(ctx, c.QueryTimeout)
 	defer cancel()
 
-	conn, err := c.openConn(qCtx, ep)
+	pconn, err := c.acquireConn(qCtx, ep)
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close(context.Background())
+	defer pconn.Release()
+	conn := pconn.Conn()
 
 	rows, err := conn.Query(qCtx, `
 		SELECT
@@ -205,11 +206,12 @@ func (c *Catalog) ListRoleNames(ctx context.Context, ep Endpoint) ([]string, err
 	qCtx, cancel := context.WithTimeout(ctx, c.QueryTimeout)
 	defer cancel()
 
-	conn, err := c.openConn(qCtx, ep)
+	pconn, err := c.acquireConn(qCtx, ep)
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close(context.Background())
+	defer pconn.Release()
+	conn := pconn.Conn()
 
 	rows, err := conn.Query(qCtx, `
 		SELECT rolname
@@ -237,11 +239,12 @@ func (c *Catalog) ListSchemas(ctx context.Context, ep Endpoint) ([]SchemaMeta, e
 	qCtx, cancel := context.WithTimeout(ctx, c.QueryTimeout)
 	defer cancel()
 
-	conn, err := c.openConn(qCtx, ep)
+	pconn, err := c.acquireConn(qCtx, ep)
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close(context.Background())
+	defer pconn.Release()
+	conn := pconn.Conn()
 
 	rows, err := conn.Query(qCtx, `
 		SELECT
@@ -275,11 +278,12 @@ func (c *Catalog) ListRelations(ctx context.Context, ep Endpoint, includeColumns
 	qCtx, cancel := context.WithTimeout(ctx, c.QueryTimeout)
 	defer cancel()
 
-	conn, err := c.openConn(qCtx, ep)
+	pconn, err := c.acquireConn(qCtx, ep)
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close(context.Background())
+	defer pconn.Release()
+	conn := pconn.Conn()
 
 	rows, err := conn.Query(qCtx, `
 		SELECT
@@ -346,13 +350,13 @@ func (c *Catalog) GetRelationDetail(ctx context.Context, ep Endpoint, relationOI
 	qCtx, cancel := context.WithTimeout(ctx, c.QueryTimeout)
 	defer cancel()
 
-	conn, err := c.openConn(qCtx, ep)
+	pconn, err := c.acquireConn(qCtx, ep)
 	if err != nil {
 		return RelationDetail{}, err
 	}
-	defer conn.Close(context.Background())
+	defer pconn.Release()
 
-	return loadRelationDetailWithConn(qCtx, conn, relationOID)
+	return loadRelationDetailWithConn(qCtx, pconn.Conn(), relationOID)
 }
 
 func loadRelationDetailWithConn(ctx context.Context, conn *pgx.Conn, relationOID int64) (RelationDetail, error) {
@@ -528,12 +532,12 @@ func (c *Catalog) PreviewRelation(
 	qCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	adminConn, err := c.openConn(qCtx, adminEndpoint)
+	adminConn, err := c.acquireConn(qCtx, adminEndpoint)
 	if err != nil {
 		return PreviewResult{}, err
 	}
-	detail, err := loadRelationDetailWithConn(qCtx, adminConn, relationOID)
-	_ = adminConn.Close(context.Background())
+	detail, err := loadRelationDetailWithConn(qCtx, adminConn.Conn(), relationOID)
+	adminConn.Release()
 	if err != nil {
 		return PreviewResult{}, err
 	}
@@ -644,11 +648,12 @@ func (c *Catalog) PreviewRelation(
 	)
 
 	start := time.Now()
-	previewConn, err := c.openConn(qCtx, previewEndpoint)
+	previewPoolConn, err := c.acquireConn(qCtx, previewEndpoint)
 	if err != nil {
 		return PreviewResult{}, err
 	}
-	defer previewConn.Close(context.Background())
+	defer previewPoolConn.Release()
+	previewConn := previewPoolConn.Conn()
 
 	tx, err := previewConn.BeginTx(qCtx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {

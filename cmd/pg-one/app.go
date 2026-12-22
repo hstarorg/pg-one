@@ -28,6 +28,9 @@ func run(ctx context.Context, cfg config) error {
 		return err
 	}
 
+	pgPools := postgres.NewPoolManager()
+	defer pgPools.Close()
+
 	auth := biz.NewAuth(data.NewAuthStore(db))
 	serverStore := data.NewServerStore(db)
 	dbRefStore := data.NewDatabaseRefStore(db)
@@ -35,11 +38,17 @@ func run(ctx context.Context, cfg config) error {
 	auditStore := data.NewAuditStore(db)
 	ticketStore := data.NewTicketStore(db)
 	pgCatalog := postgres.NewCatalog()
+	pgCatalog.SetPoolManager(pgPools)
+	queryRunner := postgres.NewQueryRunner()
+	queryRunner.SetPoolManager(pgPools)
+	rolesMgr := postgres.NewRolesManager()
+	rolesMgr.SetPoolManager(pgPools)
 	servers := biz.NewServers(serverStore, auditStore, postgres.NewProber(), box)
 	servers.SetActiveJobCounter(ticketStore)
+	servers.SetPoolEvictor(pgPools)
 	catalog := biz.NewCatalog(serverStore, dbRefStore, historyStore, auditStore, pgCatalog, box)
-	queries := biz.NewQueries(serverStore, dbRefStore, historyStore, data.NewSavedQueryStore(db), postgres.NewQueryRunner(), box)
-	roles := biz.NewRoles(serverStore, auditStore, pgCatalog, postgres.NewRolesManager(), box)
+	queries := biz.NewQueries(serverStore, dbRefStore, historyStore, data.NewSavedQueryStore(db), queryRunner, box)
+	roles := biz.NewRoles(serverStore, auditStore, pgCatalog, rolesMgr, box)
 	tickets := biz.NewTickets(serverStore, dbRefStore, ticketStore, auditStore, pgCatalog, postgres.NewTicketExecutor(), box)
 	catalog.SetTicketRunner(tickets)
 	roles.SetTicketRunner(tickets)

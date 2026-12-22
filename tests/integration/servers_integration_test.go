@@ -679,3 +679,70 @@ func startMockPostgresTLSServer(t *testing.T, cert tls.Certificate) int {
 
 	return ln.Addr().(*net.TCPAddr).Port
 }
+
+func TestServerPoolReuseAndEvictionOnRotationAndRetireIntegration(t *testing.T) {
+	pg := acquirePostgresTarget(t)
+	ts := NewTestServer(t, "", nil)
+	cookie := bootstrapSignedInAdmin(t, ts)
+
+	resp, body := ts.RequestJSON(http.MethodPost, "/api/v1/servers", biz.CreateServerRequest{
+		Name:                "Pooled Primary",
+		Host:                pg.Host,
+		Port:                pg.Port,
+		MaintenanceDatabase: pg.Database,
+		TLSMode:             "disable",
+		AdminUsername:       pg.AdminUser,
+		AdminPassword:       pg.AdminPassword,
+	}, cookie)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create server = %d: %s", resp.StatusCode, string(body))
+	}
+	var srv biz.Server
+	if err := json.Unmarshal(body, &srv); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := ts.Pools.ActivePoolCount(srv.ID); got != 0 {
+		t.Fatalf("initial cached pool count = %d, want 0 (prober dials directly)", got)
+	}
+
+	//Repeated catalog calls should populate and reuse the exact same maintenance DB pool (1 pool, not N).
+	for i := 0; i < 4; i++ {
+		r, b := ts.RequestJSON(http.MethodGet, "/api/v1/servers/"+srv.ID+"/databases", nil, cookie)
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("GET /databases #%d = %d: %s", i, r.StatusCode, string(b))
+		}
+	}
+	if got := ts.Pools.ActivePoolCount(srv.ID); got != 1 {
+		t.Fatalf("cached pool count after 4 GET /databases calls = %d, want 1", got)
+	}
+
+	// Updating server settings / credentials immediately evicts cached pools for srv.ID.
+	newName := "Pooled Primary Renamed"
+	rUpd, bUpd := ts.RequestJSON(http.MethodPatch, "/api/v1/servers/"+srv.ID, biz.UpdateServerRequest{
+		Name: &newName,
+	}, cookie)
+	if rUpd.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH /servers/%s = %d: %s", srv.ID, rUpd.StatusCode, string(bUpd))
+	}
+	if got := ts.Pools.ActivePoolCount(srv.ID); got != 0 {
+		t.Fatalf("cached pool count after PATCH = %d, want 0 (evicted)", got)
+	}
+
+	// Warm pool again, then retire server -> pool is evicted immediately.
+	rDB, bDB := ts.RequestJSON(http.MethodGet, "/api/v1/servers/"+srv.ID+"/databases", nil, cookie)
+	if rDB.StatusCode != http.StatusOK {
+		t.Fatalf("GET /databases post-update = %d: %s", rDB.StatusCode, string(bDB))
+	}
+	if got := ts.Pools.ActivePoolCount(srv.ID); got != 1 {
+		t.Fatalf("cached pool count post-update = %d, want 1", got)
+	}
+
+	rRet, bRet := ts.RequestJSON(http.MethodDelete, "/api/v1/servers/"+srv.ID, nil, cookie)
+	if rRet.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE /servers/%s = %d: %s", srv.ID, rRet.StatusCode, string(bRet))
+	}
+	if got := ts.Pools.ActivePoolCount(srv.ID); got != 0 {
+		t.Fatalf("cached pool count after retire = %d, want 0", got)
+	}
+}

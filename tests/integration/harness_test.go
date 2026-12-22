@@ -244,6 +244,7 @@ type TestServer struct {
 	Server   *httptest.Server
 	Client   *http.Client
 	Executor *postgres.TicketExecutor
+	Pools    *postgres.PoolManager
 	Backups  *biz.Backups
 }
 
@@ -270,6 +271,8 @@ func NewTestServerWithDBPath(t *testing.T, dbPath, publicOrigin string, assets f
 		t.Fatalf("new secretbox: %v", err)
 	}
 
+	pgPools := postgres.NewPoolManager()
+
 	auth := biz.NewAuth(data.NewAuthStore(db))
 	serverStore := data.NewServerStore(db)
 	dbRefStore := data.NewDatabaseRefStore(db)
@@ -277,11 +280,17 @@ func NewTestServerWithDBPath(t *testing.T, dbPath, publicOrigin string, assets f
 	auditStore := data.NewAuditStore(db)
 	ticketStore := data.NewTicketStore(db)
 	pgCatalog := postgres.NewCatalog()
+	pgCatalog.SetPoolManager(pgPools)
+	queryRunner := postgres.NewQueryRunner()
+	queryRunner.SetPoolManager(pgPools)
+	rolesMgr := postgres.NewRolesManager()
+	rolesMgr.SetPoolManager(pgPools)
 	servers := biz.NewServers(serverStore, auditStore, postgres.NewProber(), box)
 	servers.SetActiveJobCounter(ticketStore)
+	servers.SetPoolEvictor(pgPools)
 	catalog := biz.NewCatalog(serverStore, dbRefStore, historyStore, auditStore, pgCatalog, box)
-	queries := biz.NewQueries(serverStore, dbRefStore, historyStore, data.NewSavedQueryStore(db), postgres.NewQueryRunner(), box)
-	roles := biz.NewRoles(serverStore, auditStore, pgCatalog, postgres.NewRolesManager(), box)
+	queries := biz.NewQueries(serverStore, dbRefStore, historyStore, data.NewSavedQueryStore(db), queryRunner, box)
+	roles := biz.NewRoles(serverStore, auditStore, pgCatalog, rolesMgr, box)
 	ticketExecutor := postgres.NewTicketExecutor()
 	tickets := biz.NewTickets(serverStore, dbRefStore, ticketStore, auditStore, pgCatalog, ticketExecutor, box)
 	catalog.SetTicketRunner(tickets)
@@ -321,6 +330,7 @@ func NewTestServerWithDBPath(t *testing.T, dbPath, publicOrigin string, assets f
 		cancelWorker()
 		tickets.Wait()
 		backups.Wait()
+		pgPools.Close()
 	})
 
 	return &TestServer{
@@ -331,6 +341,7 @@ func NewTestServerWithDBPath(t *testing.T, dbPath, publicOrigin string, assets f
 		Server:   ts,
 		Client:   ts.Client(),
 		Executor: ticketExecutor,
+		Pools:    pgPools,
 		Backups:  backups,
 	}
 }

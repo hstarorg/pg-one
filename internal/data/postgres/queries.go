@@ -45,6 +45,7 @@ type QueryRunner struct {
 	StmtTimeout   time.Duration
 	MaxRows       int
 	MaxResultByte int
+	pools         *PoolManager
 }
 
 func NewQueryRunner() *QueryRunner {
@@ -54,6 +55,10 @@ func NewQueryRunner() *QueryRunner {
 		MaxRows:       DefaultMaxRows,
 		MaxResultByte: DefaultMaxResultByte,
 	}
+}
+
+func (r *QueryRunner) SetPoolManager(pm *PoolManager) {
+	r.pools = pm
 }
 
 func (r *QueryRunner) ExecuteReadOnly(
@@ -78,22 +83,13 @@ func (r *QueryRunner) ExecuteReadOnly(
 	execCtx, cancel := context.WithTimeout(ctx, stmtTimeout+5*time.Second)
 	defer cancel()
 
-	tlsCfg, fallbackCfg, err := buildTLSConfigs(ep.Host, ep.TLSMode, ep.CARef)
-	if err != nil {
-		return QueryExecutionResult{}, nil, err
-	}
-	connCfg, err := makeConnConfig(ep.Host, ep.Port, ep.Database, ep.Username, ep.Password, tlsCfg, fallbackCfg, r.DialTimeout)
-	if err != nil {
-		return QueryExecutionResult{}, nil, err
-	}
-	connCfg.RuntimeParams["application_name"] = "pg-one-sql-workbench"
-
 	start := time.Now()
-	conn, err := pgx.ConnectConfig(execCtx, connCfg)
+	pconn, err := acquireConn(execCtx, r.pools, ep, "pg-one-sql-workbench", r.DialTimeout)
 	if err != nil {
 		return QueryExecutionResult{}, extractQueryError(err), err
 	}
-	defer conn.Close(context.Background())
+	defer pconn.Release()
+	conn := pconn.Conn()
 
 	tx, err := conn.BeginTx(execCtx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {

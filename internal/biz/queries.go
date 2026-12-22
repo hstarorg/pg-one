@@ -286,13 +286,17 @@ func (q *Queries) Execute(
 			return QueryResponse{}, err
 		}
 		ep = postgres.Endpoint{
-			Host:     srv.Host,
-			Port:     srv.Port,
-			Database: dbRef.Name,
-			TLSMode:  srv.TLSMode,
-			CARef:    srv.CARef,
-			Username: srv.QueryConn.Username,
-			Password: queryPass,
+			ServerID:       srv.ID,
+			Purpose:        "query",
+			TargetRevision: srv.TargetRevision,
+			ConnRevision:   srv.QueryConn.Revision,
+			Host:           srv.Host,
+			Port:           srv.Port,
+			Database:       dbRef.Name,
+			TLSMode:        srv.TLSMode,
+			CARef:          srv.CARef,
+			Username:       srv.QueryConn.Username,
+			Password:       queryPass,
 		}
 	} else {
 		adminPass, err := q.box.Open(srv.AdminConn.CredentialCiphertext, srv.ID+":admin")
@@ -300,13 +304,17 @@ func (q *Queries) Execute(
 			return QueryResponse{}, err
 		}
 		ep = postgres.Endpoint{
-			Host:     srv.Host,
-			Port:     srv.Port,
-			Database: dbRef.Name,
-			TLSMode:  srv.TLSMode,
-			CARef:    srv.CARef,
-			Username: srv.AdminConn.Username,
-			Password: adminPass,
+			ServerID:       srv.ID,
+			Purpose:        "admin",
+			TargetRevision: srv.TargetRevision,
+			ConnRevision:   srv.AdminConn.Revision,
+			Host:           srv.Host,
+			Port:           srv.Port,
+			Database:       dbRef.Name,
+			TLSMode:        srv.TLSMode,
+			CARef:          srv.CARef,
+			Username:       srv.AdminConn.Username,
+			Password:       adminPass,
 		}
 	}
 

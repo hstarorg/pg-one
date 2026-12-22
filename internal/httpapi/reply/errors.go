@@ -106,6 +106,8 @@ func HandleError(c *echo.Context, err error) {
 		status, body.Code, body.Message = http.StatusUnauthorized, "invalid_credentials", "Check your username and password and try again."
 	case errors.Is(err, biz.ErrSession):
 		status, body.Code, body.Message = http.StatusUnauthorized, "session_expired", "Sign in to continue."
+	case errors.Is(err, biz.ErrAuthRateLimited):
+		status, body.Code, body.Message = http.StatusTooManyRequests, "auth_rate_limited", "Too many failed sign-in attempts. Wait a moment before trying again."
 	case errors.Is(err, biz.ErrAuthBusy):
 		status, body.Code, body.Message = http.StatusTooManyRequests, "auth_busy", "Please wait a moment and try again."
 	case status == http.StatusNotFound:

@@ -39,6 +39,7 @@ func run(ctx context.Context, cfg config) error {
 	maintenance := biz.NewMaintenance(authStore, historyStore, cfg.queryHistoryRetentionDays)
 	maintenance.Start(ctx)
 	auditStore := data.NewAuditStore(db)
+	auth.SetAuditStore(auditStore)
 	ticketStore := data.NewTicketStore(db)
 	pgCatalog := postgres.NewCatalog()
 	pgCatalog.SetPoolManager(pgPools)
@@ -73,6 +74,11 @@ func run(ctx context.Context, cfg config) error {
 		return err
 	}
 	slog.Info("pg-one listening", "address", listener.Addr().String())
+	if cfg.publicOrigin == "" {
+		if host, _, hErr := net.SplitHostPort(cfg.addr); hErr == nil && (host == "" || host == "0.0.0.0" || host == "::") {
+			slog.Warn("listening on non-loopback address without PGONE_PUBLIC_ORIGIN; set PGONE_PUBLIC_ORIGIN=https://... when deploying behind a reverse proxy")
+		}
+	}
 	exited := make(chan error, 1)
 	go func() {
 		exited <- server.Serve(listener)

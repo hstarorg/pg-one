@@ -281,6 +281,7 @@ func NewTestServerWithDBPath(t *testing.T, dbPath, publicOrigin string, assets f
 	historyStore := data.NewQueryHistoryStore(db)
 	maintenance := biz.NewMaintenance(authStore, historyStore, biz.DefaultQueryHistoryRetentionDays)
 	auditStore := data.NewAuditStore(db)
+	auth.SetAuditStore(auditStore)
 	ticketStore := data.NewTicketStore(db)
 	pgCatalog := postgres.NewCatalog()
 	pgCatalog.SetPoolManager(pgPools)

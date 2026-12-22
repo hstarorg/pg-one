@@ -873,3 +873,113 @@ func TestSQLiteIndexesRetentionWorkerAndAgentLogPruningIntegration(t *testing.T)
 		t.Fatalf("unexpected truncated log len=%d content=%q", len(trimmed), string(trimmed))
 	}
 }
+
+func TestSecurityHardeningAuthAuditRateLimitAndProbeBoundsIntegration(t *testing.T) {
+	ts := NewTestServer(t, "", nil)
+
+	// 1. Setup + failed login + successful login + password change + logout all record audit_events.
+	resp, body := ts.RequestJSON(http.MethodPost, "/api/v1/setup", map[string]string{
+		"username": "admin",
+		"password": "pass8chr",
+	}, nil)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("setup = %d: %s", resp.StatusCode, string(body))
+	}
+
+	failLogin, _ := ts.RequestJSON(http.MethodPost, "/api/v1/session", map[string]string{
+		"username": "admin",
+		"password": "wrong-password-1",
+	}, nil)
+	if failLogin.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("failed login = %d, want 401", failLogin.StatusCode)
+	}
+
+	okLogin, okBody := ts.RequestJSON(http.MethodPost, "/api/v1/session", map[string]string{
+		"username": "admin",
+		"password": "pass8chr",
+	}, nil)
+	if okLogin.StatusCode != http.StatusOK {
+		t.Fatalf("valid login = %d: %s", okLogin.StatusCode, string(okBody))
+	}
+	cookie := okLogin.Cookies()[0]
+
+	// 2. Link-local metadata IPs (169.254.169.254, fe80::1), unspecified (0.0.0.0), and unsafe caCertRef paths are rejected.
+	for _, blockedHost := range []string{"169.254.169.254", "fe80::1", "0.0.0.0"} {
+		pResp, pBody := ts.RequestJSON(http.MethodPost, "/api/v1/server-connection-tests", map[string]any{
+			"host":                blockedHost,
+			"port":                5432,
+			"maintenanceDatabase": "postgres",
+			"tlsMode":             "disable",
+			"adminUsername":       "postgres",
+			"adminPassword":       "secret",
+		}, cookie)
+		if pResp.StatusCode != http.StatusBadRequest || decodeAPIError(t, pBody).FieldErrors["host"] == "" {
+			t.Fatalf("expected 400 host field error for %s, got %d: %s", blockedHost, pResp.StatusCode, string(pBody))
+		}
+	}
+
+	for _, blockedCA := range []string{"/dev/zero", "/proc/self/environ", "../outside/ca.pem"} {
+		pResp, pBody := ts.RequestJSON(http.MethodPost, "/api/v1/server-connection-tests", map[string]any{
+			"host":                "127.0.0.1",
+			"port":                5432,
+			"maintenanceDatabase": "postgres",
+			"tlsMode":             "verify-ca",
+			"caCertRef":           blockedCA,
+			"adminUsername":       "postgres",
+			"adminPassword":       "secret",
+		}, cookie)
+		if pResp.StatusCode != http.StatusBadRequest || decodeAPIError(t, pBody).FieldErrors["caCertRef"] == "" {
+			t.Fatalf("expected 400 caCertRef field error for %q, got %d: %s", blockedCA, pResp.StatusCode, string(pBody))
+		}
+	}
+
+	// Verify PGONE_CERTS_DIR directory confinement when set.
+	certsDir := t.TempDir()
+	outsideFile := filepath.Join(t.TempDir(), "outside-ca.pem")
+	_ = os.WriteFile(outsideFile, []byte("-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n"), 0o600)
+	t.Setenv("PGONE_CERTS_DIR", certsDir)
+	pResp, pBody := ts.RequestJSON(http.MethodPost, "/api/v1/server-connection-tests", map[string]any{
+		"host":                "127.0.0.1",
+		"port":                5432,
+		"maintenanceDatabase": "postgres",
+		"tlsMode":             "verify-ca",
+		"caCertRef":           outsideFile,
+		"adminUsername":       "postgres",
+		"adminPassword":       "secret",
+	}, cookie)
+	if pResp.StatusCode != http.StatusBadRequest || decodeAPIError(t, pBody).FieldErrors["caCertRef"] == "" {
+		t.Fatalf("expected PGONE_CERTS_DIR escape to fail with 400, got %d: %s", pResp.StatusCode, string(pBody))
+	}
+
+	// Logout and verify auth audit trail rows in SQLite.
+	outResp, _ := ts.RequestJSON(http.MethodDelete, "/api/v1/session", nil, cookie)
+	if outResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("logout = %d", outResp.StatusCode)
+	}
+
+	for _, wantAction := range []string{"auth.setup", "auth.login", "auth.logout"} {
+		var cnt int
+		if err := ts.DB.QueryRowContext(t.Context(), `SELECT COUNT(1) FROM audit_events WHERE action = ?`, wantAction).Scan(&cnt); err != nil {
+			t.Fatal(err)
+		}
+		if cnt == 0 {
+			t.Fatalf("expected audit_events entry for %s", wantAction)
+		}
+	}
+
+	// 3. Repeated failed sign-in attempts trigger 429 auth_rate_limited.
+	sawRateLimit := false
+	for i := 0; i < 12; i++ {
+		r, b := ts.RequestJSON(http.MethodPost, "/api/v1/session", map[string]string{
+			"username": "admin",
+			"password": "brute-force-guess",
+		}, nil)
+		if r.StatusCode == http.StatusTooManyRequests && decodeAPIError(t, b).Code == "auth_rate_limited" {
+			sawRateLimit = true
+			break
+		}
+	}
+	if !sawRateLimit {
+		t.Fatal("expected repeated failed login attempts to trigger 429 auth_rate_limited")
+	}
+}

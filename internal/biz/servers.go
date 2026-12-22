@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -744,6 +747,14 @@ func validateConnectionInput(
 	if host == "" || len(host) > 255 || strings.ContainsAny(host, " \t\r\n/@") {
 		return postgres.ProbeInput{}, &FieldError{Field: "host", Message: "Enter a valid PostgreSQL host or IP address."}
 	}
+	if parsedIP := net.ParseIP(strings.Trim(host, "[]")); parsedIP != nil {
+		if postgres.IsBlockedTargetIP(parsedIP) {
+			return postgres.ProbeInput{}, &FieldError{
+				Field:   "host",
+				Message: "Link-local, multicast, and unspecified IP addresses are not permitted.",
+			}
+		}
+	}
 	if port < 1 || port > 65535 {
 		return postgres.ProbeInput{}, &FieldError{Field: "port", Message: "Enter a valid TCP port between 1 and 65535."}
 	}
@@ -762,8 +773,12 @@ func validateConnectionInput(
 	caRef := strings.TrimSpace(rawCA)
 	if tlsMode != "verify-ca" && tlsMode != "verify-full" {
 		caRef = ""
-	} else if len(caRef) > 512 {
-		return postgres.ProbeInput{}, &FieldError{Field: "caCertRef", Message: "CA certificate path must be at most 512 bytes."}
+	} else if caRef != "" {
+		validatedCA, caErr := validateCACertRefPath(caRef)
+		if caErr != nil {
+			return postgres.ProbeInput{}, caErr
+		}
+		caRef = validatedCA
 	}
 
 	adminUser := strings.TrimSpace(rawAdminUser)
@@ -805,6 +820,58 @@ func validateConnectionInput(
 		QueryUsername:          queryUser,
 		QueryPassword:          queryPass,
 	}, nil
+}
+
+func validateCACertRefPath(rawCA string) (string, error) {
+	if len(rawCA) > 512 {
+		return "", &FieldError{Field: "caCertRef", Message: "CA certificate path must be at most 512 bytes."}
+	}
+	for _, r := range rawCA {
+		if r < 0x20 || r == 0x7f {
+			return "", &FieldError{Field: "caCertRef", Message: "CA certificate path contains invalid control characters."}
+		}
+	}
+	for _, seg := range strings.FieldsFunc(filepath.ToSlash(rawCA), func(r rune) bool { return r == '/' }) {
+		if seg == ".." {
+			return "", &FieldError{Field: "caCertRef", Message: "CA certificate path must not contain '..' traversal segments."}
+		}
+	}
+	cleaned := filepath.Clean(rawCA)
+	slashPath := filepath.ToSlash(cleaned)
+	for _, blockedPrefix := range []string{"/dev/", "/proc/", "/sys/"} {
+		if strings.HasPrefix(slashPath, blockedPrefix) || slashPath == strings.TrimSuffix(blockedPrefix, "/") {
+			return "", &FieldError{Field: "caCertRef", Message: "CA certificate path must point to a regular PEM file."}
+		}
+	}
+	if certsDir := strings.TrimSpace(os.Getenv("PGONE_CERTS_DIR")); certsDir != "" {
+		baseAbs, err := filepath.Abs(certsDir)
+		if err != nil {
+			return "", &FieldError{Field: "caCertRef", Message: "Configured PGONE_CERTS_DIR is invalid."}
+		}
+		if resolvedBase, rErr := filepath.EvalSymlinks(baseAbs); rErr == nil {
+			baseAbs = resolvedBase
+		}
+		targetPath := cleaned
+		if !filepath.IsAbs(targetPath) {
+			targetPath = filepath.Join(baseAbs, targetPath)
+		}
+		targetAbs, err := filepath.Abs(targetPath)
+		if err != nil {
+			return "", &FieldError{Field: "caCertRef", Message: "Invalid CA certificate path."}
+		}
+		if resolvedTarget, rErr := filepath.EvalSymlinks(targetAbs); rErr == nil {
+			targetAbs = resolvedTarget
+		}
+		rel, err := filepath.Rel(baseAbs, targetAbs)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return "", &FieldError{
+				Field:   "caCertRef",
+				Message: "CA certificate path must reside within PGONE_CERTS_DIR.",
+			}
+		}
+		return targetAbs, nil
+	}
+	return cleaned, nil
 }
 
 func toServerDTO(rec data.ServerRecord) Server {

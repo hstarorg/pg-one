@@ -1,8 +1,11 @@
 package routes
 
 import (
+	"context"
 	"errors"
+	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/hstarorg/pg-one/internal/biz"
@@ -43,7 +46,7 @@ func (r authRoutes) setup(c *echo.Context) error {
 	if err := reply.DecodeJSON(c, &input); err != nil {
 		return err
 	}
-	if err := r.auth.Setup(c.Request().Context(), input.Username, input.Password); err != nil {
+	if err := r.auth.Setup(withRequestIP(c), input.Username, input.Password); err != nil {
 		return err
 	}
 	return c.JSON(http.StatusCreated, sessionState{Initialized: true})
@@ -57,7 +60,7 @@ func (r authRoutes) login(c *echo.Context) error {
 	if err := reply.DecodeJSON(c, &input); err != nil {
 		return err
 	}
-	session, err := r.auth.Login(c.Request().Context(), input.Username, input.Password)
+	session, err := r.auth.Login(withRequestIP(c), input.Username, input.Password)
 	if err != nil {
 		return err
 	}
@@ -83,7 +86,7 @@ func (r authRoutes) session(c *echo.Context) error {
 }
 
 func (r authRoutes) logout(c *echo.Context, session biz.Session) error {
-	if err := r.auth.Logout(c.Request().Context(), session); err != nil {
+	if err := r.auth.Logout(withRequestIP(c), session); err != nil {
 		return err
 	}
 	r.clearSessionCookie(c)
@@ -98,7 +101,7 @@ func (r authRoutes) changePassword(c *echo.Context, session biz.Session) error {
 	if err := reply.DecodeJSON(c, &input); err != nil {
 		return err
 	}
-	err := r.auth.ChangePassword(c.Request().Context(), session, input.CurrentPassword, input.NewPassword)
+	err := r.auth.ChangePassword(withRequestIP(c), session, input.CurrentPassword, input.NewPassword)
 	if errors.Is(err, biz.ErrCredentials) {
 		return reply.NewError(http.StatusBadRequest, "incorrect_current_password", "The current password is incorrect.")
 	}
@@ -134,4 +137,12 @@ func stateFor(username string, expiresAt time.Time) sessionState {
 		Initialized: true, Authenticated: true, Username: username,
 		ExpiresAt: expiresAt.UTC().Format(time.RFC3339),
 	}
+}
+
+func withRequestIP(c *echo.Context) context.Context {
+	remote := strings.TrimSpace(c.Request().RemoteAddr)
+	if host, _, err := net.SplitHostPort(remote); err == nil && host != "" {
+		remote = host
+	}
+	return biz.WithClientIP(c.Request().Context(), remote)
 }

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/hstarorg/pg-one/internal/biz"
@@ -127,11 +128,22 @@ func (r backupRoutes) saveSchedules(c *echo.Context, session biz.Session) error 
 }
 
 func (r backupRoutes) listRuns(c *echo.Context, _ biz.Session) error {
-	runs, err := r.backups.ListRuns(c.Request().Context(), c.Param("serverId"))
+	limit := 30
+	if raw := c.QueryParam("limit"); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+	page, err := r.backups.ListRunsPage(
+		c.Request().Context(),
+		c.Param("serverId"),
+		c.QueryParam("cursor"),
+		limit,
+	)
 	if err != nil {
 		return err
 	}
-	return c.JSON(http.StatusOK, map[string]any{"runs": runs})
+	return c.JSON(http.StatusOK, page)
 }
 
 func (r backupRoutes) triggerRun(c *echo.Context, session biz.Session) error {

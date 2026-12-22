@@ -1796,53 +1796,101 @@ func (s *BackupStore) ExpireStaleBackupLeases(ctx context.Context, now time.Time
 // Queries: Backup Runs, Backup Sets & Restore Drills
 // ============================================================================
 
+type BackupRunPage struct {
+	Runs       []BackupRunRecord
+	HasMore    bool
+	NextCursor string
+}
+
 func (s *BackupStore) ListRuns(ctx context.Context, serverID string, limit int) ([]BackupRunRecord, error) {
-	if limit <= 0 || limit > 100 {
-		limit = 30
-	}
-	rows, err := s.db.QueryContext(ctx, backupRunSelectSQL+`
-		WHERE br.server_id = ?
-		ORDER BY br.created_at DESC, br.id DESC
-		LIMIT ?
-	`, serverID, limit)
+	page, err := s.ListRunsPage(ctx, serverID, "", limit)
 	if err != nil {
 		return nil, err
 	}
+	return page.Runs, nil
+}
+
+func (s *BackupStore) ListRunsPage(
+	ctx context.Context,
+	serverID, cursor string,
+	limit int,
+) (BackupRunPage, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+
+	clauses := []string{"br.server_id = ?"}
+	args := []any{serverID}
+	hasCursor := false
+	if curMs, curID, ok := parseStringIDCursor(cursor); ok {
+		hasCursor = true
+		clauses = append(clauses, "(br.created_at < ? OR (br.created_at = ? AND br.id < ?))")
+		args = append(args, curMs, curMs, curID)
+	}
+	args = append(args, limit+1)
+
+	rows, err := s.db.QueryContext(
+		ctx,
+		backupRunSelectSQL+" WHERE "+strings.Join(clauses, " AND ")+" ORDER BY br.created_at DESC, br.id DESC LIMIT ?",
+		args...,
+	)
+	if err != nil {
+		return BackupRunPage{}, err
+	}
 	defer rows.Close()
 
-	var out []BackupRunRecord
-	seenIDs := make(map[string]bool, limit)
+	out := make([]BackupRunRecord, 0, limit+1)
 	for rows.Next() {
 		rec, err := scanBackupRun(rows)
 		if err != nil {
-			return nil, err
+			return BackupRunPage{}, err
 		}
-		seenIDs[rec.ID] = true
 		out = append(out, rec)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return BackupRunPage{}, err
 	}
 
-	// Ensure unresolved needs_reconciliation / running runs on active repositories are never hidden behind >limit skipped rows.
-	extraRows, err := s.db.QueryContext(ctx, backupRunSelectSQL+`
-		JOIN backup_repositories rp ON rp.id = br.repository_id
-		WHERE br.server_id = ?
-		  AND rp.retired_at IS NULL
-		  AND j.status IN ('needs_reconciliation', 'running')
-		ORDER BY br.created_at DESC, br.id DESC
-	`, serverID)
-	if err == nil {
-		defer extraRows.Close()
-		for extraRows.Next() {
-			rec, sErr := scanBackupRun(extraRows)
-			if sErr == nil && !seenIDs[rec.ID] {
-				seenIDs[rec.ID] = true
-				out = append(out, rec)
+	hasMore := false
+	nextCursor := ""
+	if len(out) > limit {
+		hasMore = true
+		out = out[:limit]
+		last := out[len(out)-1]
+		nextCursor = formatStringIDCursor(last.CreatedAt, last.ID)
+	}
+
+	// On the initial page, ensure unresolved needs_reconciliation / running runs on active repositories
+	// are never hidden behind >limit newer skipped rows.
+	if !hasCursor {
+		seenIDs := make(map[string]bool, len(out))
+		for _, r := range out {
+			seenIDs[r.ID] = true
+		}
+		extraRows, err := s.db.QueryContext(ctx, backupRunSelectSQL+`
+			JOIN backup_repositories rp ON rp.id = br.repository_id
+			WHERE br.server_id = ?
+			  AND rp.retired_at IS NULL
+			  AND j.status IN ('needs_reconciliation', 'running')
+			ORDER BY br.created_at DESC, br.id DESC
+		`, serverID)
+		if err == nil {
+			defer extraRows.Close()
+			for extraRows.Next() {
+				rec, sErr := scanBackupRun(extraRows)
+				if sErr == nil && !seenIDs[rec.ID] {
+					seenIDs[rec.ID] = true
+					out = append(out, rec)
+				}
 			}
 		}
 	}
-	return out, nil
+
+	return BackupRunPage{
+		Runs:       out,
+		HasMore:    hasMore,
+		NextCursor: nextCursor,
+	}, nil
 }
 
 func (s *BackupStore) HasAvailableFullBackup(ctx context.Context, serverID, repositoryID string) (bool, error) {

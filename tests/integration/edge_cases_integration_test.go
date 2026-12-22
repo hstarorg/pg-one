@@ -983,3 +983,197 @@ func TestSecurityHardeningAuthAuditRateLimitAndProbeBoundsIntegration(t *testing
 		t.Fatal("expected repeated failed login attempts to trigger 429 auth_rate_limited")
 	}
 }
+
+func TestCursorPaginationAuditFiltersAndRoleRevokeValidationIntegration(t *testing.T) {
+	pg := acquirePostgresTarget(t)
+	ts := NewTestServer(t, "", nil)
+	cookie := bootstrapSignedInAdmin(t, ts)
+
+	resp, body := ts.RequestJSON(http.MethodPost, "/api/v1/servers", map[string]any{
+		"name":                   "Pagination & Revoke Guard PG",
+		"host":                   pg.Host,
+		"port":                   pg.Port,
+		"maintenanceDatabase":    pg.Database,
+		"tlsMode":                "prefer",
+		"adminUsername":          pg.AdminUser,
+		"adminPassword":          pg.AdminPassword,
+		"queryConnectionEnabled": false,
+	}, cookie)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("register server = %d: %s", resp.StatusCode, string(body))
+	}
+	var srv biz.Server
+	if err := json.Unmarshal(body, &srv); err != nil {
+		t.Fatal(err)
+	}
+
+	// List databases to grab maintenance DB ID
+	resp, body = ts.RequestJSON(http.MethodGet, "/api/v1/servers/"+srv.ID+"/databases", nil, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list databases = %d: %s", resp.StatusCode, string(body))
+	}
+	var dbList struct {
+		Databases []biz.Database `json:"databases"`
+	}
+	if err := json.Unmarshal(body, &dbList); err != nil || len(dbList.Databases) == 0 {
+		t.Fatalf("unmarshal databases: %v (%s)", err, string(body))
+	}
+	dbID := dbList.Databases[0].ID
+
+	// 1. Query history cursor pagination (4 queries -> 2 pages of limit=2)
+	for i := 1; i <= 4; i++ {
+		qResp, qBody := ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/databases/%s/queries", srv.ID, dbID), map[string]any{
+			"sql":  fmt.Sprintf("SELECT %d AS n", i),
+			"mode": "admin_ro",
+		}, cookie)
+		if qResp.StatusCode != http.StatusOK {
+			t.Fatalf("query %d = %d: %s", i, qResp.StatusCode, string(qBody))
+		}
+	}
+
+	resp, body = ts.RequestJSON(http.MethodGet, "/api/v1/servers/"+srv.ID+"/query-history?limit=2", nil, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("query-history page 1 = %d: %s", resp.StatusCode, string(body))
+	}
+	var qPage1 biz.QueryHistoryPageDTO
+	if err := json.Unmarshal(body, &qPage1); err != nil {
+		t.Fatal(err)
+	}
+	if len(qPage1.Items) != 2 || !qPage1.HasMore || qPage1.NextCursor == "" {
+		t.Fatalf("unexpected query-history page 1: %+v", qPage1)
+	}
+
+	resp, body = ts.RequestJSON(http.MethodGet, "/api/v1/servers/"+srv.ID+"/query-history?limit=2&cursor="+qPage1.NextCursor, nil, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("query-history page 2 = %d: %s", resp.StatusCode, string(body))
+	}
+	var qPage2 biz.QueryHistoryPageDTO
+	if err := json.Unmarshal(body, &qPage2); err != nil {
+		t.Fatal(err)
+	}
+	if len(qPage2.Items) != 2 || qPage2.HasMore {
+		t.Fatalf("unexpected query-history page 2: %+v", qPage2)
+	}
+	if qPage1.Items[0].ID == qPage2.Items[0].ID || qPage1.Items[1].ID == qPage2.Items[0].ID {
+		t.Fatalf("overlapping IDs between page 1 and page 2: %+v vs %+v", qPage1.Items, qPage2.Items)
+	}
+
+	// 2. Role RevokeGrant identifier validation (blank schemaName / objectName rejected with 400)
+	roleName := fmt.Sprintf("revoke_guard_%d", time.Now().UnixNano()%100000)
+	resp, body = ts.RequestJSON(http.MethodPost, "/api/v1/servers/"+srv.ID+"/roles", map[string]any{
+		"name":     roleName,
+		"canLogin": false,
+	}, cookie)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create role = %d: %s", resp.StatusCode, string(body))
+	}
+	var createdRole struct {
+		OID int64 `json:"oid"`
+	}
+	if err := json.Unmarshal(body, &createdRole); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { dropRoleDirect(t, pg, roleName) })
+
+	revResp, revBody := ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/roles/%d/revocations", srv.ID, createdRole.OID), map[string]any{
+		"scope":        "TABLE",
+		"databaseName": pg.Database,
+		"schemaName":   "public",
+		"objectName":   "   ",
+	}, cookie)
+	if revResp.StatusCode != http.StatusBadRequest || decodeAPIError(t, revBody).FieldErrors["objectName"] == "" {
+		t.Fatalf("expected 400 objectName field error, got %d: %s", revResp.StatusCode, string(revBody))
+	}
+
+	revResp2, revBody2 := ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/roles/%d/revocations", srv.ID, createdRole.OID), map[string]any{
+		"scope":        "SCHEMA",
+		"databaseName": pg.Database,
+		"schemaName":   "",
+	}, cookie)
+	if revResp2.StatusCode != http.StatusBadRequest || decodeAPIError(t, revBody2).FieldErrors["schemaName"] == "" {
+		t.Fatalf("expected 400 schemaName field error, got %d: %s", revResp2.StatusCode, string(revBody2))
+	}
+
+	// 3. Backup runs cursor pagination (save repo + 3 sync/verify runs -> paginate with limit=2)
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	resp, body = ts.RequestJSON(http.MethodPut, "/api/v1/servers/"+srv.ID+"/backup/repository", map[string]any{
+		"kind":          "disk",
+		"stanza":        "main",
+		"retentionFull": 2,
+		"repoPath":      repoDir,
+	}, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("save repo = %d: %s", resp.StatusCode, string(body))
+	}
+
+	for i := 0; i < 3; i++ {
+		rResp, rBody := ts.RequestJSON(http.MethodPost, "/api/v1/servers/"+srv.ID+"/backup/runs", map[string]any{
+			"action": "sync_info",
+		}, cookie)
+		if rResp.StatusCode != http.StatusAccepted {
+			t.Fatalf("enqueue sync_info #%d = %d: %s", i+1, rResp.StatusCode, string(rBody))
+		}
+	}
+
+	resp, body = ts.RequestJSON(http.MethodGet, "/api/v1/servers/"+srv.ID+"/backup/runs?limit=2", nil, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("backup runs page 1 = %d: %s", resp.StatusCode, string(body))
+	}
+	var bPage1 biz.BackupRunPageDTO
+	if err := json.Unmarshal(body, &bPage1); err != nil {
+		t.Fatal(err)
+	}
+	if len(bPage1.Runs) != 2 || !bPage1.HasMore || bPage1.NextCursor == "" {
+		t.Fatalf("unexpected backup runs page 1: %+v", bPage1)
+	}
+
+	resp, body = ts.RequestJSON(http.MethodGet, "/api/v1/servers/"+srv.ID+"/backup/runs?limit=2&cursor="+bPage1.NextCursor, nil, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("backup runs page 2 = %d: %s", resp.StatusCode, string(body))
+	}
+	var bPage2 biz.BackupRunPageDTO
+	if err := json.Unmarshal(body, &bPage2); err != nil {
+		t.Fatal(err)
+	}
+	if len(bPage2.Runs) != 1 || bPage2.HasMore {
+		t.Fatalf("unexpected backup runs page 2: %+v", bPage2)
+	}
+
+	// 4. Audit events cursor pagination & action/outcome filtering
+	// Server already has server.registered, role.created, backup.repository_saved, and 3x backup.sync_info_requested (>= 6 events)
+	resp, body = ts.RequestJSON(http.MethodGet, "/api/v1/servers/"+srv.ID+"/audit-events?action=role.&outcome=succeeded", nil, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("audit-events prefix filter = %d: %s", resp.StatusCode, string(body))
+	}
+	var aRolePage biz.AuditEventPage
+	if err := json.Unmarshal(body, &aRolePage); err != nil {
+		t.Fatal(err)
+	}
+	if len(aRolePage.Events) != 1 || aRolePage.Events[0].Action != "role.created" {
+		t.Fatalf("expected 1 role.created audit event, got %+v", aRolePage.Events)
+	}
+
+	resp, body = ts.RequestJSON(http.MethodGet, "/api/v1/servers/"+srv.ID+"/audit-events?limit=2", nil, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("audit-events page 1 = %d: %s", resp.StatusCode, string(body))
+	}
+	var aPage1 biz.AuditEventPage
+	if err := json.Unmarshal(body, &aPage1); err != nil {
+		t.Fatal(err)
+	}
+	if len(aPage1.Events) != 2 || !aPage1.HasMore || aPage1.NextCursor == "" {
+		t.Fatalf("unexpected audit-events page 1: %+v", aPage1)
+	}
+
+	resp, body = ts.RequestJSON(http.MethodGet, "/api/v1/servers/"+srv.ID+"/audit-events?limit=2&cursor="+aPage1.NextCursor, nil, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("audit-events page 2 = %d: %s", resp.StatusCode, string(body))
+	}
+	var aPage2 biz.AuditEventPage
+	if err := json.Unmarshal(body, &aPage2); err != nil {
+		t.Fatal(err)
+	}
+	if len(aPage2.Events) != 2 || aPage1.Events[0].ID == aPage2.Events[0].ID {
+		t.Fatalf("unexpected audit-events page 2: %+v", aPage2)
+	}
+}

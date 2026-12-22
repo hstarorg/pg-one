@@ -5,6 +5,7 @@ import (
 	"strconv"
 
 	"github.com/hstarorg/pg-one/internal/biz"
+	"github.com/hstarorg/pg-one/internal/data"
 	"github.com/hstarorg/pg-one/internal/httpapi/reply"
 	"github.com/labstack/echo/v5"
 )
@@ -92,14 +93,17 @@ func (r queryRoutes) history(c *echo.Context, _ biz.Session) error {
 			limit = parsed
 		}
 	}
-	items, err := r.queries.ListHistory(
+	page, err := r.queries.ListHistoryPage(
 		c.Request().Context(),
 		c.Param("serverId"),
-		c.QueryParam("databaseId"),
-		limit,
+		data.QueryHistoryFilter{
+			DatabaseID: c.QueryParam("databaseId"),
+			Cursor:     c.QueryParam("cursor"),
+			Limit:      limit,
+		},
 	)
 	if err != nil {
 		return err
 	}
-	return c.JSON(http.StatusOK, map[string]any{"items": items})
+	return c.JSON(http.StatusOK, page)
 }

@@ -5,6 +5,7 @@ import (
 	"strconv"
 
 	"github.com/hstarorg/pg-one/internal/biz"
+	"github.com/hstarorg/pg-one/internal/data"
 	"github.com/hstarorg/pg-one/internal/httpapi/reply"
 	"github.com/labstack/echo/v5"
 )
@@ -102,9 +103,18 @@ func (r serverRoutes) auditEvents(c *echo.Context, _ biz.Session) error {
 			limit = parsed
 		}
 	}
-	items, err := r.servers.ListAuditEvents(c.Request().Context(), c.Param("serverId"), limit)
+	page, err := r.servers.ListAuditEventsPage(
+		c.Request().Context(),
+		c.Param("serverId"),
+		data.AuditEventFilter{
+			Action:  c.QueryParam("action"),
+			Outcome: c.QueryParam("outcome"),
+			Cursor:  c.QueryParam("cursor"),
+			Limit:   limit,
+		},
+	)
 	if err != nil {
 		return err
 	}
-	return c.JSON(http.StatusOK, map[string]any{"events": items})
+	return c.JSON(http.StatusOK, page)
 }

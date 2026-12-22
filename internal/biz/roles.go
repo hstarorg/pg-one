@@ -580,8 +580,36 @@ func (r *Roles) RevokeGrant(ctx context.Context, actor, serverID string, roleOID
 	if err != nil {
 		return postgres.RoleDetail{}, err
 	}
+	var schemaName, objectName, creatorRole string
 	switch req.Scope {
-	case "DATABASE", "SCHEMA", "TABLE", "VIEW", "SEQUENCE", "DEFAULT PRIVILEGES", "DATABASE_PUBLIC", "SCHEMA_PUBLIC":
+	case "DATABASE", "DATABASE_PUBLIC":
+	case "SCHEMA", "SCHEMA_PUBLIC":
+		schemaName, err = validatePGIdentifier("schemaName", req.SchemaName, "Target schema name is required.")
+		if err != nil {
+			return postgres.RoleDetail{}, err
+		}
+	case "TABLE", "VIEW", "SEQUENCE":
+		schemaName, err = validatePGIdentifier("schemaName", req.SchemaName, "Target schema name is required.")
+		if err != nil {
+			return postgres.RoleDetail{}, err
+		}
+		objectName, err = validatePGIdentifier("objectName", req.ObjectName, "Target object name is required.")
+		if err != nil {
+			return postgres.RoleDetail{}, err
+		}
+	case "DEFAULT PRIVILEGES":
+		if strings.TrimSpace(req.SchemaName) != "" {
+			schemaName, err = validatePGIdentifier("schemaName", req.SchemaName, "Target schema name is invalid.")
+			if err != nil {
+				return postgres.RoleDetail{}, err
+			}
+		}
+		if strings.TrimSpace(req.CreatorRole) != "" {
+			creatorRole, err = validatePGIdentifier("creatorRole", req.CreatorRole, "Object creator role is invalid.")
+			if err != nil {
+				return postgres.RoleDetail{}, err
+			}
+		}
 	default:
 		return postgres.RoleDetail{}, &FieldError{Field: "scope", Message: "Unsupported grant scope for revocation."}
 	}
@@ -602,9 +630,9 @@ func (r *Roles) RevokeGrant(ctx context.Context, actor, serverID string, roleOID
 	stmt, err := postgres.BuildRevokeGrantStatement(roleSummary.Name, postgres.RevokeGrantInput{
 		Scope:        req.Scope,
 		DatabaseName: dbName,
-		SchemaName:   strings.TrimSpace(req.SchemaName),
-		ObjectName:   strings.TrimSpace(req.ObjectName),
-		CreatorRole:  strings.TrimSpace(req.CreatorRole),
+		SchemaName:   schemaName,
+		ObjectName:   objectName,
+		CreatorRole:  creatorRole,
 		ObjectKind:   strings.TrimSpace(req.ObjectKind),
 		Privileges:   req.Privileges,
 	})

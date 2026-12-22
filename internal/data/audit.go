@@ -6,7 +6,9 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type AuditEventRecord struct {
@@ -76,26 +78,75 @@ func (s *AuditStore) Append(ctx context.Context, evt AuditEventRecord) (AuditEve
 	return evt, err
 }
 
+type AuditEventFilter struct {
+	Action  string
+	Outcome string
+	Cursor  string
+	Limit   int
+}
+
+type AuditEventPage struct {
+	Events     []AuditEventRecord
+	HasMore    bool
+	NextCursor string
+}
+
 func (s *AuditStore) ListByServer(ctx context.Context, serverID string, limit int) ([]AuditEventRecord, error) {
+	page, err := s.ListByServerPage(ctx, serverID, AuditEventFilter{Limit: limit})
+	if err != nil {
+		return nil, err
+	}
+	return page.Events, nil
+}
+
+func (s *AuditStore) ListByServerPage(
+	ctx context.Context,
+	serverID string,
+	filter AuditEventFilter,
+) (AuditEventPage, error) {
+	limit := filter.Limit
 	if limit <= 0 || limit > 100 {
 		limit = 40
 	}
-	rows, err := s.db.QueryContext(ctx, `
+
+	clauses := []string{"server_id = ?"}
+	args := []any{serverID}
+	if act := strings.TrimSpace(filter.Action); act != "" {
+		if strings.HasSuffix(act, ".") {
+			clauses = append(clauses, "SUBSTR(action, 1, ?) = ?")
+			args = append(args, utf8.RuneCountInString(act), act)
+		} else {
+			clauses = append(clauses, "action = ?")
+			args = append(args, act)
+		}
+	}
+	if outcome := strings.TrimSpace(filter.Outcome); outcome != "" {
+		clauses = append(clauses, "outcome = ?")
+		args = append(args, outcome)
+	}
+	if curMs, curID, ok := parseStringIDCursor(filter.Cursor); ok {
+		clauses = append(clauses, "(created_at < ? OR (created_at = ? AND id < ?))")
+		args = append(args, curMs, curMs, curID)
+	}
+	args = append(args, limit+1)
+
+	query := `
 		SELECT
 			id, COALESCE(server_id, ''), COALESCE(database_id, ''), COALESCE(job_id, ''),
 			actor_type, actor_name, action, outcome,
 			target, COALESCE(target_snapshot, ''), detail, created_at
 		FROM audit_events
-		WHERE server_id = ?
+		WHERE ` + strings.Join(clauses, " AND ") + `
 		ORDER BY created_at DESC, id DESC
 		LIMIT ?
-	`, serverID, limit)
+	`
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return AuditEventPage{}, err
 	}
 	defer rows.Close()
 
-	out := make([]AuditEventRecord, 0)
+	out := make([]AuditEventRecord, 0, limit+1)
 	for rows.Next() {
 		var rec AuditEventRecord
 		var createdMs int64
@@ -113,12 +164,28 @@ func (s *AuditStore) ListByServer(ctx context.Context, serverID string, limit in
 			&rec.Detail,
 			&createdMs,
 		); err != nil {
-			return nil, err
+			return AuditEventPage{}, err
 		}
 		rec.CreatedAt = time.UnixMilli(createdMs).UTC()
 		out = append(out, rec)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return AuditEventPage{}, err
+	}
+
+	hasMore := false
+	nextCursor := ""
+	if len(out) > limit {
+		hasMore = true
+		out = out[:limit]
+		last := out[len(out)-1]
+		nextCursor = formatStringIDCursor(last.CreatedAt, last.ID)
+	}
+	return AuditEventPage{
+		Events:     out,
+		HasMore:    hasMore,
+		NextCursor: nextCursor,
+	}, nil
 }
 
 func (s *AuditStore) ListByJob(ctx context.Context, serverID, jobID string) ([]AuditEventRecord, error) {

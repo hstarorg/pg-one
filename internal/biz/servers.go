@@ -108,6 +108,12 @@ type AuditEvent struct {
 	CreatedAt string `json:"createdAt"`
 }
 
+type AuditEventPage struct {
+	Events     []AuditEvent `json:"events"`
+	HasMore    bool         `json:"hasMore"`
+	NextCursor string       `json:"nextCursor,omitempty"`
+}
+
 type ActiveJobCounter interface {
 	CountActiveJobsByServer(ctx context.Context, serverID string) (int, error)
 }
@@ -667,22 +673,34 @@ func (s *Servers) Retire(ctx context.Context, actor, serverID string) error {
 }
 
 func (s *Servers) ListAuditEvents(ctx context.Context, serverID string, limit int) ([]AuditEvent, error) {
+	page, err := s.ListAuditEventsPage(ctx, serverID, data.AuditEventFilter{Limit: limit})
+	if err != nil {
+		return nil, err
+	}
+	return page.Events, nil
+}
+
+func (s *Servers) ListAuditEventsPage(
+	ctx context.Context,
+	serverID string,
+	filter data.AuditEventFilter,
+) (AuditEventPage, error) {
 	rec, found, err := s.store.GetAny(ctx, strings.TrimSpace(serverID))
 	if err != nil {
-		return nil, err
+		return AuditEventPage{}, err
 	}
 	if !found {
-		return nil, ErrServerNotFound
+		return AuditEventPage{}, ErrServerNotFound
 	}
 	if s.audit == nil {
-		return []AuditEvent{}, nil
+		return AuditEventPage{Events: []AuditEvent{}}, nil
 	}
-	items, err := s.audit.ListByServer(ctx, rec.ID, limit)
+	page, err := s.audit.ListByServerPage(ctx, rec.ID, filter)
 	if err != nil {
-		return nil, err
+		return AuditEventPage{}, err
 	}
-	out := make([]AuditEvent, 0, len(items))
-	for _, item := range items {
+	out := make([]AuditEvent, 0, len(page.Events))
+	for _, item := range page.Events {
 		out = append(out, AuditEvent{
 			ID:        item.ID,
 			ActorType: item.ActorType,
@@ -694,7 +712,11 @@ func (s *Servers) ListAuditEvents(ctx context.Context, serverID string, limit in
 			CreatedAt: item.CreatedAt.Format(time.RFC3339),
 		})
 	}
-	return out, nil
+	return AuditEventPage{
+		Events:     out,
+		HasMore:    page.HasMore,
+		NextCursor: page.NextCursor,
+	}, nil
 }
 
 func (s *Servers) recordAudit(ctx context.Context, rec data.ServerRecord, actor, action, outcome, detail string) {

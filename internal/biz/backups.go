@@ -192,6 +192,12 @@ type RecordRestoreDrillRequest struct {
 	Notes      string `json:"notes"`
 }
 
+type BackupRunPageDTO struct {
+	Runs       []BackupRunDTO `json:"runs"`
+	HasMore    bool           `json:"hasMore"`
+	NextCursor string         `json:"nextCursor,omitempty"`
+}
+
 type BackupOverviewDTO struct {
 	ServerID             string                `json:"serverId"`
 	ServerName           string                `json:"serverName"`
@@ -203,6 +209,8 @@ type BackupOverviewDTO struct {
 	Schedules            []BackupScheduleDTO   `json:"schedules"`
 	Sets                 []BackupSetDTO        `json:"sets"`
 	Runs                 []BackupRunDTO        `json:"runs"`
+	RunsHasMore          bool                  `json:"runsHasMore,omitempty"`
+	RunsNextCursor       string                `json:"runsNextCursor,omitempty"`
 	HasFullBackup        bool                  `json:"hasFullBackup"`
 	AwaitingReconcile    bool                  `json:"awaitingReconcile"`
 	ArchiveConfigSnippet string                `json:"archiveConfigSnippet"`
@@ -377,12 +385,12 @@ func (b *Backups) GetOverview(ctx context.Context, serverID string) (BackupOverv
 
 	// Query runs BEFORE repository/sets so that once a client sees a run in terminal state,
 	// the returned repository status and backup sets are guaranteed to include that run's committed effects.
-	runRecs, err := b.store.ListRuns(ctx, srv.ID, 30)
+	runPage, err := b.store.ListRunsPage(ctx, srv.ID, "", 30)
 	if err != nil {
 		return BackupOverviewDTO{}, err
 	}
-	runDTOs := make([]BackupRunDTO, 0, len(runRecs))
-	for _, r := range runRecs {
+	runDTOs := make([]BackupRunDTO, 0, len(runPage.Runs))
+	for _, r := range runPage.Runs {
 		runDTOs = append(runDTOs, toBackupRunDTO(r))
 	}
 
@@ -460,6 +468,8 @@ func (b *Backups) GetOverview(ctx context.Context, serverID string) (BackupOverv
 		Schedules:            schedDTOs,
 		Sets:                 setDTOs,
 		Runs:                 runDTOs,
+		RunsHasMore:          runPage.HasMore,
+		RunsNextCursor:       runPage.NextCursor,
 		HasFullBackup:        hasFull,
 		AwaitingReconcile:    awaitRecon,
 		ArchiveConfigSnippet: buildArchiveSnippet(stanzaHint),
@@ -540,22 +550,34 @@ func (b *Backups) GetSchedules(ctx context.Context, serverID string) ([]BackupSc
 }
 
 func (b *Backups) ListRuns(ctx context.Context, serverID string) ([]BackupRunDTO, error) {
+	page, err := b.ListRunsPage(ctx, serverID, "", 30)
+	if err != nil {
+		return nil, err
+	}
+	return page.Runs, nil
+}
+
+func (b *Backups) ListRunsPage(ctx context.Context, serverID, cursor string, limit int) (BackupRunPageDTO, error) {
 	srv, found, err := b.servers.GetAny(ctx, strings.TrimSpace(serverID))
 	if err != nil {
-		return nil, err
+		return BackupRunPageDTO{}, err
 	}
 	if !found {
-		return nil, ErrServerNotFound
+		return BackupRunPageDTO{}, ErrServerNotFound
 	}
-	runRecs, err := b.store.ListRuns(ctx, srv.ID, 30)
+	page, err := b.store.ListRunsPage(ctx, srv.ID, strings.TrimSpace(cursor), limit)
 	if err != nil {
-		return nil, err
+		return BackupRunPageDTO{}, err
 	}
-	out := make([]BackupRunDTO, 0, len(runRecs))
-	for _, r := range runRecs {
+	out := make([]BackupRunDTO, 0, len(page.Runs))
+	for _, r := range page.Runs {
 		out = append(out, toBackupRunDTO(r))
 	}
-	return out, nil
+	return BackupRunPageDTO{
+		Runs:       out,
+		HasMore:    page.HasMore,
+		NextCursor: page.NextCursor,
+	}, nil
 }
 
 func (b *Backups) ListSets(ctx context.Context, serverID string) ([]BackupSetDTO, error) {

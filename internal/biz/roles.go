@@ -53,15 +53,7 @@ type ApplyGrantTemplateRequest struct {
 	BindSearchPath           bool   `json:"bindSearchPath,omitempty"`
 }
 
-type RevokeRoleGrantRequest struct {
-	Scope        string   `json:"scope"`
-	DatabaseName string   `json:"databaseName"`
-	SchemaName   string   `json:"schemaName,omitempty"`
-	ObjectName   string   `json:"objectName,omitempty"`
-	CreatorRole  string   `json:"creatorRole,omitempty"`
-	ObjectKind   string   `json:"objectKind,omitempty"`
-	Privileges   []string `json:"privileges,omitempty"`
-}
+type RevokeRoleGrantRequest = postgres.RevokeGrantInput
 
 type Roles struct {
 	servers *data.ServerStore
@@ -667,21 +659,6 @@ func (r *Roles) requireAdminEndpoint(ctx context.Context, serverID string) (data
 	if !found {
 		return data.ServerRecord{}, postgres.Endpoint{}, ErrServerNotFound
 	}
-	pw, err := r.box.Open(srv.AdminConn.CredentialCiphertext, srv.ID+":admin")
-	if err != nil {
-		return data.ServerRecord{}, postgres.Endpoint{}, err
-	}
-	return srv, postgres.Endpoint{
-		ServerID:       srv.ID,
-		Purpose:        "admin",
-		TargetRevision: srv.TargetRevision,
-		ConnRevision:   srv.AdminConn.Revision,
-		Host:           srv.Host,
-		Port:           srv.Port,
-		Database:       srv.MaintenanceDatabase,
-		TLSMode:        srv.TLSMode,
-		CARef:          srv.CARef,
-		Username: srv.AdminConn.Username,
-		Password: pw,
-	}, nil
+	ep, err := openAdminEndpoint(r.box, srv, srv.MaintenanceDatabase)
+	return srv, ep, err
 }

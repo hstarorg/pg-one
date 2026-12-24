@@ -69,13 +69,13 @@ type GrantTemplateInput struct {
 }
 
 type RevokeGrantInput struct {
-	Scope        string
-	DatabaseName string
-	SchemaName   string
-	ObjectName   string
-	CreatorRole  string
-	ObjectKind   string
-	Privileges   []string
+	Scope        string   `json:"scope"`
+	DatabaseName string   `json:"databaseName"`
+	SchemaName   string   `json:"schemaName,omitempty"`
+	ObjectName   string   `json:"objectName,omitempty"`
+	CreatorRole  string   `json:"creatorRole,omitempty"`
+	ObjectKind   string   `json:"objectKind,omitempty"`
+	Privileges   []string `json:"privileges,omitempty"`
 }
 
 type RolesManager struct {

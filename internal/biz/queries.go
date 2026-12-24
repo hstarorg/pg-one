@@ -278,41 +278,12 @@ func (q *Queries) Execute(
 	// 2. Resolve read-only query endpoint based on selected session mode ("admin_ro" vs "query_role")
 	var ep postgres.Endpoint
 	if useDedicatedQueryRole {
-		queryPass, err := q.box.Open(srv.QueryConn.CredentialCiphertext, srv.ID+":query")
-		if err != nil {
-			return QueryResponse{}, err
-		}
-		ep = postgres.Endpoint{
-			ServerID:       srv.ID,
-			Purpose:        "query",
-			TargetRevision: srv.TargetRevision,
-			ConnRevision:   srv.QueryConn.Revision,
-			Host:           srv.Host,
-			Port:           srv.Port,
-			Database:       dbRef.Name,
-			TLSMode:        srv.TLSMode,
-			CARef:          srv.CARef,
-			Username:       srv.QueryConn.Username,
-			Password:       queryPass,
-		}
+		ep, err = openQueryEndpoint(q.box, srv, dbRef.Name)
 	} else {
-		adminPass, err := q.box.Open(srv.AdminConn.CredentialCiphertext, srv.ID+":admin")
-		if err != nil {
-			return QueryResponse{}, err
-		}
-		ep = postgres.Endpoint{
-			ServerID:       srv.ID,
-			Purpose:        "admin",
-			TargetRevision: srv.TargetRevision,
-			ConnRevision:   srv.AdminConn.Revision,
-			Host:           srv.Host,
-			Port:           srv.Port,
-			Database:       dbRef.Name,
-			TLSMode:        srv.TLSMode,
-			CARef:          srv.CARef,
-			Username:       srv.AdminConn.Username,
-			Password:       adminPass,
-		}
+		ep, err = openAdminEndpoint(q.box, srv, dbRef.Name)
+	}
+	if err != nil {
+		return QueryResponse{}, err
 	}
 
 	// 3. Register running query for explicit cancellation

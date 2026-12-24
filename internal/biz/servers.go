@@ -667,8 +667,16 @@ func (s *Servers) ListAuditEventsPage(
 	if err != nil {
 		return AuditEventPage{}, err
 	}
-	out := make([]AuditEvent, 0, len(page.Events))
-	for _, item := range page.Events {
+	return AuditEventPage{
+		Events:     toAuditEvents(page.Events),
+		HasMore:    page.HasMore,
+		NextCursor: page.NextCursor,
+	}, nil
+}
+
+func toAuditEvents(items []data.AuditEventRecord) []AuditEvent {
+	out := make([]AuditEvent, 0, len(items))
+	for _, item := range items {
 		out = append(out, AuditEvent{
 			ID:        item.ID,
 			ActorType: item.ActorType,
@@ -677,14 +685,79 @@ func (s *Servers) ListAuditEventsPage(
 			Outcome:   item.Outcome,
 			Target:    item.Target,
 			Detail:    item.Detail,
-			CreatedAt: item.CreatedAt.Format(time.RFC3339),
+			CreatedAt: item.CreatedAt.UTC().Format(time.RFC3339),
 		})
 	}
-	return AuditEventPage{
-		Events:     out,
-		HasMore:    page.HasMore,
-		NextCursor: page.NextCursor,
+	return out
+}
+
+func openAdminEndpoint(box *secretbox.Box, srv data.ServerRecord, database string) (postgres.Endpoint, error) {
+	pw, err := box.Open(srv.AdminConn.CredentialCiphertext, srv.ID+":admin")
+	if err != nil {
+		return postgres.Endpoint{}, err
+	}
+	return postgres.Endpoint{
+		ServerID:       srv.ID,
+		Purpose:        "admin",
+		TargetRevision: srv.TargetRevision,
+		ConnRevision:   srv.AdminConn.Revision,
+		Host:           srv.Host,
+		Port:           srv.Port,
+		Database:       database,
+		TLSMode:        srv.TLSMode,
+		CARef:          srv.CARef,
+		Username:       srv.AdminConn.Username,
+		Password:       pw,
 	}, nil
+}
+
+func openQueryEndpoint(box *secretbox.Box, srv data.ServerRecord, database string) (postgres.Endpoint, error) {
+	if srv.QueryConn == nil {
+		return postgres.Endpoint{}, ErrQueryRoleRequired
+	}
+	pw, err := box.Open(srv.QueryConn.CredentialCiphertext, srv.ID+":query")
+	if err != nil {
+		return postgres.Endpoint{}, err
+	}
+	return postgres.Endpoint{
+		ServerID:       srv.ID,
+		Purpose:        "query",
+		TargetRevision: srv.TargetRevision,
+		ConnRevision:   srv.QueryConn.Revision,
+		Host:           srv.Host,
+		Port:           srv.Port,
+		Database:       database,
+		TLSMode:        srv.TLSMode,
+		CARef:          srv.CARef,
+		Username:       srv.QueryConn.Username,
+		Password:       pw,
+	}, nil
+}
+
+func syncObservedDatabases(
+	ctx context.Context,
+	pg *postgres.Catalog,
+	dbRefs *data.DatabaseRefStore,
+	serverID string,
+	adminEP postgres.Endpoint,
+) ([]postgres.DatabaseMeta, []data.DatabaseRefRecord, error) {
+	metas, err := pg.ListDatabases(ctx, adminEP)
+	if err != nil {
+		return nil, nil, err
+	}
+	obs := make([]data.ObservedDatabase, 0, len(metas))
+	for _, m := range metas {
+		obs = append(obs, data.ObservedDatabase{
+			PostgresOID: m.OID,
+			Name:        m.Name,
+			OwnerName:   m.Owner,
+		})
+	}
+	refs, err := dbRefs.SyncObserved(ctx, serverID, obs, time.Now().UTC())
+	if err != nil {
+		return nil, nil, err
+	}
+	return metas, refs, nil
 }
 
 func (s *Servers) recordAudit(ctx context.Context, rec data.ServerRecord, actor, action, outcome, detail string) {

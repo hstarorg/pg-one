@@ -28,15 +28,8 @@ type PostgresError struct {
 func (e *PostgresError) Error() string { return e.Message }
 
 type Database struct {
-	ID               string `json:"id"`
-	OID              int64  `json:"oid"`
-	Name             string `json:"name"`
-	Owner            string `json:"owner"`
-	Encoding         string `json:"encoding"`
-	SizeLabel        string `json:"sizeLabel"`
-	IsTemplate       bool   `json:"isTemplate,omitempty"`
-	Connectable      bool   `json:"connectable"`
-	RestrictedReason string `json:"restrictedReason,omitempty"`
+	ID string `json:"id"`
+	postgres.DatabaseMeta
 }
 
 type DatabaseListResult struct {
@@ -64,15 +57,7 @@ type RelationSummaryDTO struct {
 	postgres.RelationSummary
 }
 
-type PreviewRelationRequest struct {
-	FilterColumn   string `json:"filterColumn,omitempty"`
-	FilterOperator string `json:"filterOperator,omitempty"`
-	FilterValue    string `json:"filterValue,omitempty"`
-	SortColumn     string `json:"sortColumn,omitempty"`
-	SortDirection  string `json:"sortDirection,omitempty"`
-	Limit          int    `json:"limit,omitempty"`
-	Offset         int    `json:"offset,omitempty"`
-}
+type PreviewRelationRequest = postgres.PreviewRequest
 
 type Catalog struct {
 	servers *data.ServerStore
@@ -111,23 +96,13 @@ func (c *Catalog) ListDatabases(ctx context.Context, serverID string) (DatabaseL
 		return DatabaseListResult{}, err
 	}
 
-	liveDBs, err := c.pg.ListDatabases(ctx, adminEP)
+	liveDBs, refs, err := syncObservedDatabases(ctx, c.pg, c.dbRefs, srv.ID, adminEP)
 	if err != nil {
+		var pgErr *PostgresError
+		if errors.As(err, &pgErr) {
+			return DatabaseListResult{}, err
+		}
 		return DatabaseListResult{}, wrapPgError(err)
-	}
-
-	observed := make([]data.ObservedDatabase, 0, len(liveDBs))
-	for _, d := range liveDBs {
-		observed = append(observed, data.ObservedDatabase{
-			PostgresOID: d.OID,
-			Name:        d.Name,
-			OwnerName:   d.Owner,
-		})
-	}
-
-	refs, err := c.dbRefs.SyncObserved(ctx, srv.ID, observed, time.Now().UTC())
-	if err != nil {
-		return DatabaseListResult{}, err
 	}
 	refIDByOID := make(map[int64]string, len(refs))
 	for _, ref := range refs {
@@ -137,15 +112,8 @@ func (c *Catalog) ListDatabases(ctx context.Context, serverID string) (DatabaseL
 	out := make([]Database, 0, len(liveDBs))
 	for _, d := range liveDBs {
 		out = append(out, Database{
-			ID:               refIDByOID[d.OID],
-			OID:              d.OID,
-			Name:             d.Name,
-			Owner:            d.Owner,
-			Encoding:         d.Encoding,
-			SizeLabel:        d.SizeLabel,
-			IsTemplate:       d.IsTemplate,
-			Connectable:      d.Connectable,
-			RestrictedReason: d.RestrictedReason,
+			ID:           refIDByOID[d.OID],
+			DatabaseMeta: d,
 		})
 	}
 
@@ -236,15 +204,8 @@ func (c *Catalog) CreateDatabase(ctx context.Context, actor, serverID string, re
 	}
 
 	return Database{
-		ID:               ref.ID,
-		OID:              createdMeta.OID,
-		Name:             createdMeta.Name,
-		Owner:            createdMeta.Owner,
-		Encoding:         createdMeta.Encoding,
-		SizeLabel:        createdMeta.SizeLabel,
-		IsTemplate:       createdMeta.IsTemplate,
-		Connectable:      createdMeta.Connectable,
-		RestrictedReason: createdMeta.RestrictedReason,
+		ID:           ref.ID,
+		DatabaseMeta: createdMeta,
 	}, nil
 }
 
@@ -416,15 +377,7 @@ func (c *Catalog) PreviewRelation(
 		return postgres.PreviewResult{}, err
 	}
 
-	res, err := c.pg.PreviewRelation(ctx, adminEP, previewEP, relationOID, postgres.PreviewRequest{
-		FilterColumn:   req.FilterColumn,
-		FilterOperator: req.FilterOperator,
-		FilterValue:    req.FilterValue,
-		SortColumn:     req.SortColumn,
-		SortDirection:  req.SortDirection,
-		Limit:          req.Limit,
-		Offset:         req.Offset,
-	})
+	res, err := c.pg.PreviewRelation(ctx, adminEP, previewEP, relationOID, req)
 	if errors.Is(err, postgres.ErrRelationNotFound) {
 		return postgres.PreviewResult{}, ErrRelationNotFound
 	}
@@ -492,46 +445,14 @@ func (c *Catalog) requireActiveDatabase(ctx context.Context, serverID, databaseI
 }
 
 func (c *Catalog) adminEndpoint(srv data.ServerRecord, database string) (postgres.Endpoint, error) {
-	pw, err := c.box.Open(srv.AdminConn.CredentialCiphertext, srv.ID+":admin")
-	if err != nil {
-		return postgres.Endpoint{}, err
-	}
-	return postgres.Endpoint{
-		ServerID:       srv.ID,
-		Purpose:        "admin",
-		TargetRevision: srv.TargetRevision,
-		ConnRevision:   srv.AdminConn.Revision,
-		Host:           srv.Host,
-		Port:           srv.Port,
-		Database:       database,
-		TLSMode:        srv.TLSMode,
-		CARef:          srv.CARef,
-		Username:       srv.AdminConn.Username,
-		Password:       pw,
-	}, nil
+	return openAdminEndpoint(c.box, srv, database)
 }
 
 func (c *Catalog) previewEndpoint(srv data.ServerRecord, database string) (postgres.Endpoint, error) {
 	if srv.QueryConn != nil {
-		pw, err := c.box.Open(srv.QueryConn.CredentialCiphertext, srv.ID+":query")
-		if err != nil {
-			return postgres.Endpoint{}, err
-		}
-		return postgres.Endpoint{
-			ServerID:       srv.ID,
-			Purpose:        "query",
-			TargetRevision: srv.TargetRevision,
-			ConnRevision:   srv.QueryConn.Revision,
-			Host:           srv.Host,
-			Port:           srv.Port,
-			Database:       database,
-			TLSMode:        srv.TLSMode,
-			CARef:          srv.CARef,
-			Username:       srv.QueryConn.Username,
-			Password:       pw,
-		}, nil
+		return openQueryEndpoint(c.box, srv, database)
 	}
-	return c.adminEndpoint(srv, database)
+	return openAdminEndpoint(c.box, srv, database)
 }
 
 func validatePGIdentifier(field, raw, msg string) (string, error) {

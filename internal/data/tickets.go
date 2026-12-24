@@ -412,31 +412,9 @@ func (s *TicketStore) RequestCancelJob(
 	nowMs := now.UTC().UnixMilli()
 	switch job.Status {
 	case "queued":
-		_, err = tx.ExecContext(ctx, `
-			UPDATE jobs
-			SET status = 'cancelled',
-			    cancel_requested_at = ?,
-			    finished_at = ?,
-			    duration_ms = 0,
-			    ephemeral_secret_ciphertext = NULL
-			WHERE id = ? AND server_id = ? AND status = 'queued'
-		`, nowMs, nowMs, jobID, serverID)
-		if err != nil {
+		if _, err := cancelQueuedJobTx(ctx, tx, job, actor, "", now); err != nil {
 			return JobRecord{}, false, err
 		}
-		_ = insertAuditTx(ctx, tx, AuditEventRecord{
-			ServerID:       serverID,
-			DatabaseID:     job.DatabaseID,
-			JobID:          job.ID,
-			ActorType:      "admin",
-			ActorName:      actor,
-			Action:         "ticket.cancelled",
-			Outcome:        "succeeded",
-			Target:         serverID,
-			TargetSnapshot: job.TargetSnapshot,
-			Detail:         fmt.Sprintf("Cancelled queued job %s before execution started", job.ID),
-			CreatedAt:      now.UTC(),
-		})
 	case "running":
 		if job.CancelRequestedAt == nil {
 			_, err = tx.ExecContext(ctx, `
@@ -477,7 +455,17 @@ func (s *TicketStore) CancelIfQueued(
 	if err != nil || !found || job.Status != "queued" {
 		return false, err
 	}
+	cancelled, err := cancelQueuedJobTx(ctx, tx, job, actor, detail, now)
+	if err != nil || !cancelled {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
 
+func cancelQueuedJobTx(ctx context.Context, tx *sql.Tx, job JobRecord, actor, detail string, now time.Time) (bool, error) {
 	nowMs := now.UTC().UnixMilli()
 	res, err := tx.ExecContext(ctx, `
 		UPDATE jobs
@@ -487,33 +475,33 @@ func (s *TicketStore) CancelIfQueued(
 		    duration_ms = 0,
 		    ephemeral_secret_ciphertext = NULL
 		WHERE id = ? AND server_id = ? AND status = 'queued'
-	`, nowMs, nowMs, jobID, serverID)
+	`, nowMs, nowMs, job.ID, job.ServerID)
 	if err != nil {
 		return false, err
 	}
-	affected, _ := res.RowsAffected()
-	if affected == 0 {
+	if n, _ := res.RowsAffected(); n == 0 {
 		return false, nil
 	}
 	if strings.TrimSpace(detail) == "" {
 		detail = fmt.Sprintf("Cancelled queued job %s before execution started", job.ID)
 	}
+	auditAction := "ticket.cancelled"
+	if job.Kind == "backup" {
+		auditAction = "backup.cancelled"
+	}
 	_ = insertAuditTx(ctx, tx, AuditEventRecord{
-		ServerID:       serverID,
+		ServerID:       job.ServerID,
 		DatabaseID:     job.DatabaseID,
 		JobID:          job.ID,
 		ActorType:      "admin",
 		ActorName:      actor,
-		Action:         "ticket.cancelled",
+		Action:         auditAction,
 		Outcome:        "succeeded",
-		Target:         serverID,
+		Target:         job.ServerID,
 		TargetSnapshot: job.TargetSnapshot,
 		Detail:         detail,
 		CreatedAt:      now.UTC(),
 	})
-	if err := tx.Commit(); err != nil {
-		return false, err
-	}
 	return true, nil
 }
 
@@ -714,23 +702,8 @@ func (s *TicketStore) ClaimNextRunnable(
 		return JobRecord{}, false, err
 	}
 
-	leaseID := newPrefixedHexID("lse_")
-	expiresMs := now.UTC().Add(leaseTTL).UnixMilli()
-
-	res, err := tx.ExecContext(ctx, `
-		UPDATE jobs
-		SET status = 'running',
-		    claimed_at = ?,
-		    lease_id = ?,
-		    lease_owner = ?,
-		    lease_expires_at = ?
-		WHERE id = ? AND status = 'queued'
-	`, nowMs, leaseID, leaseOwner, expiresMs, candidateID)
-	if err != nil {
+	if leased, err := claimJobLeaseTx(ctx, tx, candidateID, leaseOwner, leaseTTL, nowMs); err != nil || !leased {
 		return JobRecord{}, false, err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return JobRecord{}, false, nil
 	}
 
 	claimed, found, err := getJobByIDTx(ctx, tx, candidateServerID, candidateID)
@@ -1041,32 +1014,7 @@ func scanTicketWithJob(r rowScanner) (TicketRecord, error) {
 			ReconciledBy:       jReconBy.String,
 			ReconciliationNote: jReconNote.String,
 		}
-		if jAvailMs.Valid {
-			job.AvailableAt = time.UnixMilli(jAvailMs.Int64).UTC()
-		}
-		if jClaimMs.Valid {
-			t := time.UnixMilli(jClaimMs.Int64).UTC()
-			job.ClaimedAt = &t
-		}
-		if jCancelMs.Valid {
-			t := time.UnixMilli(jCancelMs.Int64).UTC()
-			job.CancelRequestedAt = &t
-		}
-		if jFinMs.Valid {
-			t := time.UnixMilli(jFinMs.Int64).UTC()
-			job.FinishedAt = &t
-		}
-		if jDurMs.Valid {
-			v := jDurMs.Int64
-			job.DurationMs = &v
-		}
-		if jReconMs.Valid {
-			t := time.UnixMilli(jReconMs.Int64).UTC()
-			job.ReconciledAt = &t
-		}
-		if jCreatedMs.Valid {
-			job.CreatedAt = time.UnixMilli(jCreatedMs.Int64).UTC()
-		}
+		applyJobTimestamps(&job, jAvailMs.Int64, jCreatedMs.Int64, jClaimMs, sql.NullInt64{}, jCancelMs, jFinMs, jDurMs, jReconMs)
 		rec.Job = &job
 	}
 	return rec, nil
@@ -1106,33 +1054,64 @@ func insertJobTx(ctx context.Context, tx *sql.Tx, job JobRecord) error {
 }
 
 func insertAuditTx(ctx context.Context, tx *sql.Tx, evt AuditEventRecord) error {
-	if evt.ID == "" {
-		evt.ID = newPrefixedHexID("aud_")
-	}
-	if evt.ActorType == "" {
-		evt.ActorType = "admin"
-	}
-	if evt.ActorName == "" {
-		evt.ActorName = "admin"
-	}
-	if evt.Outcome == "" {
-		evt.Outcome = "succeeded"
-	}
-	if evt.CreatedAt.IsZero() {
-		evt.CreatedAt = time.Now().UTC()
-	}
-	_, err := tx.ExecContext(ctx, `
-		INSERT INTO audit_events (
-			id, server_id, database_id, job_id,
-			actor_type, actor_name, action, outcome,
-			target, target_snapshot, detail, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`,
-		evt.ID, nullableString(evt.ServerID), nullableString(evt.DatabaseID), nullableString(evt.JobID),
-		evt.ActorType, evt.ActorName, evt.Action, evt.Outcome,
-		evt.Target, nullableString(evt.TargetSnapshot), evt.Detail, evt.CreatedAt.UTC().UnixMilli(),
-	)
+	_, err := insertAuditExec(ctx, tx, evt)
 	return err
+}
+
+func claimJobLeaseTx(ctx context.Context, tx *sql.Tx, jobID, leaseOwner string, leaseTTL time.Duration, nowMs int64) (bool, error) {
+	leaseID := newPrefixedHexID("lse_")
+	expiresMs := nowMs + leaseTTL.Milliseconds()
+	res, err := tx.ExecContext(ctx, `
+		UPDATE jobs
+		SET status = 'running',
+		    claimed_at = ?,
+		    lease_id = ?,
+		    lease_owner = ?,
+		    lease_expires_at = ?
+		WHERE id = ? AND status = 'queued'
+	`, nowMs, leaseID, leaseOwner, expiresMs, jobID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+func applyJobTimestamps(
+	job *JobRecord,
+	availMs, createdMs int64,
+	claimMs, expMs, cancelMs, finMs, durMs, reconMs sql.NullInt64,
+) {
+	if availMs > 0 {
+		job.AvailableAt = time.UnixMilli(availMs).UTC()
+	}
+	if createdMs > 0 {
+		job.CreatedAt = time.UnixMilli(createdMs).UTC()
+	}
+	if claimMs.Valid {
+		t := time.UnixMilli(claimMs.Int64).UTC()
+		job.ClaimedAt = &t
+	}
+	if expMs.Valid {
+		t := time.UnixMilli(expMs.Int64).UTC()
+		job.LeaseExpiresAt = &t
+	}
+	if cancelMs.Valid {
+		t := time.UnixMilli(cancelMs.Int64).UTC()
+		job.CancelRequestedAt = &t
+	}
+	if finMs.Valid {
+		t := time.UnixMilli(finMs.Int64).UTC()
+		job.FinishedAt = &t
+	}
+	if durMs.Valid {
+		v := durMs.Int64
+		job.DurationMs = &v
+	}
+	if reconMs.Valid {
+		t := time.UnixMilli(reconMs.Int64).UTC()
+		job.ReconciledAt = &t
+	}
 }
 
 func getJobByOperationKeyTx(ctx context.Context, tx *sql.Tx, serverID, kind, opKey string) (JobRecord, bool, error) {
@@ -1192,32 +1171,7 @@ func getJobByIDTx(ctx context.Context, tx *sql.Tx, serverID, jobID string) (JobR
 	if err != nil {
 		return JobRecord{}, false, err
 	}
-	job.AvailableAt = time.UnixMilli(availMs).UTC()
-	job.CreatedAt = time.UnixMilli(createdMs).UTC()
-	if claimMs.Valid {
-		t := time.UnixMilli(claimMs.Int64).UTC()
-		job.ClaimedAt = &t
-	}
-	if expMs.Valid {
-		t := time.UnixMilli(expMs.Int64).UTC()
-		job.LeaseExpiresAt = &t
-	}
-	if cancelMs.Valid {
-		t := time.UnixMilli(cancelMs.Int64).UTC()
-		job.CancelRequestedAt = &t
-	}
-	if finMs.Valid {
-		t := time.UnixMilli(finMs.Int64).UTC()
-		job.FinishedAt = &t
-	}
-	if durMs.Valid {
-		v := durMs.Int64
-		job.DurationMs = &v
-	}
-	if reconMs.Valid {
-		t := time.UnixMilli(reconMs.Int64).UTC()
-		job.ReconciledAt = &t
-	}
+	applyJobTimestamps(&job, availMs, createdMs, claimMs, expMs, cancelMs, finMs, durMs, reconMs)
 	return job, true, nil
 }
 

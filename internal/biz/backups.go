@@ -78,21 +78,7 @@ type BackupRepositoryDTO struct {
 	RetiredAt     string                      `json:"retiredAt,omitempty"`
 }
 
-type SaveRepositoryRequest struct {
-	Stanza        string `json:"stanza"`
-	Kind          string `json:"kind"`
-	RetentionFull int    `json:"retentionFull"`
-	RepoPath      string `json:"repoPath,omitempty"`
-	S3Bucket      string `json:"s3Bucket,omitempty"`
-	S3Region      string `json:"s3Region,omitempty"`
-	S3Endpoint    string `json:"s3Endpoint,omitempty"`
-	S3PathPrefix  string `json:"s3PathPrefix,omitempty"`
-	S3URIStyle    string `json:"s3UriStyle,omitempty"`
-	S3VerifyTLS   *bool  `json:"s3VerifyTls,omitempty"`
-	S3AuthMode    string `json:"s3AuthMode,omitempty"`
-	S3KeyEnv      string `json:"s3KeyEnv,omitempty"`
-	S3SecretEnv   string `json:"s3SecretEnv,omitempty"`
-}
+type SaveRepositoryRequest = pgbackrest.RepositoryConfig
 
 type BackupScheduleItemInput struct {
 	BackupType string `json:"backupType"` // "full" | "diff"
@@ -678,22 +664,8 @@ func (b *Backups) SaveRepository(
 		return BackupRepositoryDTO{}, ErrServerNotFound
 	}
 
-	cfg, err := pgbackrest.NormalizeAndValidateRepoConfig(pgbackrest.RepositoryConfig{
-		Stanza:        req.Stanza,
-		RepoNumber:    1,
-		Kind:          req.Kind,
-		RetentionFull: req.RetentionFull,
-		RepoPath:      req.RepoPath,
-		S3Bucket:      req.S3Bucket,
-		S3Region:      req.S3Region,
-		S3Endpoint:    req.S3Endpoint,
-		S3PathPrefix:  req.S3PathPrefix,
-		S3URIStyle:    req.S3URIStyle,
-		S3VerifyTLS:   req.S3VerifyTLS,
-		S3AuthMode:    req.S3AuthMode,
-		S3KeyEnv:      req.S3KeyEnv,
-		S3SecretEnv:   req.S3SecretEnv,
-	})
+	req.RepoNumber = 1
+	cfg, err := pgbackrest.NormalizeAndValidateRepoConfig(req)
 	if err != nil {
 		return BackupRepositoryDTO{}, mapRepoValidationErr(err)
 	}
@@ -1386,21 +1358,7 @@ func (b *Backups) AgentCompleteJob(
 	var observed []data.ObservedSetInput
 	hasSnapshot := req.Snapshot != nil
 	if req.Snapshot != nil {
-		observed = make([]data.ObservedSetInput, 0, len(req.Snapshot.Backups))
-		for _, item := range req.Snapshot.Backups {
-			observed = append(observed, data.ObservedSetInput{
-				Label:         item.Label,
-				BackupType:    item.BackupType,
-				ParentLabel:   item.ParentLabel,
-				StartedAtMs:   item.StartedAtMs,
-				StoppedAtMs:   item.StoppedAtMs,
-				SizeBytes:     item.SizeBytes,
-				RepoSizeBytes: item.RepoSizeBytes,
-				ArchiveStart:  item.ArchiveStart,
-				ArchiveStop:   item.ArchiveStop,
-				Error:         item.Error,
-			})
-		}
+		observed = req.Snapshot.Backups
 	}
 
 	resMeta, _ := json.Marshal(map[string]any{

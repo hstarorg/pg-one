@@ -268,24 +268,6 @@ export function recordBackupRestoreDrill(
   );
 }
 
-export function cancelBackupJob(serverId: string, jobId: string) {
-  return request<{ id: string; status: string }>(
-    `/servers/${encodeURIComponent(serverId)}/jobs/${encodeURIComponent(jobId)}/cancel`,
-    { method: "POST" },
-  );
-}
-
-export function reconcileBackupJob(
-  serverId: string,
-  jobId: string,
-  input: { outcome: "succeeded" | "failed"; note: string },
-) {
-  return request<{ id: string; status: string }>(
-    `/servers/${encodeURIComponent(serverId)}/jobs/${encodeURIComponent(jobId)}/reconcile`,
-    { method: "POST", data: input },
-  );
-}
-
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];

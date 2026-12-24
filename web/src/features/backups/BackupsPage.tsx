@@ -9,22 +9,21 @@ import { Input } from "@/shared/ui/input";
 import { Label } from "@/shared/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/select";
 import { Textarea } from "@/shared/ui/textarea";
+import { TicketStatusBadge } from "../servers/ServerHomePage";
 import type { ManagedServer } from "../servers/api";
+import { cancelServerJob, reconcileServerJob } from "../tickets/api";
 import {
-  cancelBackupJob,
   formatBytes,
   formatRepositoryLocation,
   getServerBackupOverview,
   issueBackupAgentToken,
   listServerBackupRunsPage,
-  reconcileBackupJob,
   recordBackupRestoreDrill,
   saveBackupRepository,
   saveBackupSchedules,
   triggerManualBackupRun,
   verifyBackupRepository,
   type BackupRunItem,
-  type BackupRunStatus,
   type BackupSetItem,
   type IssueAgentTokenResponse,
 } from "./api";
@@ -291,7 +290,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
     setBusyAction(`cancel-${run.id}`);
     setBannerError("");
     try {
-      await cancelBackupJob(server.id, run.jobId);
+      await cancelServerJob(server.id, run.jobId);
       await refreshOverview();
     } catch (cause) {
       setBannerError(errorMessage(cause));
@@ -341,7 +340,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
     setBusyAction("reconcile");
     setReconcileError("");
     try {
-      await reconcileBackupJob(server.id, reconcileRun.jobId, {
+      await reconcileServerJob(server.id, reconcileRun.jobId, {
         outcome: reconcileOutcome,
         note: reconcileNote.trim(),
       });
@@ -750,7 +749,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                       <Badge variant="mono">{formatRunTitle(run)}</Badge>
                       <span className="text-muted-foreground">via {run.source}</span>
                     </div>
-                    <RunStatusBadge status={run.status} />
+                    <TicketStatusBadge status={run.status} />
                   </div>
 
                   <p className="mt-1 font-mono text-[11px] text-muted-foreground">
@@ -1149,73 +1148,65 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
               </Button>
             </div>
 
-            {/* Full Schedule Row */}
-            <div className="grid gap-2.5 rounded-md border border-border p-3.5">
-              <div className="flex items-center justify-between gap-2">
-                <Label htmlFor="sched-full-on" className="flex cursor-pointer items-center gap-2 font-semibold">
-                  <Checkbox
-                    id="sched-full-on"
-                    checked={fullEnabled}
-                    onCheckedChange={(c) => setFullEnabled(Boolean(c))}
+            {[
+              {
+                key: "full",
+                checkboxId: "sched-full-on",
+                title: "Full backup schedule",
+                timeLabel: "Full backup local time",
+                enabled: fullEnabled,
+                setEnabled: setFullEnabled,
+                time: fullTime,
+                setTime: setFullTime,
+                days: fullDays,
+                setDays: setFullDays,
+              },
+              {
+                key: "diff",
+                checkboxId: "sched-diff-on",
+                title: "Differential backup schedule",
+                timeLabel: "Differential backup local time",
+                enabled: diffEnabled,
+                setEnabled: setDiffEnabled,
+                time: diffTime,
+                setTime: setDiffTime,
+                days: diffDays,
+                setDays: setDiffDays,
+              },
+            ].map((row) => (
+              <div key={row.key} className="grid gap-2.5 rounded-md border border-border p-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <Label htmlFor={row.checkboxId} className="flex cursor-pointer items-center gap-2 font-semibold">
+                    <Checkbox
+                      id={row.checkboxId}
+                      checked={row.enabled}
+                      onCheckedChange={(c) => row.setEnabled(Boolean(c))}
+                    />
+                    {row.title}
+                  </Label>
+                  <Input
+                    aria-label={row.timeLabel}
+                    value={row.time}
+                    onChange={(e) => row.setTime(e.target.value)}
+                    placeholder="02:00"
+                    className="w-24 font-mono text-xs"
                   />
-                  Full backup schedule
-                </Label>
-                <Input
-                  aria-label="Full backup local time"
-                  value={fullTime}
-                  onChange={(e) => setFullTime(e.target.value)}
-                  placeholder="02:00"
-                  className="w-24 font-mono text-xs"
-                />
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {WEEK_DAY_LABELS.map((w) => (
+                    <Button
+                      key={`${row.key}-${w.day}`}
+                      type="button"
+                      size="sm"
+                      variant={row.days.includes(w.day) ? "default" : "outline"}
+                      onClick={() => toggleWeekDay(row.days, w.day, row.setDays)}
+                    >
+                      {w.short}
+                    </Button>
+                  ))}
+                </div>
               </div>
-              <div className="flex flex-wrap gap-1.5">
-                {WEEK_DAY_LABELS.map((w) => (
-                  <Button
-                    key={`full-${w.day}`}
-                    type="button"
-                    size="sm"
-                    variant={fullDays.includes(w.day) ? "default" : "outline"}
-                    onClick={() => toggleWeekDay(fullDays, w.day, setFullDays)}
-                  >
-                    {w.short}
-                  </Button>
-                ))}
-              </div>
-            </div>
-
-            {/* Differential Schedule Row */}
-            <div className="grid gap-2.5 rounded-md border border-border p-3.5">
-              <div className="flex items-center justify-between gap-2">
-                <Label htmlFor="sched-diff-on" className="flex cursor-pointer items-center gap-2 font-semibold">
-                  <Checkbox
-                    id="sched-diff-on"
-                    checked={diffEnabled}
-                    onCheckedChange={(c) => setDiffEnabled(Boolean(c))}
-                  />
-                  Differential backup schedule
-                </Label>
-                <Input
-                  aria-label="Differential backup local time"
-                  value={diffTime}
-                  onChange={(e) => setDiffTime(e.target.value)}
-                  placeholder="02:00"
-                  className="w-24 font-mono text-xs"
-                />
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {WEEK_DAY_LABELS.map((w) => (
-                  <Button
-                    key={`diff-${w.day}`}
-                    type="button"
-                    size="sm"
-                    variant={diffDays.includes(w.day) ? "default" : "outline"}
-                    onClick={() => toggleWeekDay(diffDays, w.day, setDiffDays)}
-                  >
-                    {w.short}
-                  </Button>
-                ))}
-              </div>
-            </div>
+            ))}
 
             <div className="flex justify-end gap-2 pt-1">
               <DialogClose render={<Button type="button" variant="ghost" />}>Cancel</DialogClose>
@@ -1381,24 +1372,5 @@ function formatRunTitle(run: BackupRunItem): string {
       return "RESTORE DRILL";
     case "backup":
       return `${(run.actualType || run.requestedType || "backup").toUpperCase()} BACKUP`;
-  }
-}
-
-function RunStatusBadge({ status }: { status: BackupRunStatus }) {
-  switch (status) {
-    case "succeeded":
-      return <Badge variant="ok">Succeeded</Badge>;
-    case "failed":
-      return <Badge variant="error">Failed</Badge>;
-    case "running":
-      return <Badge variant="default">Running</Badge>;
-    case "queued":
-      return <Badge variant="default">Queued</Badge>;
-    case "cancelled":
-      return <Badge variant="neutral">Cancelled</Badge>;
-    case "skipped":
-      return <Badge variant="neutral">Skipped</Badge>;
-    case "needs_reconciliation":
-      return <Badge variant="warn">Needs check</Badge>;
   }
 }

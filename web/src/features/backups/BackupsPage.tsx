@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { errorMessage } from "@/shared/api/client";
 import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
@@ -61,51 +61,22 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
   const sets = overview?.sets ?? [];
   const baseRuns = overview?.runs ?? [];
 
-  const [olderRuns, setOlderRuns] = useState<{
-    serverId: string;
-    baseTopId: string;
-    runs: BackupRunItem[];
-    hasMore: boolean;
-    nextCursor?: string;
-  } | null>(null);
-  const [loadingOlderRuns, setLoadingOlderRuns] = useState(false);
-
-  const baseTopRunId = baseRuns[0]?.id ?? "";
-  const validOlderRuns =
-    olderRuns && olderRuns.serverId === server.id && olderRuns.baseTopId === baseTopRunId ? olderRuns : null;
+  const olderRunsQuery = useInfiniteQuery({
+    queryKey: ["backups", server.id, "older-runs", baseRuns[0]?.id] as const,
+    initialPageParam: overview?.runsNextCursor,
+    queryFn: ({ pageParam, signal }) => listServerBackupRunsPage(server.id, { cursor: pageParam, limit: 30 }, signal),
+    getNextPageParam: (last) => (last.hasMore ? last.nextCursor : undefined),
+    enabled: false,
+  });
 
   const runs = useMemo(() => {
-    if (!validOlderRuns || validOlderRuns.runs.length === 0) return baseRuns;
+    const extra = olderRunsQuery.data?.pages.flatMap((p) => p.runs) ?? [];
+    if (extra.length === 0) return baseRuns;
     const seen = new Set(baseRuns.map((r) => r.id));
-    return [...baseRuns, ...validOlderRuns.runs.filter((r) => !seen.has(r.id))];
-  }, [baseRuns, validOlderRuns]);
+    return [...baseRuns, ...extra.filter((r) => !seen.has(r.id))];
+  }, [baseRuns, olderRunsQuery.data]);
 
-  const runsHasMore = validOlderRuns ? validOlderRuns.hasMore : Boolean(overview?.runsHasMore);
-  const runsNextCursor = validOlderRuns ? validOlderRuns.nextCursor : overview?.runsNextCursor;
-
-  async function handleLoadOlderRuns() {
-    if (!runsNextCursor || loadingOlderRuns) return;
-    setLoadingOlderRuns(true);
-    try {
-      const nextPage = await listServerBackupRunsPage(server.id, {
-        cursor: runsNextCursor,
-        limit: 30,
-      });
-      setOlderRuns((prev) => {
-        const existing =
-          prev && prev.serverId === server.id && prev.baseTopId === baseTopRunId ? prev.runs : [];
-        return {
-          serverId: server.id,
-          baseTopId: baseTopRunId,
-          runs: [...existing, ...nextPage.runs],
-          hasMore: nextPage.hasMore,
-          nextCursor: nextPage.nextCursor,
-        };
-      });
-    } finally {
-      setLoadingOlderRuns(false);
-    }
-  }
+  const runsHasMore = olderRunsQuery.data ? Boolean(olderRunsQuery.hasNextPage) : Boolean(overview?.runsHasMore);
 
   const [bannerError, setBannerError] = useState("");
   const [busyAction, setBusyAction] = useState<string>("");
@@ -849,10 +820,10 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                 variant="outline"
                 size="xs"
                 className="w-full"
-                disabled={loadingOlderRuns}
-                onClick={() => void handleLoadOlderRuns()}
+                disabled={olderRunsQuery.isFetching}
+                onClick={() => void olderRunsQuery.fetchNextPage()}
               >
-                {loadingOlderRuns ? "Loading…" : "Load older runs"}
+                {olderRunsQuery.isFetching ? "Loading…" : "Load older runs"}
               </Button>
             </div>
           )}

@@ -10,12 +10,7 @@ import { Input } from "@/shared/ui/input";
 import { Label } from "@/shared/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/select";
 import { Textarea } from "@/shared/ui/textarea";
-import {
-  listDatabaseRelations,
-  listDatabaseSchemas,
-  listServerDatabases,
-  type CatalogRelationSummary,
-} from "../catalog/api";
+import { listDatabaseSchemas, listServerDatabases } from "../catalog/api";
 import { listServerRoles } from "../roles/api";
 import { TicketStatusBadge } from "../servers/ServerHomePage";
 import { serverPath, type ManagedServer } from "../servers/api";
@@ -27,8 +22,8 @@ import {
   getServerTicket,
   listServerTicketsPage,
   reconcileServerJob,
+  reviewTicketSql,
   updateServerTicketDraft,
-  type SqlReviewFinding,
   type TicketExecutionTiming,
   type TicketItem,
   type TicketTransactionMode,
@@ -46,186 +41,6 @@ function makeIdempotencyKey(prefix = "tkt_req") {
     return `${prefix}_${Array.from(arr, (n) => n.toString(16).padStart(8, "0")).join("")}`;
   }
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-}
-
-// Client-side instant SQL policy preview matching backend internal/infra/sqlguard/ticket.go
-function runClientSqlReview(
-  sqlText: string,
-  kind: "DDL" | "DML",
-  txMode: TicketTransactionMode,
-  knownRelations: CatalogRelationSummary[],
-): SqlReviewFinding[] {
-  const findings: SqlReviewFinding[] = [];
-  const cleaned = sqlText
-    .replace(/--.*$/gm, "")
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .trim();
-  if (!cleaned) return findings;
-
-  const statements = cleaned
-    .split(";")
-    .map((s) => s.trim())
-    .filter(Boolean);
-
-  if (/\bPASSWORD\s+'[^']*'/i.test(sqlText)) {
-    findings.push({
-      ruleId: "pg.security.credential-in-sql",
-      level: "error",
-      title: "Credential-bearing SQL is blocked in tickets",
-      detail:
-        "Use Roles & Grants to create roles or rotate passwords via SCRAM-SHA-256 so plaintext secrets never enter ticket history.",
-    });
-  }
-
-  if (
-    /^(?:[\s;]*)(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|START\s+TRANSACTION)\b/im.test(cleaned) ||
-    /\b(BEGIN|COMMIT|ROLLBACK|SAVEPOINT)\s*;/i.test(cleaned + ";")
-  ) {
-    findings.push({
-      ruleId: "pg.statement.no-explicit-tx",
-      level: "error",
-      title: "Explicit transaction control is prohibited",
-      detail:
-        "PGOne manages transaction boundaries automatically when executing the ticket. Remove BEGIN / COMMIT / ROLLBACK.",
-    });
-  }
-
-  if (
-    /\b(?:SET\s+(?:LOCAL\s+|SESSION\s+)?(?:ROLE|AUTHORIZATION)|RESET\s+(?:ROLE|ALL|SESSION\s+AUTHORIZATION)|DISCARD\s+ALL)\b/i.test(
-      cleaned,
-    )
-  ) {
-    findings.push({
-      ruleId: "pg.security.no-inline-set-role",
-      level: "error",
-      title: "Inline SET/RESET ROLE or SET SESSION AUTHORIZATION is prohibited",
-      detail:
-        "Select the desired PostgreSQL Execution role in the Target & Identity panel so PGOne enforces and audits the exact execution identity.",
-    });
-  }
-
-  if (/\b(CREATE|DROP|ALTER)\s+DATABASE\b/i.test(cleaned)) {
-    findings.push({
-      ruleId: "pg.cluster.no-database-ddl",
-      level: "error",
-      title: "Cluster database lifecycle statement blocked",
-      detail: "Use Databases -> Create database for cluster-level operations.",
-    });
-  }
-
-  if (/^\s*VACUUM\b/im.test(cleaned)) {
-    findings.push({
-      ruleId: "pg.statement.non-transactional",
-      level: "error",
-      title: "VACUUM is not supported in change tickets",
-      detail: "Tickets are scoped to DDL schema migrations and DML data changes.",
-    });
-  }
-
-  if (/\bCONCURRENTLY\b/i.test(cleaned) && txMode === "single_tx") {
-    findings.push({
-      ruleId: "pg.ddl.concurrently-requires-autocommit",
-      level: "error",
-      title: "CONCURRENTLY cannot run inside a single transaction block",
-      detail:
-        'PostgreSQL rejects CREATE/DROP/REINDEX CONCURRENTLY inside BEGIN…COMMIT. Switch Transaction Mode to "Autocommit per statement".',
-    });
-  }
-
-  statements.forEach((stmt, idx) => {
-    const stmtNo = idx + 1;
-
-    const isDdlStmt = /^(CREATE|ALTER|DROP|TRUNCATE|COMMENT|REINDEX)\b/i.test(stmt);
-    const isDmlStmt = /^(INSERT|UPDATE|DELETE|MERGE)\b/i.test(stmt);
-    if (kind === "DML" && isDdlStmt) {
-      findings.push({
-        ruleId: "pg.ticket.kind-mismatch",
-        level: "warning",
-        statementIndex: stmtNo,
-        title: `Statement #${stmtNo} looks like DDL inside a DML ticket`,
-        detail: "Consider switching Change workflow to Schema Migration (DDL) so schema & index rules apply.",
-      });
-    } else if (kind === "DDL" && isDmlStmt) {
-      findings.push({
-        ruleId: "pg.ticket.kind-mismatch",
-        level: "warning",
-        statementIndex: stmtNo,
-        title: `Statement #${stmtNo} modifies row data inside a DDL ticket`,
-        detail:
-          "Mixing DDL and DML in one migration holds table locks longer; split into a separate DML ticket if possible.",
-      });
-    }
-
-    if (/^(UPDATE|DELETE)\b/i.test(stmt) && !/\bWHERE\b/i.test(stmt)) {
-      findings.push({
-        ruleId: "pg.dml.require-where",
-        level: "warning",
-        statementIndex: stmtNo,
-        title: `Statement #${stmtNo}: UPDATE/DELETE without WHERE clause`,
-        detail: "Will modify or delete every row in the target table. Explicit risk confirmation will be required at execution.",
-      });
-    }
-
-    if (/\b(DROP\s+(TABLE|SCHEMA|COLUMN|INDEX|VIEW|SEQUENCE)|TRUNCATE)\b/i.test(stmt)) {
-      findings.push({
-        ruleId: "pg.ddl.destructive-operation",
-        level: "warning",
-        statementIndex: stmtNo,
-        title: `Statement #${stmtNo}: Destructive DROP / TRUNCATE detected`,
-        detail: "Irreversible metadata or table data removal. Explicit risk confirmation will be required at execution.",
-      });
-    }
-
-    if (/^CREATE\s+(?:UNIQUE\s+)?INDEX\b/i.test(stmt) && !/\bCONCURRENTLY\b/i.test(stmt)) {
-      findings.push({
-        ruleId: "pg.ddl.prefer-index-concurrently",
-        level: "info",
-        statementIndex: stmtNo,
-        title: `Statement #${stmtNo}: Standard CREATE INDEX blocks writes (SHARE lock)`,
-        detail: "On busy production tables, consider CREATE INDEX CONCURRENTLY with Autocommit transaction mode.",
-      });
-    }
-
-    if (
-      /\bALTER\s+TABLE\b[\s\S]*\bADD\s+(?:COLUMN\s+)?[a-z0-9_"]+\s+[a-z0-9_()]+\s+NOT\s+NULL\b/i.test(stmt) &&
-      !/\bDEFAULT\b/i.test(stmt)
-    ) {
-      findings.push({
-        ruleId: "pg.ddl.not-null-without-default",
-        level: "warning",
-        statementIndex: stmtNo,
-        title: `Statement #${stmtNo}: ADD COLUMN NOT NULL without DEFAULT`,
-        detail: "Fails immediately if the target table already contains rows.",
-      });
-    }
-  });
-
-  const tableRefMatch = cleaned.match(/\b(?:UPDATE|INTO|FROM|TABLE)\s+([a-z0-9_]+)\.([a-z0-9_]+)/i);
-  if (tableRefMatch && knownRelations.length > 0 && !/CREATE\s+TABLE/i.test(cleaned)) {
-    const [, sch, rel] = tableRefMatch;
-    const exists = knownRelations.some(
-      (r) => r.schema.toLowerCase() === sch!.toLowerCase() && r.name.toLowerCase() === rel!.toLowerCase(),
-    );
-    if (!exists) {
-      findings.push({
-        ruleId: "pg.catalog.relation-not-found",
-        level: "info",
-        title: `Relation "${sch}.${rel}" not found in cached object list`,
-        detail: "Verify schema and table spelling (or ensure an earlier statement in this ticket creates it).",
-      });
-    }
-  }
-
-  return findings;
-}
-
-function countSqlStatements(sqlText: string): number {
-  return sqlText
-    .replace(/--.*$/gm, "")
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .split(";")
-    .map((s) => s.trim())
-    .filter(Boolean).length;
 }
 
 export function TicketsPage({ server, createMode = false }: { server: ManagedServer; createMode?: boolean }) {
@@ -312,7 +127,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
   const [title, setTitle] = useState("");
   const [reason, setReason] = useState("");
   const [sqlText, setSqlText] = useState("");
-  const [reviewChecked, setReviewChecked] = useState(false);
+  const [debouncedSqlText, setDebouncedSqlText] = useState("");
   const [savingDraft, setSavingDraft] = useState(false);
   const [formError, setFormError] = useState("");
 
@@ -356,6 +171,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
       if (ticketSeed.reason) setReason(ticketSeed.reason);
       if (ticketSeed.sqlText) {
         setSqlText(ticketSeed.sqlText);
+        setDebouncedSqlText(ticketSeed.sqlText);
         // Auto-detect schema prefix from incoming SQL (e.g. `UPDATE blog.posts ...` -> select `blog`)
         if (!ticketSeed.defaultSchema) {
           const m = ticketSeed.sqlText.match(
@@ -481,24 +297,40 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
     return null;
   }, [executionRole, kind, schemasQuery.data, server.adminUsername, sqlText, targetDb]);
 
-  const relationsQuery = useQuery({
-    queryKey: ["catalog", server.id, "db", targetDb?.id, "relations"] as const,
-    queryFn: ({ signal }) => listDatabaseRelations(server.id, targetDb!.id, signal),
-    enabled: Boolean((createMode || editingDraftId) && targetDb?.id),
-    staleTime: 15_000,
-  });
+  useEffect(() => {
+    if (!sqlText.trim()) {
+      setDebouncedSqlText("");
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedSqlText(sqlText), 150);
+    return () => window.clearTimeout(timer);
+  }, [sqlText]);
 
   // During creation, auto-infer default txMode (`autocommit` if SQL contains CONCURRENTLY, else `single_tx`)
   const inferredDraftTxMode: TicketTransactionMode = /\bCONCURRENTLY\b/i.test(sqlText) ? "autocommit" : "single_tx";
 
-  const findings = useMemo(
-    () => runClientSqlReview(sqlText, kind, inferredDraftTxMode, relationsQuery.data ?? []),
-    [sqlText, kind, inferredDraftTxMode, relationsQuery.data],
-  );
+  const draftReviewQuery = useQuery({
+    queryKey: ["tickets", server.id, "review-draft", targetDb?.id ?? "", kind, inferredDraftTxMode, debouncedSqlText] as const,
+    queryFn: ({ signal }) =>
+      reviewTicketSql(
+        server.id,
+        {
+          databaseId: targetDb?.id,
+          kind,
+          transactionMode: inferredDraftTxMode,
+          sqlText: debouncedSqlText,
+        },
+        signal,
+      ),
+    enabled: Boolean((createMode || editingDraftId) && debouncedSqlText.trim()),
+    placeholderData: (prev) => prev,
+  });
+
+  const findings = debouncedSqlText.trim() ? (draftReviewQuery.data?.findings ?? []) : [];
   const blockingErrors = findings.filter((f) => f.level === "error");
   const warnings = findings.filter((f) => f.level === "warning");
   const infos = findings.filter((f) => f.level === "info");
-  const statementCount = useMemo(() => countSqlStatements(sqlText), [sqlText]);
+  const statementCount = debouncedSqlText.trim() ? (draftReviewQuery.data?.statements?.length ?? 0) : 0;
 
   const selectedTicket = ticketDetailQuery.data;
 
@@ -511,11 +343,35 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
     }
   }, [queryClient, selectedTicket?.status, server.id]);
 
-  // Live review inside Execute Modal when user switches between single_tx and autocommit
-  const execModalFindings = useMemo(() => {
-    if (!selectedTicket) return [];
-    return runClientSqlReview(selectedTicket.sqlText, selectedTicket.kind, execTxMode, []);
-  }, [execTxMode, selectedTicket]);
+  // Backend review for Detail View & Execute Modal (re-evaluates when switching between single_tx and autocommit)
+  const activeDetailTxMode: TicketTransactionMode = executeOpen
+    ? execTxMode
+    : selectedTicket?.config.transactionMode || "single_tx";
+  const detailReviewQuery = useQuery({
+    queryKey: [
+      "tickets",
+      server.id,
+      "review-detail",
+      selectedTicket?.id,
+      selectedTicket?.revision,
+      activeDetailTxMode,
+    ] as const,
+    queryFn: ({ signal }) =>
+      reviewTicketSql(
+        server.id,
+        {
+          databaseId: selectedTicket!.databaseId,
+          kind: selectedTicket!.kind,
+          transactionMode: activeDetailTxMode,
+          sqlText: selectedTicket!.sqlText,
+        },
+        signal,
+      ),
+    enabled: Boolean(selectedTicket && !createMode && selectedTicket.status === "draft"),
+    staleTime: 30_000,
+    placeholderData: (prev) => prev,
+  });
+  const execModalFindings = detailReviewQuery.data?.findings ?? selectedTicket?.reviewFindings ?? [];
   const execModalErrors = execModalFindings.filter((f) => f.level === "error");
   const execModalWarnings = execModalFindings.filter((f) => f.level === "warning");
 
@@ -540,6 +396,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
     setTitle(draft.title);
     setReason(draft.reason);
     setSqlText(draft.sqlText);
+    setDebouncedSqlText(draft.sqlText);
     setFormError("");
   }
 
@@ -564,7 +421,6 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
     e.preventDefault();
     if (savingDraft) return;
     setFormError("");
-    setReviewChecked(true);
 
     if (!targetDb) {
       setFormError("Select a target PostgreSQL database.");
@@ -873,8 +729,17 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                   )}
                   {infos.length > 0 && <Badge variant="neutral">{infos.length} advisory</Badge>}
                 </div>
-                <Button type="button" variant="outline" size="xs" onClick={() => setReviewChecked(true)}>
-                  {reviewChecked ? "Re-run SQL Review" : "Run SQL Review"}
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={!sqlText.trim() || draftReviewQuery.isFetching}
+                  onClick={() => {
+                    setDebouncedSqlText(sqlText);
+                    void draftReviewQuery.refetch();
+                  }}
+                >
+                  {draftReviewQuery.isFetching ? "Reviewing…" : "Run SQL Review"}
                 </Button>
               </div>
 
@@ -1109,7 +974,10 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
 
     const cfg = selectedTicket.config;
     const isDraft = selectedTicket.status === "draft";
-    const detailStmtCount = countSqlStatements(selectedTicket.sqlText);
+    const detailStmtCount =
+      detailReviewQuery.data?.statements?.length ??
+      selectedTicket.statements?.length ??
+      (selectedTicket.sqlText.trim() ? 1 : 0);
     const detailWarnings = (selectedTicket.reviewFindings ?? []).filter((f) => f.level === "warning");
 
     return (

@@ -2,14 +2,12 @@ import { Dialog as DialogPrimitive } from "@base-ui/react/dialog"
 import { cn } from "cn"
 
 const Dialog = DialogPrimitive.Root
-const DialogTrigger = DialogPrimitive.Trigger
 const DialogClose = DialogPrimitive.Close
 
 const dialogSizes = {
   sm: "w-[min(calc(100vw-2rem),32rem)]",
   md: "w-[min(calc(100vw-2rem),38rem)]",
   lg: "w-[min(calc(100vw-2rem),46rem)]",
-  xl: "w-[min(calc(100vw-2rem),54rem)]",
 } as const
 
 function DialogContent({
@@ -61,7 +59,6 @@ function DialogDescription({
 
 export {
   Dialog,
-  DialogTrigger,
   DialogClose,
   DialogContent,
   DialogTitle,

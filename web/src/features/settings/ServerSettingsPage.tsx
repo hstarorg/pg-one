@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
 import { APIError, errorMessage } from "@/shared/api/client";
 import { Badge } from "@/shared/ui/badge";
@@ -18,7 +18,6 @@ import {
   type ManagedServer,
   type ProbeDiagnostic,
   type ProbeStageStatus,
-  type ServerAuditEvent,
   type TlsMode,
 } from "../servers/api";
 
@@ -71,72 +70,30 @@ export function ServerSettingsPage({
 
   const [auditActionFilter, setAuditActionFilter] = useState<string>("__all__");
   const [auditOutcomeFilter, setAuditOutcomeFilter] = useState<string>("__all__");
-  const [olderAudit, setOlderAudit] = useState<{
-    scopeKey: string;
-    baseTopId: string;
-    events: ServerAuditEvent[];
-    hasMore: boolean;
-    nextCursor?: string;
-  } | null>(null);
-  const [loadingOlderAudit, setLoadingOlderAudit] = useState(false);
 
-  const auditScopeKey = `${server.id}:${auditActionFilter}:${auditOutcomeFilter}`;
-  const auditQueryKey = ["servers", server.id, "audit-events", auditActionFilter, auditOutcomeFilter] as const;
-  const auditQuery = useQuery({
-    queryKey: auditQueryKey,
-    queryFn: ({ signal }) =>
+  const auditQuery = useInfiniteQuery({
+    queryKey: ["servers", server.id, "audit-events", auditActionFilter, auditOutcomeFilter] as const,
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ pageParam, signal }) =>
       listServerAuditEventsPage(
         server.id,
         {
           action: auditActionFilter === "__all__" ? undefined : auditActionFilter,
           outcome: auditOutcomeFilter === "__all__" ? undefined : auditOutcomeFilter,
+          cursor: pageParam,
           limit: 40,
         },
         signal,
       ),
+    getNextPageParam: (lastPage) => (lastPage.hasMore ? lastPage.nextCursor : undefined),
     staleTime: 5_000,
   });
 
-  const firstAuditPage = auditQuery.data;
-  const baseAuditTopId = firstAuditPage?.events[0]?.id ?? "";
-  const validOlderAudit =
-    olderAudit && olderAudit.scopeKey === auditScopeKey && olderAudit.baseTopId === baseAuditTopId ? olderAudit : null;
-
-  const auditEvents = useMemo(() => {
-    const base = firstAuditPage?.events ?? [];
-    if (!validOlderAudit || validOlderAudit.events.length === 0) return base;
-    const seen = new Set(base.map((e) => e.id));
-    return [...base, ...validOlderAudit.events.filter((e) => !seen.has(e.id))];
-  }, [firstAuditPage?.events, validOlderAudit]);
-
-  const auditHasMore = validOlderAudit ? validOlderAudit.hasMore : Boolean(firstAuditPage?.hasMore);
-  const auditNextCursor = validOlderAudit ? validOlderAudit.nextCursor : firstAuditPage?.nextCursor;
-
-  async function handleLoadOlderAudit() {
-    if (!auditNextCursor || loadingOlderAudit) return;
-    setLoadingOlderAudit(true);
-    try {
-      const nextPage = await listServerAuditEventsPage(server.id, {
-        action: auditActionFilter === "__all__" ? undefined : auditActionFilter,
-        outcome: auditOutcomeFilter === "__all__" ? undefined : auditOutcomeFilter,
-        cursor: auditNextCursor,
-        limit: 40,
-      });
-      setOlderAudit((prev) => {
-        const existing =
-          prev && prev.scopeKey === auditScopeKey && prev.baseTopId === baseAuditTopId ? prev.events : [];
-        return {
-          scopeKey: auditScopeKey,
-          baseTopId: baseAuditTopId,
-          events: [...existing, ...nextPage.events],
-          hasMore: nextPage.hasMore,
-          nextCursor: nextPage.nextCursor,
-        };
-      });
-    } finally {
-      setLoadingOlderAudit(false);
-    }
-  }
+  const auditEvents = useMemo(
+    () => auditQuery.data?.pages.flatMap((p) => p.events) ?? [],
+    [auditQuery.data],
+  );
+  const auditHasMore = Boolean(auditQuery.hasNextPage);
 
   const needsCa = tlsMode === "verify-ca" || tlsMode === "verify-full";
 
@@ -262,7 +219,7 @@ export function ServerSettingsPage({
       setNewAdminPassword("");
       setNewQueryPassword("");
       setSavedNotice("Settings verified, saved, and connection pool revision incremented.");
-      await queryClient.invalidateQueries({ queryKey: auditQueryKey });
+      await queryClient.invalidateQueries({ queryKey: ["servers", server.id, "audit-events"] });
       window.setTimeout(() => setSavedNotice(""), 3500);
     } catch (cause) {
       if (cause instanceof APIError && cause.details && typeof cause.details === "object" && "probe" in cause.details) {
@@ -271,7 +228,7 @@ export function ServerSettingsPage({
           setProbe(failedProbe);
           setTestedSignature(snapshot);
           setErrorNotice("Connection verification failed. Fix the highlighted stage below before saving changes.");
-          await queryClient.invalidateQueries({ queryKey: auditQueryKey });
+          await queryClient.invalidateQueries({ queryKey: ["servers", server.id, "audit-events"] });
           return;
         }
       }
@@ -630,10 +587,10 @@ export function ServerSettingsPage({
                       variant="outline"
                       size="xs"
                       className="w-full"
-                      disabled={loadingOlderAudit}
-                      onClick={() => void handleLoadOlderAudit()}
+                      disabled={auditQuery.isFetchingNextPage}
+                      onClick={() => void auditQuery.fetchNextPage()}
                     >
-                      {loadingOlderAudit ? "Loading…" : "Load older events"}
+                      {auditQuery.isFetchingNextPage ? "Loading…" : "Load older events"}
                     </Button>
                   </div>
                 )}

@@ -353,39 +353,10 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
   }
 
   function buildGeneratedSelect(rel: CatalogRelationDetail) {
-    if (previewQuery.data?.generatedSql) {
-      return previewQuery.data.generatedSql;
-    }
-    const qualified = `${quoteIdent(rel.schema)}.${quoteIdent(rel.name)}`;
-    const pkCols = rel.columns.filter((c) => c.isPrimaryKey).map((c) => quoteIdent(c.name));
-    let whereClause = "";
-    if (filterCol !== "__all__") {
-      const colIdent = quoteIdent(filterCol);
-      if (filterOp === "is_null") {
-        whereClause = `\n WHERE ${colIdent} IS NULL`;
-      } else if (filterOp === "not_null") {
-        whereClause = `\n WHERE ${colIdent} IS NOT NULL`;
-      } else if (filterVal.trim()) {
-        const escaped = filterVal.trim().replace(/'/g, "''");
-        const opMap: Record<string, string> = { eq: "=", neq: "<>", gt: ">", gte: ">=", lt: "<", lte: "<=" };
-        const sqlOp = opMap[filterOp];
-        whereClause = sqlOp
-          ? `\n WHERE ${colIdent} ${sqlOp} '${escaped}'`
-          : `\n WHERE ${colIdent}::text ILIKE '%${escaped}%'`;
-      }
-    }
-
-    const orderParts: string[] = [];
-    if (sortCol !== "__pk__") {
-      orderParts.push(`${quoteIdent(sortCol)} ${sortDir}`);
-    }
-    for (const pk of pkCols) {
-      if (!orderParts.some((p) => p.startsWith(`${pk} `))) {
-        orderParts.push(`${pk} ${sortCol === "__pk__" ? sortDir : "ASC"}`);
-      }
-    }
-    const orderClause = orderParts.length > 0 ? `\n ORDER BY ${orderParts.join(", ")}` : "";
-    return `SELECT *\n  FROM ${qualified}${whereClause}${orderClause}\n LIMIT ${pageSize};`;
+    return (
+      previewQuery.data?.generatedSql ??
+      `SELECT *\n  FROM ${quoteIdent(rel.schema)}.${quoteIdent(rel.name)}\n LIMIT ${pageSize};`
+    );
   }
 
   function handleCopyQualified(rel: CatalogRelationDetail) {

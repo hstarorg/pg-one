@@ -45,6 +45,7 @@ func SplitAndReviewTicketSQL(rawSQL, ticketKind, txMode string) TicketBatchAnaly
 	tokens, err := Tokenize(rawSQL)
 	if err != nil {
 		return TicketBatchAnalysis{
+			Statements: []string{},
 			Findings: []ReviewFinding{
 				{
 					RuleID: "pg.syntax.lexer-error",
@@ -60,6 +61,7 @@ func SplitAndReviewTicketSQL(rawSQL, ticketKind, txMode string) TicketBatchAnaly
 	slices := splitStatementSlices(rawSQL, tokens)
 	if len(slices) == 0 {
 		return TicketBatchAnalysis{
+			Statements: []string{},
 			Findings: []ReviewFinding{
 				{
 					RuleID: "pg.statement.empty",
@@ -74,6 +76,7 @@ func SplitAndReviewTicketSQL(rawSQL, ticketKind, txMode string) TicketBatchAnaly
 
 	if ContainsSensitiveCredential(rawSQL) {
 		return TicketBatchAnalysis{
+			Statements: []string{},
 			Findings: []ReviewFinding{
 				{
 					RuleID: "pg.security.credential-in-sql",

@@ -1,6 +1,4 @@
 import { existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { chromium, defineConfig } from "@playwright/test";
 
 function resolveBrowserLaunchOptions() {
@@ -8,33 +6,23 @@ function resolveBrowserLaunchOptions() {
     return { executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH };
   }
 
-  // 1. Prefer Playwright's own installed Chromium if present
   try {
     const defaultPath = chromium.executablePath();
     if (defaultPath && existsSync(defaultPath)) {
       return {};
     }
   } catch {
-    // Fall through to cached headless shell or system Chromium channel
+    // Fall through to system Chrome/Edge on macOS when Playwright Chromium isn't installed locally
   }
 
-  // 2. Check cached Playwright headless shells or system Chrome/Edge on macOS
-  const candidates = [
-    join(
-      homedir(),
-      "Library/Caches/ms-playwright/chromium_headless_shell-1223/chrome-headless-shell-mac-arm64/chrome-headless-shell"
-    ),
-    "/private/tmp/orderlog-playwright-browsers/chromium_headless_shell-1255/chrome-headless-shell-mac-arm64/chrome-headless-shell",
+  for (const candidate of [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-  ];
-
-  for (const candidate of candidates) {
+  ]) {
     if (existsSync(candidate)) {
       return { executablePath: candidate };
     }
   }
-
   return {};
 }
 

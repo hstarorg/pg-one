@@ -18,13 +18,8 @@ import (
 
 var (
 	ErrQueryRoleRequired  = errors.New("query connection role is not configured on this server")
-	ErrQueryNotFound      = errors.New("running query not found")
 	ErrSavedQueryNotFound = errors.New("saved query not found")
 )
-
-type PostgresQueryRunner interface {
-	ExecuteReadOnly(ctx context.Context, ep postgres.Endpoint, expectedDatabaseOID int64, cleanedSQL string) (postgres.QueryExecutionResult, *postgres.QueryErrorDetail, error)
-}
 
 type RunQueryRequest struct {
 	QueryID string `json:"queryId,omitempty"`
@@ -78,7 +73,7 @@ type Queries struct {
 	dbRefs  *data.DatabaseRefStore
 	history *data.QueryHistoryStore
 	saved   *data.SavedQueryStore
-	runner  PostgresQueryRunner
+	runner  *postgres.QueryRunner
 	box     *secretbox.Box
 
 	mu      sync.Mutex
@@ -90,7 +85,7 @@ func NewQueries(
 	dbRefs *data.DatabaseRefStore,
 	history *data.QueryHistoryStore,
 	saved *data.SavedQueryStore,
-	runner PostgresQueryRunner,
+	runner *postgres.QueryRunner,
 	box *secretbox.Box,
 ) *Queries {
 	return &Queries{
@@ -136,12 +131,8 @@ func (q *Queries) SaveQuery(ctx context.Context, serverID string, req SaveQueryR
 	if verdict := sqlguard.ValidateReadOnlySelect(statement); !verdict.Allowed {
 		return SavedQuery{}, &FieldError{Field: "sql", Message: verdict.RejectMessage}
 	}
-	id, err := newEntityID("fav_")
-	if err != nil {
-		return SavedQuery{}, err
-	}
 	record := data.SavedQuery{
-		ID: id, ServerID: srv.ID, DatabaseID: ref.ID, DatabaseName: ref.Name,
+		ID: newPrefixedHexID("fav_"), ServerID: srv.ID, DatabaseID: ref.ID, DatabaseName: ref.Name,
 		Name: name, SQLText: statement, CreatedAt: time.Now().UTC(),
 	}
 	if err := q.saved.Create(ctx, record); err != nil {
@@ -201,7 +192,7 @@ func (q *Queries) Execute(
 
 	queryID := strings.TrimSpace(req.QueryID)
 	if queryID == "" {
-		queryID, _ = newEntityID("qry_")
+		queryID = newPrefixedHexID("qry_")
 	}
 
 	// Refuse credential-bearing statements before persisting anything to query_history
@@ -440,21 +431,6 @@ func (q *Queries) Cancel(
 	entry.requested.Store(true)
 	entry.cancel()
 	return true, nil
-}
-
-func (q *Queries) ListHistory(
-	ctx context.Context,
-	serverID, databaseID string,
-	limit int,
-) ([]QueryHistoryItem, error) {
-	page, err := q.ListHistoryPage(ctx, serverID, data.QueryHistoryFilter{
-		DatabaseID: databaseID,
-		Limit:      limit,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return page.Items, nil
 }
 
 func (q *Queries) ListHistoryPage(

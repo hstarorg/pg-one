@@ -2,9 +2,7 @@ package data
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"fmt"
 	"strconv"
 	"strings"
@@ -40,11 +38,7 @@ func NewQueryHistoryStore(db *sql.DB) *QueryHistoryStore {
 
 func (s *QueryHistoryStore) Record(ctx context.Context, rec QueryHistoryRecord) (QueryHistoryRecord, error) {
 	if rec.ID == "" {
-		id, err := newQueryHistoryID()
-		if err != nil {
-			return QueryHistoryRecord{}, err
-		}
-		rec.ID = id
+		rec.ID = newPrefixedHexID("qhy_")
 	}
 	if rec.AdminID == 0 {
 		rec.AdminID = 1
@@ -81,21 +75,6 @@ type QueryHistoryPage struct {
 	Items      []QueryHistoryRecord
 	HasMore    bool
 	NextCursor string
-}
-
-func (s *QueryHistoryStore) ListByServer(
-	ctx context.Context,
-	serverID, databaseID string,
-	limit int,
-) ([]QueryHistoryRecord, error) {
-	page, err := s.ListByServerPage(ctx, serverID, QueryHistoryFilter{
-		DatabaseID: databaseID,
-		Limit:      limit,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return page.Items, nil
 }
 
 func (s *QueryHistoryStore) ListByServerPage(
@@ -177,16 +156,12 @@ func (s *QueryHistoryStore) ListByServerPage(
 }
 
 func parseStringIDCursor(raw string) (createdMs int64, id string, ok bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	msStr, idStr, found := strings.Cut(strings.TrimSpace(raw), ":")
+	if !found {
 		return 0, "", false
 	}
-	parts := strings.SplitN(trimmed, ":", 2)
-	if len(parts) != 2 {
-		return 0, "", false
-	}
-	ms, err := strconv.ParseInt(parts[0], 10, 64)
-	itemID := strings.TrimSpace(parts[1])
+	ms, err := strconv.ParseInt(msStr, 10, 64)
+	itemID := strings.TrimSpace(idStr)
 	if err != nil || ms <= 0 || itemID == "" {
 		return 0, "", false
 	}
@@ -206,12 +181,4 @@ func (s *QueryHistoryStore) PruneOlderThan(ctx context.Context, cutoff time.Time
 	}
 	n, _ := res.RowsAffected()
 	return n, nil
-}
-
-func newQueryHistoryID() (string, error) {
-	buf := make([]byte, 8)
-	if _, err := rand.Read(buf); err != nil {
-		return "", fmt.Errorf("generate query history id: %w", err)
-	}
-	return "qhy_" + hex.EncodeToString(buf), nil
 }

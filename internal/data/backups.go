@@ -202,10 +202,7 @@ func (s *BackupStore) UpsertAgentToken(
 	var existingID string
 	err = tx.QueryRowContext(ctx, `SELECT id FROM backup_agents WHERE server_id = ?`, serverID).Scan(&existingID)
 	if errors.Is(err, sql.ErrNoRows) {
-		newID, idErr := newRandomPrefixedID("agt_")
-		if idErr != nil {
-			return BackupAgentRecord{}, idErr
-		}
+		newID := newPrefixedHexID("agt_")
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO backup_agents (
 				id, server_id, token_prefix, token_hash, rotated_at, created_at
@@ -431,11 +428,7 @@ func (s *BackupStore) SaveRepository(
 			}
 		}
 
-		newID, idErr := newRandomPrefixedID("rep_")
-		if idErr != nil {
-			return BackupRepositoryRecord{}, idErr
-		}
-		rec.ID = newID
+		rec.ID = newPrefixedHexID("rep_")
 		if rec.RepoNumber <= 0 {
 			rec.RepoNumber = 1
 		}
@@ -604,10 +597,7 @@ func (s *BackupStore) SaveSchedules(
 			SELECT id FROM backup_schedules WHERE repository_id = ? AND backup_type = ?
 		`, repositoryID, item.BackupType).Scan(&existingID)
 		if errors.Is(err, sql.ErrNoRows) {
-			newID, idErr := newRandomPrefixedID("sch_")
-			if idErr != nil {
-				return nil, idErr
-			}
+			newID := newPrefixedHexID("sch_")
 			_, err = tx.ExecContext(ctx, `
 				INSERT INTO backup_schedules (
 					id, server_id, repository_id, backup_type, week_days_json,
@@ -692,14 +682,8 @@ func (s *BackupStore) EnqueueRun(
 		return existingRun, true, nil
 	}
 
-	jobID, err := newRandomPrefixedID("job_")
-	if err != nil {
-		return BackupRunRecord{}, false, err
-	}
-	runID, err := newRandomPrefixedID("bkr_")
-	if err != nil {
-		return BackupRunRecord{}, false, err
-	}
+	jobID := newPrefixedHexID("job_")
+	runID := newPrefixedHexID("bkr_")
 
 	nowUTC := now.UTC()
 	job.ID = jobID
@@ -969,14 +953,8 @@ func (s *BackupStore) TriggerScheduledSlot(
 		}
 	}
 
-	jobID, err := newRandomPrefixedID("job_")
-	if err != nil {
-		return false, BackupRunRecord{}, err
-	}
-	runID, err := newRandomPrefixedID("bkr_")
-	if err != nil {
-		return false, BackupRunRecord{}, err
-	}
+	jobID := newPrefixedHexID("job_")
+	runID := newPrefixedHexID("bkr_")
 
 	jobStatus := "queued"
 	if skipReason != "" {
@@ -1125,10 +1103,7 @@ func (s *BackupStore) ClaimNextBackupJobForServer(
 		return BackupRunRecord{}, false, nil
 	}
 
-	leaseID, err := newRandomPrefixedID("lse_")
-	if err != nil {
-		return BackupRunRecord{}, false, err
-	}
+	leaseID := newPrefixedHexID("lse_")
 	expiresMs := now.UTC().Add(leaseTTL).UnixMilli()
 
 	res, err := tx.ExecContext(ctx, `
@@ -1254,11 +1229,7 @@ func (s *BackupStore) CompleteBackupJob(ctx context.Context, p CompleteBackupJob
 				SELECT id FROM backup_sets WHERE repository_id = ? AND label = ?
 			`, run.RepositoryID, lbl).Scan(&setID)
 			if errors.Is(scanErr, sql.ErrNoRows) {
-				newSetID, idErr := newRandomPrefixedID("bks_")
-				if idErr != nil {
-					return BackupRunRecord{}, idErr
-				}
-				setID = newSetID
+				setID = newPrefixedHexID("bks_")
 				_, err = tx.ExecContext(ctx, `
 					INSERT INTO backup_sets (
 						id, server_id, repository_id, label, backup_type, parent_label,
@@ -1517,10 +1488,7 @@ func (s *BackupStore) CompleteBackupJob(ctx context.Context, p CompleteBackupJob
 
 	// 4. Update backup_runs & jobs + write audit event.
 	if run.Action == "restore_drill" && finalStatus != "cancelled" {
-		drillID, err := newRandomPrefixedID("drl_")
-		if err != nil {
-			return BackupRunRecord{}, err
-		}
+		drillID := newPrefixedHexID("drl_")
 		notes := errSummary
 		if finalStatus == "succeeded" {
 			notes = "PGOne restored the selected backup and queried the recovered instance through a private socket."
@@ -1802,14 +1770,6 @@ type BackupRunPage struct {
 	NextCursor string
 }
 
-func (s *BackupStore) ListRuns(ctx context.Context, serverID string, limit int) ([]BackupRunRecord, error) {
-	page, err := s.ListRunsPage(ctx, serverID, "", limit)
-	if err != nil {
-		return nil, err
-	}
-	return page.Runs, nil
-}
-
 func (s *BackupStore) ListRunsPage(
 	ctx context.Context,
 	serverID, cursor string,
@@ -1961,14 +1921,8 @@ func (s *BackupStore) EnsureAutoSyncInfoForReconciliation(
 		return false, err
 	}
 
-	jobID, err := newRandomPrefixedID("job_")
-	if err != nil {
-		return false, err
-	}
-	runID, err := newRandomPrefixedID("bkr_")
-	if err != nil {
-		return false, err
-	}
+	jobID := newPrefixedHexID("job_")
+	runID := newPrefixedHexID("bkr_")
 	opKey := fmt.Sprintf("autosync_%s_%d", repositoryID, nowMs)
 	if err := insertJobTx(ctx, tx, JobRecord{
 		ID:             jobID,
@@ -2132,11 +2086,7 @@ func (s *BackupStore) RecordRestoreDrill(
 		return RestoreDrillRecord{}, err
 	}
 
-	drillID, err := newRandomPrefixedID("drl_")
-	if err != nil {
-		return RestoreDrillRecord{}, err
-	}
-	drill.ID = drillID
+	drill.ID = newPrefixedHexID("drl_")
 	drill.CreatedAt = now.UTC()
 	if drill.VerifiedAt.IsZero() {
 		drill.VerifiedAt = drill.CreatedAt

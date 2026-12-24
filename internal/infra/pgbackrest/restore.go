@@ -53,7 +53,7 @@ func (a *Agent) restoreDrill(ctx context.Context, configPath string, job claimed
 	args := baseStanzaArgs(configPath, job.Repository.Stanza, job.Repository.RepoNumber)
 	args = append(args, "--pg1-path="+dataDir, "--tablespace-map-all="+tablespaces,
 		"--set="+job.BackupLabel, "--type=immediate", "--target-action=promote", "--archive-mode=off", "restore")
-	out, stderr, _, err := a.runner.execRaw(ctx, secrets, args...)
+	out, stderr, _, err := a.runner.execRaw(ctx, args...)
 	if err != nil {
 		return fmt.Errorf("restore backup: %s", RedactOutput(firstNonEmpty(stderr, out, err.Error()), secrets...))
 	}

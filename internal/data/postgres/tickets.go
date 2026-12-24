@@ -29,8 +29,6 @@ type TicketExecutionPlan struct {
 	StatementTimeoutSec int
 	LockTimeoutSec      int
 	Statements          []string
-	// CommitFailureHook is used strictly in tests to simulate a lost PostgreSQL commit acknowledgement.
-	CommitFailureHook func() error
 }
 
 type TicketExecutionOutcome struct {
@@ -416,9 +414,6 @@ func (e *TicketExecutor) executeSingleTx(
 	commitErr := tx.Commit(commitCtx)
 	commitCancel()
 
-	if commitErr == nil && plan.CommitFailureHook != nil {
-		commitErr = plan.CommitFailureHook()
-	}
 	if commitErr == nil && e.TestCommitHook != nil {
 		commitErr = e.TestCommitHook(dbName)
 	}

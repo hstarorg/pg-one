@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"math/big"
 	"strings"
 
 	"github.com/hstarorg/pg-one/internal/data"
@@ -17,13 +16,6 @@ var (
 	ErrRoleNotFound       = errors.New("postgresql role not found")
 	ErrSuperuserImmutable = errors.New("superuser roles are read-only in PGOne")
 )
-
-type PostgresRolesManager interface {
-	ListRoles(ctx context.Context, ep postgres.Endpoint) ([]postgres.RoleSummary, error)
-	GetRoleSummaryByOID(ctx context.Context, maintEP postgres.Endpoint, roleOID int64) (postgres.RoleSummary, error)
-	GetRoleByOID(ctx context.Context, maintEP postgres.Endpoint, connectableDatabases []string, roleOID int64) (postgres.RoleDetail, error)
-	PlanGrantTemplate(ctx context.Context, targetDBEP postgres.Endpoint, roleName string, input postgres.GrantTemplateInput) ([]string, error)
-}
 
 type CreateRoleRequest struct {
 	Name     string `json:"name"`
@@ -73,31 +65,26 @@ type RevokeRoleGrantRequest struct {
 
 type Roles struct {
 	servers *data.ServerStore
-	audit   *data.AuditStore
 	tickets *Tickets
-	catalog PostgresCatalog
-	pgRoles PostgresRolesManager
+	catalog *postgres.Catalog
+	pgRoles *postgres.RolesManager
 	box     *secretbox.Box
 }
 
 func NewRoles(
 	servers *data.ServerStore,
-	audit *data.AuditStore,
-	catalog PostgresCatalog,
-	pgRoles PostgresRolesManager,
+	tickets *Tickets,
+	catalog *postgres.Catalog,
+	pgRoles *postgres.RolesManager,
 	box *secretbox.Box,
 ) *Roles {
 	return &Roles{
 		servers: servers,
-		audit:   audit,
+		tickets: tickets,
 		catalog: catalog,
 		pgRoles: pgRoles,
 		box:     box,
 	}
-}
-
-func (r *Roles) SetTicketRunner(tickets *Tickets) {
-	r.tickets = tickets
 }
 
 func (r *Roles) List(ctx context.Context, serverID string) ([]postgres.RoleSummary, error) {
@@ -312,11 +299,7 @@ func (r *Roles) ResetPassword(ctx context.Context, actor, serverID string, roleO
 	newPass := req.Password
 	generated := false
 	if newPass == "" {
-		gen, genErr := generateStrongRolePassword(20)
-		if genErr != nil {
-			return ResetRolePasswordResponse{}, genErr
-		}
-		newPass = gen
+		newPass = "pg1_" + rand.Text()
 		generated = true
 	} else if len(newPass) < 8 || len(newPass) > 1024 {
 		return ResetRolePasswordResponse{}, &FieldError{
@@ -701,18 +684,4 @@ func (r *Roles) requireAdminEndpoint(ctx context.Context, serverID string) (data
 		Username: srv.AdminConn.Username,
 		Password: pw,
 	}, nil
-}
-
-func generateStrongRolePassword(length int) (string, error) {
-	const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
-	var b strings.Builder
-	b.WriteString("pg1_")
-	for range length {
-		idx, err := rand.Int(rand.Reader, big.NewInt(int64(len(alphabet))))
-		if err != nil {
-			return "", err
-		}
-		b.WriteByte(alphabet[idx.Int64()])
-	}
-	return b.String(), nil
 }

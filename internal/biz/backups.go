@@ -549,14 +549,6 @@ func (b *Backups) GetSchedules(ctx context.Context, serverID string) ([]BackupSc
 	return out, nil
 }
 
-func (b *Backups) ListRuns(ctx context.Context, serverID string) ([]BackupRunDTO, error) {
-	page, err := b.ListRunsPage(ctx, serverID, "", 30)
-	if err != nil {
-		return nil, err
-	}
-	return page.Runs, nil
-}
-
 func (b *Backups) ListRunsPage(ctx context.Context, serverID, cursor string, limit int) (BackupRunPageDTO, error) {
 	srv, found, err := b.servers.GetAny(ctx, strings.TrimSpace(serverID))
 	if err != nil {
@@ -621,11 +613,9 @@ func (b *Backups) IssueOrRotateAgentToken(ctx context.Context, actor, serverID s
 		return IssueAgentTokenResponse{}, ErrServerNotFound
 	}
 
-	rawBytes := make([]byte, 24)
-	if _, err := rand.Read(rawBytes); err != nil {
-		return IssueAgentTokenResponse{}, fmt.Errorf("generate agent token: %w", err)
-	}
-	plainToken := "pga_" + hex.EncodeToString(rawBytes)
+	var rawBytes [24]byte
+	_, _ = rand.Read(rawBytes[:])
+	plainToken := "pga_" + hex.EncodeToString(rawBytes[:])
 	tokenPrefix := plainToken[:12] + "..."
 	tokenHash := hashAgentToken(plainToken)
 

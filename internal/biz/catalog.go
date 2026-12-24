@@ -27,15 +27,6 @@ type PostgresError struct {
 
 func (e *PostgresError) Error() string { return e.Message }
 
-type PostgresCatalog interface {
-	ListDatabases(ctx context.Context, ep postgres.Endpoint) ([]postgres.DatabaseMeta, error)
-	ListRoleNames(ctx context.Context, ep postgres.Endpoint) ([]string, error)
-	ListSchemas(ctx context.Context, ep postgres.Endpoint) ([]postgres.SchemaMeta, error)
-	ListRelations(ctx context.Context, ep postgres.Endpoint, includeColumns bool) ([]postgres.RelationSummary, error)
-	GetRelationDetail(ctx context.Context, ep postgres.Endpoint, relationOID int64) (postgres.RelationDetail, error)
-	PreviewRelation(ctx context.Context, adminEndpoint, previewEndpoint postgres.Endpoint, relationOID int64, req postgres.PreviewRequest) (postgres.PreviewResult, error)
-}
-
 type Database struct {
 	ID               string `json:"id"`
 	OID              int64  `json:"oid"`
@@ -87,9 +78,8 @@ type Catalog struct {
 	servers *data.ServerStore
 	dbRefs  *data.DatabaseRefStore
 	history *data.QueryHistoryStore
-	audit   *data.AuditStore
 	tickets *Tickets
-	pg      PostgresCatalog
+	pg      *postgres.Catalog
 	box     *secretbox.Box
 }
 
@@ -97,22 +87,18 @@ func NewCatalog(
 	servers *data.ServerStore,
 	dbRefs *data.DatabaseRefStore,
 	history *data.QueryHistoryStore,
-	audit *data.AuditStore,
-	pg PostgresCatalog,
+	tickets *Tickets,
+	pg *postgres.Catalog,
 	box *secretbox.Box,
 ) *Catalog {
 	return &Catalog{
 		servers: servers,
 		dbRefs:  dbRefs,
 		history: history,
-		audit:   audit,
+		tickets: tickets,
 		pg:      pg,
 		box:     box,
 	}
-}
-
-func (c *Catalog) SetTicketRunner(tickets *Tickets) {
-	c.tickets = tickets
 }
 
 func (c *Catalog) ListDatabases(ctx context.Context, serverID string) (DatabaseListResult, error) {

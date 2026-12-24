@@ -2,9 +2,7 @@ package data
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strconv"
@@ -93,11 +91,7 @@ func (s *TicketStore) CreateDraft(ctx context.Context, rec TicketRecord) (Ticket
 	defer tx.Rollback()
 
 	if rec.ID == "" {
-		id, err := newRandomPrefixedID("tkt_")
-		if err != nil {
-			return TicketRecord{}, err
-		}
-		rec.ID = id
+		rec.ID = newPrefixedHexID("tkt_")
 	}
 	nextNum, err := nextTicketNumberTx(ctx, tx)
 	if err != nil {
@@ -232,18 +226,10 @@ func (s *TicketStore) CreateAndSubmit(
 
 	now := time.Now().UTC()
 	if ticket.ID == "" {
-		id, err := newRandomPrefixedID("tkt_")
-		if err != nil {
-			return TicketRecord{}, false, err
-		}
-		ticket.ID = id
+		ticket.ID = newPrefixedHexID("tkt_")
 	}
 	if job.ID == "" {
-		id, err := newRandomPrefixedID("job_")
-		if err != nil {
-			return TicketRecord{}, false, err
-		}
-		job.ID = id
+		job.ID = newPrefixedHexID("job_")
 	}
 	nextNum, err := nextTicketNumberTx(ctx, tx)
 	if err != nil {
@@ -353,11 +339,7 @@ func (s *TicketStore) SubmitDraft(
 
 	now := time.Now().UTC()
 	if job.ID == "" {
-		id, err := newRandomPrefixedID("job_")
-		if err != nil {
-			return TicketRecord{}, false, err
-		}
-		job.ID = id
+		job.ID = newPrefixedHexID("job_")
 	}
 	job.CreatedAt = now
 	if job.AvailableAt.IsZero() {
@@ -732,10 +714,7 @@ func (s *TicketStore) ClaimNextRunnable(
 		return JobRecord{}, false, err
 	}
 
-	leaseID, err := newRandomPrefixedID("lse_")
-	if err != nil {
-		return JobRecord{}, false, err
-	}
+	leaseID := newPrefixedHexID("lse_")
 	expiresMs := now.UTC().Add(leaseTTL).UnixMilli()
 
 	res, err := tx.ExecContext(ctx, `
@@ -991,16 +970,12 @@ func (s *TicketStore) ListTickets(ctx context.Context, serverID string, filter T
 }
 
 func parseTicketCursor(raw string) (createdMs int64, number int64, ok bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	msStr, numStr, found := strings.Cut(strings.TrimSpace(raw), ":")
+	if !found {
 		return 0, 0, false
 	}
-	parts := strings.SplitN(trimmed, ":", 2)
-	if len(parts) != 2 {
-		return 0, 0, false
-	}
-	ms, err1 := strconv.ParseInt(parts[0], 10, 64)
-	num, err2 := strconv.ParseInt(parts[1], 10, 64)
+	ms, err1 := strconv.ParseInt(msStr, 10, 64)
+	num, err2 := strconv.ParseInt(numStr, 10, 64)
 	if err1 != nil || err2 != nil || ms <= 0 || num <= 0 {
 		return 0, 0, false
 	}
@@ -1132,11 +1107,7 @@ func insertJobTx(ctx context.Context, tx *sql.Tx, job JobRecord) error {
 
 func insertAuditTx(ctx context.Context, tx *sql.Tx, evt AuditEventRecord) error {
 	if evt.ID == "" {
-		id, err := newAuditEventID()
-		if err != nil {
-			return err
-		}
-		evt.ID = id
+		evt.ID = newPrefixedHexID("aud_")
 	}
 	if evt.ActorType == "" {
 		evt.ActorType = "admin"
@@ -1255,12 +1226,4 @@ func nullableInt64Ptr(v *int64) any {
 		return nil
 	}
 	return *v
-}
-
-func newRandomPrefixedID(prefix string) (string, error) {
-	var raw [8]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", fmt.Errorf("generate %s id: %w", prefix, err)
-	}
-	return prefix + hex.EncodeToString(raw[:]), nil
 }

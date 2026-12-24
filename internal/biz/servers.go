@@ -38,10 +38,6 @@ func (e *ProbeFailureError) Error() string {
 
 func (e *ProbeFailureError) Unwrap() error { return ErrConnectionFailed }
 
-type PostgresProber interface {
-	Probe(ctx context.Context, input postgres.ProbeInput) postgres.ProbeDiagnostic
-}
-
 type Server struct {
 	ID                     string                    `json:"id"`
 	Name                   string                    `json:"name"`
@@ -114,38 +110,31 @@ type AuditEventPage struct {
 	NextCursor string       `json:"nextCursor,omitempty"`
 }
 
-type ActiveJobCounter interface {
-	CountActiveJobsByServer(ctx context.Context, serverID string) (int, error)
-}
-
-type PoolEvictor interface {
-	EvictServer(serverID string)
-}
-
 type Servers struct {
-	store       *data.ServerStore
-	audit       *data.AuditStore
-	jobCounter  ActiveJobCounter
-	poolEvictor PoolEvictor
-	prober      PostgresProber
-	box         *secretbox.Box
+	store   *data.ServerStore
+	audit   *data.AuditStore
+	tickets *data.TicketStore
+	pools   *postgres.PoolManager
+	prober  *postgres.Prober
+	box     *secretbox.Box
 }
 
-func NewServers(store *data.ServerStore, audit *data.AuditStore, prober PostgresProber, box *secretbox.Box) *Servers {
+func NewServers(
+	store *data.ServerStore,
+	audit *data.AuditStore,
+	tickets *data.TicketStore,
+	pools *postgres.PoolManager,
+	prober *postgres.Prober,
+	box *secretbox.Box,
+) *Servers {
 	return &Servers{
-		store:  store,
-		audit:  audit,
-		prober: prober,
-		box:    box,
+		store:   store,
+		audit:   audit,
+		tickets: tickets,
+		pools:   pools,
+		prober:  prober,
+		box:     box,
 	}
-}
-
-func (s *Servers) SetActiveJobCounter(counter ActiveJobCounter) {
-	s.jobCounter = counter
-}
-
-func (s *Servers) SetPoolEvictor(evictor PoolEvictor) {
-	s.poolEvictor = evictor
 }
 
 func (s *Servers) List(ctx context.Context) ([]Server, error) {
@@ -325,14 +314,8 @@ func (s *Servers) Register(ctx context.Context, actor string, req CreateServerRe
 		return Server{}, &ProbeFailureError{Probe: diag}
 	}
 
-	serverID, err := newEntityID("srv_")
-	if err != nil {
-		return Server{}, err
-	}
-	adminConnID, err := newEntityID("scn_")
-	if err != nil {
-		return Server{}, err
-	}
+	serverID := newPrefixedHexID("srv_")
+	adminConnID := newPrefixedHexID("scn_")
 	adminCipher, err := s.sealCredential(serverID, "admin", probeInput.AdminPassword)
 	if err != nil {
 		return Server{}, err
@@ -340,10 +323,7 @@ func (s *Servers) Register(ctx context.Context, actor string, req CreateServerRe
 
 	var queryConn *data.ServerConnectionRecord
 	if probeInput.QueryConnectionEnabled {
-		qryConnID, err := newEntityID("scn_")
-		if err != nil {
-			return Server{}, err
-		}
+		qryConnID := newPrefixedHexID("scn_")
 		qryCipher, err := s.sealCredential(serverID, "query", probeInput.QueryPassword)
 		if err != nil {
 			return Server{}, err
@@ -572,12 +552,8 @@ func (s *Servers) Update(ctx context.Context, actor, serverID string, req Update
 			return Server{}, err
 		}
 		if rec.QueryConn == nil {
-			qryID, err := newEntityID("scn_")
-			if err != nil {
-				return Server{}, err
-			}
 			rec.QueryConn = &data.ServerConnectionRecord{
-				ID:                   qryID,
+				ID:                   newPrefixedHexID("scn_"),
 				ServerID:             rec.ID,
 				Purpose:              "query",
 				Username:             probeInput.QueryUsername,
@@ -602,8 +578,8 @@ func (s *Servers) Update(ctx context.Context, actor, serverID string, req Update
 	if !updated {
 		return Server{}, ErrServerNotFound
 	}
-	if s.poolEvictor != nil {
-		s.poolEvictor.EvictServer(rec.ID)
+	if s.pools != nil {
+		s.pools.EvictServer(rec.ID)
 	}
 
 	var changes []string
@@ -646,8 +622,8 @@ func (s *Servers) Retire(ctx context.Context, actor, serverID string) error {
 	if !found {
 		return ErrServerNotFound
 	}
-	if s.jobCounter != nil {
-		activeCount, err := s.jobCounter.CountActiveJobsByServer(ctx, rec.ID)
+	if s.tickets != nil {
+		activeCount, err := s.tickets.CountActiveJobsByServer(ctx, rec.ID)
 		if err != nil {
 			return err
 		}
@@ -662,22 +638,14 @@ func (s *Servers) Retire(ctx context.Context, actor, serverID string) error {
 	if !retired {
 		return ErrServerNotFound
 	}
-	if s.poolEvictor != nil {
-		s.poolEvictor.EvictServer(rec.ID)
+	if s.pools != nil {
+		s.pools.EvictServer(rec.ID)
 	}
 	s.recordAudit(ctx, rec, actor, "server.retired", "succeeded", fmt.Sprintf(
 		"Retired PostgreSQL server connection %q (%s:%d/%s)",
 		rec.Name, rec.Host, rec.Port, rec.MaintenanceDatabase,
 	))
 	return nil
-}
-
-func (s *Servers) ListAuditEvents(ctx context.Context, serverID string, limit int) ([]AuditEvent, error) {
-	page, err := s.ListAuditEventsPage(ctx, serverID, data.AuditEventFilter{Limit: limit})
-	if err != nil {
-		return nil, err
-	}
-	return page.Events, nil
 }
 
 func (s *Servers) ListAuditEventsPage(
@@ -922,10 +890,8 @@ func toServerDTO(rec data.ServerRecord) Server {
 	return dto
 }
 
-func newEntityID(prefix string) (string, error) {
-	buf := make([]byte, 8)
-	if _, err := rand.Read(buf); err != nil {
-		return "", fmt.Errorf("generate id: %w", err)
-	}
-	return prefix + hex.EncodeToString(buf), nil
+func newPrefixedHexID(prefix string) string {
+	var buf [8]byte
+	_, _ = rand.Read(buf[:])
+	return prefix + hex.EncodeToString(buf[:])
 }

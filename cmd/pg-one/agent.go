@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"flag"
 	"os"
@@ -15,23 +16,17 @@ import (
 func runAgentCommand(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("pg-one agent", flag.ContinueOnError)
 
-	defaultWorkDir := envOrDefault("PGONE_AGENT_WORK_DIR", filepath.Join(os.TempDir(), "pg-one-agent"))
-	defaultPort := 0
-	if rawPort := strings.TrimSpace(os.Getenv("PGONE_PG_PORT")); rawPort != "" {
-		if p, err := strconv.Atoi(rawPort); err == nil {
-			defaultPort = p
-		}
-	}
+	defaultWorkDir := cmp.Or(strings.TrimSpace(os.Getenv("PGONE_AGENT_WORK_DIR")), filepath.Join(os.TempDir(), "pg-one-agent"))
+	defaultPort, _ := strconv.Atoi(strings.TrimSpace(os.Getenv("PGONE_PG_PORT")))
 
-	serverURL := fs.String("server-url", envOrDefault("PGONE_SERVER_URL", "http://127.0.0.1:5000"), "PGOne Web control-plane base URL")
+	serverURL := fs.String("server-url", cmp.Or(strings.TrimSpace(os.Getenv("PGONE_SERVER_URL")), "http://127.0.0.1:5000"), "PGOne Web control-plane base URL")
 	token := fs.String("token", os.Getenv("PGONE_AGENT_TOKEN"), "Per-server pg-one agent pull token (pga_...)")
 	pgData := fs.String("pg-data", os.Getenv("PGONE_PG_DATA"), "PostgreSQL PGDATA directory path on this host")
 	workDir := fs.String("work-dir", defaultWorkDir, "Agent local state directory for controlled pgbackrest.conf and logs")
 	pgPort := fs.Int("pg-port", defaultPort, "Optional local PostgreSQL port")
 	pgUser := fs.String("pg-user", os.Getenv("PGONE_PG_USER"), "Optional local PostgreSQL role for pgBackRest")
 	pgSocket := fs.String("pg-socket", os.Getenv("PGONE_PG_SOCKET"), "Optional local PostgreSQL Unix socket directory")
-	pgbackrestBin := fs.String("pgbackrest-bin", envOrDefault("PGONE_PGBACKREST_BIN", "pgbackrest"), "Path to pgbackrest executable")
-	controldataBin := fs.String("pg-controldata-bin", envOrDefault("PGONE_PG_CONTROLDATA_BIN", "pg_controldata"), "Path to pg_controldata executable")
+	pgbackrestBin := fs.String("pgbackrest-bin", cmp.Or(strings.TrimSpace(os.Getenv("PGONE_PGBACKREST_BIN")), "pgbackrest"), "Path to pgbackrest executable")
 	pollWait := fs.Int("poll-wait", 20, "Long-poll wait duration in seconds (1..25)")
 	heartbeatSec := fs.Int("heartbeat-sec", 15, "Lease heartbeat interval in seconds")
 	once := fs.Bool("once", false, "Run a single claim/execute cycle and exit")
@@ -50,7 +45,6 @@ func runAgentCommand(ctx context.Context, args []string) error {
 		PGUser:             *pgUser,
 		PGSocket:           *pgSocket,
 		BinaryPath:         *pgbackrestBin,
-		ControldataBinary:  *controldataBin,
 		PollWaitSeconds:    *pollWait,
 		HeartbeatInterval:  time.Duration(*heartbeatSec) * time.Second,
 		AllowRestoreDrills: *restoreDrills,
@@ -64,11 +58,4 @@ func runAgentCommand(ctx context.Context, args []string) error {
 		return err
 	}
 	return agent.Run(ctx)
-}
-
-func envOrDefault(key, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
-	}
-	return fallback
 }

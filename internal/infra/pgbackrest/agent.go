@@ -26,7 +26,6 @@ type AgentConfig struct {
 	PGUser             string
 	PGSocket           string
 	BinaryPath         string
-	ControldataBinary  string
 	PollWaitSeconds    int
 	HeartbeatInterval  time.Duration
 	HTTPClient         *http.Client
@@ -103,9 +102,6 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 	cfg.Token = tok
 
 	runner := NewRunner(cfg.BinaryPath)
-	if strings.TrimSpace(cfg.ControldataBinary) != "" {
-		runner.ControldataBinary = strings.TrimSpace(cfg.ControldataBinary)
-	}
 
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {

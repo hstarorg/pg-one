@@ -2,10 +2,7 @@ package data
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
-	"fmt"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -36,11 +33,7 @@ func NewAuditStore(db *sql.DB) *AuditStore {
 
 func (s *AuditStore) Append(ctx context.Context, evt AuditEventRecord) (AuditEventRecord, error) {
 	if evt.ID == "" {
-		id, err := newAuditEventID()
-		if err != nil {
-			return AuditEventRecord{}, err
-		}
-		evt.ID = id
+		evt.ID = newPrefixedHexID("aud_")
 	}
 	if evt.ActorType == "" {
 		evt.ActorType = "admin"
@@ -89,14 +82,6 @@ type AuditEventPage struct {
 	Events     []AuditEventRecord
 	HasMore    bool
 	NextCursor string
-}
-
-func (s *AuditStore) ListByServer(ctx context.Context, serverID string, limit int) ([]AuditEventRecord, error) {
-	page, err := s.ListByServerPage(ctx, serverID, AuditEventFilter{Limit: limit})
-	if err != nil {
-		return nil, err
-	}
-	return page.Events, nil
 }
 
 func (s *AuditStore) ListByServerPage(
@@ -227,12 +212,4 @@ func (s *AuditStore) ListByJob(ctx context.Context, serverID, jobID string) ([]A
 		out = append(out, rec)
 	}
 	return out, rows.Err()
-}
-
-func newAuditEventID() (string, error) {
-	buf := make([]byte, 8)
-	if _, err := rand.Read(buf); err != nil {
-		return "", fmt.Errorf("generate audit event id: %w", err)
-	}
-	return "aud_" + hex.EncodeToString(buf), nil
 }

@@ -2,17 +2,19 @@ package postgres
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"golang.org/x/crypto/pbkdf2"
 )
 
 var ErrRoleNotFound = errors.New("role not found")
@@ -82,19 +84,16 @@ type RolesManager struct {
 	pools        *PoolManager
 }
 
-func NewRolesManager() *RolesManager {
+func NewRolesManager(pools *PoolManager) *RolesManager {
 	return &RolesManager{
 		DialTimeout:  3 * time.Second,
 		QueryTimeout: 12 * time.Second,
+		pools:        pools,
 	}
 }
 
-func (m *RolesManager) SetPoolManager(pm *PoolManager) {
-	m.pools = pm
-}
-
 func (m *RolesManager) acquireConn(ctx context.Context, ep Endpoint) (*PooledConn, error) {
-	return acquireConn(ctx, m.pools, ep, "pg-one-roles", m.DialTimeout)
+	return m.pools.Acquire(ctx, ep, "pg-one-roles", m.DialTimeout)
 }
 
 func (m *RolesManager) ListRoles(ctx context.Context, ep Endpoint) ([]RoleSummary, error) {
@@ -703,14 +702,7 @@ func (m *RolesManager) PlanGrantTemplate(ctx context.Context, targetDBEP Endpoin
 			}
 		} else {
 			qSch := QuoteIdentifier(input.SchemaName)
-			schemaExists := false
-			for _, existing := range existingSchemas {
-				if existing == input.SchemaName {
-					schemaExists = true
-					break
-				}
-			}
-			if !schemaExists || input.CreateSchemaIfMissing {
+			if !slices.Contains(existingSchemas, input.SchemaName) || input.CreateSchemaIfMissing {
 				stmts = append(stmts, fmt.Sprintf("CREATE SCHEMA IF NOT EXISTS %s AUTHORIZATION %s", qSch, qRole))
 			}
 			stmts = append(stmts,
@@ -866,11 +858,12 @@ func filterAllowedPrivileges(requested []string, allowed ...string) []string {
 // so PostgreSQL never sees or logs the raw password in CREATE/ALTER ROLE SQL text.
 func BuildSCRAMSHA256Verifier(password string) (string, error) {
 	const iterations = 4096
-	salt := make([]byte, 16)
-	if _, err := rand.Read(salt); err != nil {
-		return "", fmt.Errorf("generate scram salt: %w", err)
+	var salt [16]byte
+	_, _ = rand.Read(salt[:])
+	saltedPassword, err := pbkdf2.Key(sha256.New, password, salt[:], iterations, 32)
+	if err != nil {
+		return "", fmt.Errorf("derive scram key: %w", err)
 	}
-	saltedPassword := pbkdf2.Key([]byte(password), salt, iterations, 32, sha256.New)
 
 	clientKey := hmacSHA256(saltedPassword, []byte("Client Key"))
 	storedKey := sha256.Sum256(clientKey)
@@ -879,34 +872,14 @@ func BuildSCRAMSHA256Verifier(password string) (string, error) {
 	return fmt.Sprintf(
 		"SCRAM-SHA-256$%d:%s$%s:%s",
 		iterations,
-		base64.StdEncoding.EncodeToString(salt),
+		base64.StdEncoding.EncodeToString(salt[:]),
 		base64.StdEncoding.EncodeToString(storedKey[:]),
 		base64.StdEncoding.EncodeToString(serverKey),
 	), nil
 }
 
 func hmacSHA256(key, data []byte) []byte {
-	// RFC 2104 HMAC-SHA-256 using stdlib crypto/sha256
-	const blockSize = 64
-	if len(key) > blockSize {
-		sum := sha256.Sum256(key)
-		key = sum[:]
-	}
-	ipad := make([]byte, blockSize)
-	opad := make([]byte, blockSize)
-	copy(ipad, key)
-	copy(opad, key)
-	for i := range blockSize {
-		ipad[i] ^= 0x36
-		opad[i] ^= 0x5c
-	}
-	inner := sha256.New()
-	inner.Write(ipad)
-	inner.Write(data)
-	innerSum := inner.Sum(nil)
-
-	outer := sha256.New()
-	outer.Write(opad)
-	outer.Write(innerSum)
-	return outer.Sum(nil)
+	mac := hmac.New(sha256.New, key)
+	mac.Write(data)
+	return mac.Sum(nil)
 }

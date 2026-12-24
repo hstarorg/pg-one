@@ -2,7 +2,6 @@ package biz
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -30,10 +29,6 @@ var (
 	ErrTargetChanged       = errors.New("ticket target snapshot changed")
 	ErrInvalidJobState     = errors.New("job state does not allow this operation")
 )
-
-type PostgresTicketExecutor interface {
-	Execute(ctx context.Context, ep postgres.Endpoint, plan postgres.TicketExecutionPlan) postgres.TicketExecutionOutcome
-}
 
 type TicketConfig struct {
 	DefaultSchema         string `json:"defaultSchema,omitempty"`
@@ -203,8 +198,8 @@ type Tickets struct {
 	dbRefs   *data.DatabaseRefStore
 	store    *data.TicketStore
 	audit    *data.AuditStore
-	pgCat    PostgresCatalog
-	executor PostgresTicketExecutor
+	pgCat    *postgres.Catalog
+	executor *postgres.TicketExecutor
 	box      *secretbox.Box
 
 	workerOwner string
@@ -221,11 +216,10 @@ func NewTickets(
 	dbRefs *data.DatabaseRefStore,
 	store *data.TicketStore,
 	audit *data.AuditStore,
-	pgCat PostgresCatalog,
-	executor PostgresTicketExecutor,
+	pgCat *postgres.Catalog,
+	executor *postgres.TicketExecutor,
 	box *secretbox.Box,
 ) *Tickets {
-	ownerID, _ := newWorkerOwnerID()
 	return &Tickets{
 		servers:     servers,
 		dbRefs:      dbRefs,
@@ -234,7 +228,7 @@ func NewTickets(
 		pgCat:       pgCat,
 		executor:    executor,
 		box:         box,
-		workerOwner: ownerID,
+		workerOwner: newPrefixedHexID("wrk_"),
 		wakeCh:      make(chan struct{}, 1),
 		runningCtx:  make(map[string]context.CancelFunc),
 		jobWaiters:  make(map[string]chan struct{}),
@@ -453,7 +447,7 @@ func (t *Tickets) Create(
 
 	opKey := strings.TrimSpace(idempotencyKey)
 	if opKey == "" {
-		opKey, _ = newWorkerOwnerID()
+		opKey = newPrefixedHexID("wrk_")
 	}
 	reqHash := hashTicketRequest(srv.ID, dbRef.ID, execRole, kind, title, reason, sqlText, cfg)
 
@@ -1177,7 +1171,7 @@ func (t *Tickets) RunSystemAction(
 		ephemeralCipher = sealed
 	}
 
-	opKey, _ := newWorkerOwnerID()
+	opKey := newPrefixedHexID("wrk_")
 	sqlText := strings.TrimSpace(req.RedactedSQLText)
 	if sqlText == "" {
 		sqlText = strings.Join(req.Statements, ";\n") + ";"
@@ -1739,12 +1733,4 @@ func toTicketDTO(rec data.TicketRecord, timeline []AuditEvent) TicketDTO {
 		dto.ReconciliationNote = jDto.ReconciliationNote
 	}
 	return dto
-}
-
-func newWorkerOwnerID() (string, error) {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "wrk_default", err
-	}
-	return "wrk_" + hex.EncodeToString(b[:]), nil
 }

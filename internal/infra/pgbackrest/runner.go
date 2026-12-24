@@ -2,6 +2,7 @@ package pgbackrest
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -21,10 +22,7 @@ const (
 	BackupTypeIncr = "incr"
 )
 
-var (
-	sysIDPattern   = regexp.MustCompile(`(?i)Database system identifier:\s*([0-9]+)`)
-	versionPattern = regexp.MustCompile(`(?i)pgBackRest\s+([0-9]+\.[0-9]+(?:\.[0-9a-zA-Z.-]+)?)`)
-)
+var versionPattern = regexp.MustCompile(`(?i)pgBackRest\s+([0-9]+\.[0-9]+(?:\.[0-9a-zA-Z.-]+)?)`)
 
 type ObservedBackupSet struct {
 	Label         string `json:"label"`
@@ -65,23 +63,17 @@ func (e *CommandFailure) Error() string {
 }
 
 type Runner struct {
-	BinaryPath        string
-	ControldataBinary string
+	BinaryPath string
 }
 
 func NewRunner(binaryPath string) *Runner {
-	bin := strings.TrimSpace(binaryPath)
-	if bin == "" {
-		bin = "pgbackrest"
-	}
 	return &Runner{
-		BinaryPath:        bin,
-		ControldataBinary: "pg_controldata",
+		BinaryPath: cmp.Or(strings.TrimSpace(binaryPath), "pgbackrest"),
 	}
 }
 
 func (r *Runner) Version(ctx context.Context) (string, error) {
-	stdout, stderr, exitCode, err := r.execRaw(ctx, nil, "version")
+	stdout, stderr, exitCode, err := r.execRaw(ctx, "version")
 	if err != nil {
 		msg := RedactOutput(firstNonEmpty(stderr, stdout, err.Error()))
 		return "", &CommandFailure{Stage: "version", ExitCode: exitCode, Summary: msg}
@@ -95,7 +87,7 @@ func (r *Runner) Version(ctx context.Context) (string, error) {
 
 func (r *Runner) StanzaCreate(ctx context.Context, configPath, stanza string, secrets ...string) error {
 	args := append(baseStanzaArgs(configPath, stanza, 0), "stanza-create")
-	stdout, stderr, exitCode, err := r.execRaw(ctx, secrets, args...)
+	stdout, stderr, exitCode, err := r.execRaw(ctx, args...)
 	if err != nil {
 		return &CommandFailure{
 			Stage:    "stanza_create",
@@ -108,7 +100,7 @@ func (r *Runner) StanzaCreate(ctx context.Context, configPath, stanza string, se
 
 func (r *Runner) Check(ctx context.Context, configPath, stanza string, secrets ...string) error {
 	args := append(baseStanzaArgs(configPath, stanza, 0), "check")
-	stdout, stderr, exitCode, err := r.execRaw(ctx, secrets, args...)
+	stdout, stderr, exitCode, err := r.execRaw(ctx, args...)
 	if err != nil {
 		return &CommandFailure{
 			Stage:    "archive_check",
@@ -126,7 +118,7 @@ func (r *Runner) Backup(ctx context.Context, configPath, stanza string, repoNumb
 	}
 	args := baseStanzaArgs(configPath, stanza, repoNumber)
 	args = append(args, "--type="+bt, "backup")
-	stdout, stderr, exitCode, err := r.execRaw(ctx, secrets, args...)
+	stdout, stderr, exitCode, err := r.execRaw(ctx, args...)
 	if err != nil {
 		return &CommandFailure{
 			Stage:    "backup",
@@ -140,7 +132,7 @@ func (r *Runner) Backup(ctx context.Context, configPath, stanza string, repoNumb
 func (r *Runner) Info(ctx context.Context, configPath, stanza string, repoNumber int, secrets ...string) (*StanzaSnapshot, error) {
 	args := baseStanzaArgs(configPath, stanza, repoNumber)
 	args = append(args, "--output=json", "info")
-	stdout, stderr, exitCode, err := r.execRaw(ctx, secrets, args...)
+	stdout, stderr, exitCode, err := r.execRaw(ctx, args...)
 	if err != nil {
 		return nil, &CommandFailure{
 			Stage:    "info",
@@ -159,45 +151,24 @@ func (r *Runner) Info(ctx context.Context, configPath, stanza string, repoNumber
 	return snap, nil
 }
 
-func (r *Runner) ReadSystemIdentifier(ctx context.Context, pgDataPath string) (string, error) {
+func (r *Runner) ReadSystemIdentifier(_ context.Context, pgDataPath string) (string, error) {
 	cleanPath, err := cleanSafeAbsPath(pgDataPath, "pgDataPath")
 	if err != nil {
 		return "", err
 	}
 
-	// Fast path: read the first 8 bytes of global/pg_control directly in pure Go
-	// (PostgreSQL ControlFileData always begins with uint64 system_identifier in host endianness).
+	// PostgreSQL ControlFileData always begins with uint64 system_identifier in host endianness.
 	controlFile := filepath.Join(cleanPath, "global", "pg_control")
 	if raw, readErr := os.ReadFile(controlFile); readErr == nil && len(raw) >= 8 {
-		sysID := binary.LittleEndian.Uint64(raw[:8])
-		if sysID > 0 {
+		if sysID := binary.LittleEndian.Uint64(raw[:8]); sysID > 0 {
 			return strconv.FormatUint(sysID, 10), nil
 		}
 	}
-
-	// Fallback: invoke pg_controldata -D <pgDataPath> if available.
-	ctrlBin := strings.TrimSpace(r.ControldataBinary)
-	if ctrlBin == "" {
-		ctrlBin = "pg_controldata"
-	}
-	cmd := exec.CommandContext(ctx, ctrlBin, "-D", cleanPath)
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	if runErr := cmd.Run(); runErr == nil {
-		if m := sysIDPattern.FindStringSubmatch(out.String()); len(m) == 2 {
-			return m[1], nil
-		}
-	}
-
 	return "", fmt.Errorf("unable to determine PostgreSQL system_identifier from %s (missing global/pg_control)", cleanPath)
 }
 
-func (r *Runner) execRaw(ctx context.Context, secrets []string, args ...string) (string, string, int, error) {
-	bin := strings.TrimSpace(r.BinaryPath)
-	if bin == "" {
-		bin = "pgbackrest"
-	}
+func (r *Runner) execRaw(ctx context.Context, args ...string) (string, string, int, error) {
+	bin := cmp.Or(strings.TrimSpace(r.BinaryPath), "pgbackrest")
 	cmd := exec.CommandContext(ctx, bin, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -212,7 +183,6 @@ func (r *Runner) execRaw(ctx context.Context, secrets []string, args ...string) 
 			exitCode = -1
 		}
 	}
-	_ = secrets
 	return stdout.String(), stderr.String(), exitCode, err
 }
 

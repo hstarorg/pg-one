@@ -2,7 +2,6 @@ package integration_test
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -90,13 +89,13 @@ func testPhysicalBackup(t *testing.T, image, binary, network, cert string, repo 
 	ts := &TestServer{T: t, Origin: origin, Server: &httptest.Server{URL: origin}, Client: client}
 	cookie := bootstrapSignedInAdmin(t, ts)
 	var server biz.Server
-	physicalAPI(t, ts, cookie, "POST", "/api/v1/servers", biz.CreateServerRequest{
+	ts.MustJSON("POST", "/api/v1/servers", biz.CreateServerRequest{
 		Name: "Physical backup fixture", Host: "127.0.0.1", Port: 5432, MaintenanceDatabase: "postgres",
 		TLSMode: "disable", AdminUsername: "postgres", AdminPassword: physicalPGPassword,
-	}, http.StatusCreated, &server)
+	}, cookie, http.StatusCreated, &server)
 	base := "/api/v1/servers/" + server.ID + "/backup"
 	var token biz.IssueAgentTokenResponse
-	physicalAPI(t, ts, cookie, "POST", base+"/agent-token", nil, http.StatusOK, &token)
+	ts.MustJSON("POST", base+"/agent-token", nil, cookie, http.StatusOK, &token)
 	physicalDocker(t, "exec", "-d", "-u", "postgres",
 		"-e", "PGONE_AGENT_TOKEN="+token.Token, "-e", "AWS_ACCESS_KEY_ID="+physicalS3User,
 		"-e", "AWS_SECRET_ACCESS_KEY="+physicalS3Password, container,
@@ -105,15 +104,15 @@ func testPhysicalBackup(t *testing.T, image, binary, network, cert string, repo 
 
 	overview := func() biz.BackupOverviewDTO {
 		var result biz.BackupOverviewDTO
-		physicalAPI(t, ts, cookie, "GET", base+"/overview", nil, http.StatusOK, &result)
+		ts.MustJSON("GET", base+"/overview", nil, cookie, http.StatusOK, &result)
 		return result
 	}
 	waitPhysical(t, 10*time.Second, func() bool { return overview().Agent.Online })
-	physicalAPI(t, ts, cookie, "PUT", base+"/repository", repo, http.StatusOK, nil)
+	ts.MustJSON("PUT", base+"/repository", repo, cookie, http.StatusOK, nil)
 
 	run := func(path string, input any) biz.BackupRunDTO {
 		var queued, result biz.BackupRunDTO
-		physicalAPI(t, ts, cookie, "POST", path, input, http.StatusAccepted, &queued)
+		ts.MustJSON("POST", path, input, cookie, http.StatusAccepted, &queued)
 		waitPhysical(t, 55*time.Second, func() bool {
 			for _, item := range overview().Runs {
 				if item.ID == queued.ID && item.Status != "queued" && item.Status != "running" {
@@ -137,11 +136,11 @@ func testPhysicalBackup(t *testing.T, image, binary, network, cert string, repo 
 
 	// Allow a few seconds for saving the next UTC minute, even near a minute boundary.
 	at := time.Now().UTC().Add(7 * time.Second).Truncate(time.Minute).Add(time.Minute)
-	physicalAPI(t, ts, cookie, "PUT", base+"/schedules", biz.SaveSchedulesRequest{
+	ts.MustJSON("PUT", base+"/schedules", biz.SaveSchedulesRequest{
 		Timezone: "UTC", Schedules: []biz.BackupScheduleItemInput{{
 			BackupType: "diff", WeekDays: []int{int(at.Weekday())}, LocalTime: at.Format("15:04"), Enabled: true,
 		}},
-	}, http.StatusOK, nil)
+	}, cookie, http.StatusOK, nil)
 	var diff biz.BackupRunDTO
 	waitPhysical(t, time.Until(at)+55*time.Second, func() bool {
 		for _, item := range overview().Runs {
@@ -174,9 +173,9 @@ func testPhysicalBackup(t *testing.T, image, binary, network, cert string, repo 
 	if rows := psql("55432", "SELECT string_agg(id::text, ',' ORDER BY id) FROM backup_drill"); rows != "1,2" {
 		t.Fatalf("restored rows = %q, want 1,2", rows)
 	}
-	physicalAPI(t, ts, cookie, "POST", base+"/sets/"+diff.BackupSetID+"/drills", biz.RecordRestoreDrillRequest{
+	ts.MustJSON("POST", base+"/sets/"+diff.BackupSetID+"/drills", biz.RecordRestoreDrillRequest{
 		Outcome: "succeeded", Notes: "Restored and verified rows 1 and 2 on isolated port 55432.",
-	}, http.StatusCreated, nil)
+	}, cookie, http.StatusCreated, nil)
 
 	drill := run(base+"/runs", biz.TriggerBackupRunRequest{Action: "restore_drill", BackupSetID: diff.BackupSetID})
 	if drill.BackupSetID != diff.BackupSetID {
@@ -261,19 +260,6 @@ func physicalDocker(t *testing.T, args ...string) string {
 
 func removePhysicalContainer(t *testing.T, id string) {
 	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-fv", id).Run() })
-}
-
-func physicalAPI(t *testing.T, ts *TestServer, cookie *http.Cookie, method, path string, input any, status int, output any) {
-	t.Helper()
-	resp, body := ts.RequestJSON(method, path, input, cookie)
-	if resp.StatusCode != status {
-		t.Fatalf("%s %s: got %d, want %d: %s", method, path, resp.StatusCode, status, body)
-	}
-	if output != nil {
-		if err := json.Unmarshal(body, output); err != nil {
-			t.Fatalf("%s %s: %v", method, path, err)
-		}
-	}
 }
 
 func waitPhysical(t *testing.T, timeout time.Duration, done func() bool) {

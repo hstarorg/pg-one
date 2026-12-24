@@ -2,6 +2,7 @@ package integration_test
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -348,6 +349,56 @@ func (s *TestServer) RequestJSON(method, path string, payload any, cookie *http.
 	return requestJSONWithHeaders(s.T, s, method, path, payload, cookie, nil)
 }
 
+func (s *TestServer) MustJSON(method, path string, payload any, cookie *http.Cookie, wantStatus int, out any) {
+	s.T.Helper()
+	resp, body := s.RequestJSON(method, path, payload, cookie)
+	if resp.StatusCode != wantStatus {
+		s.T.Fatalf("%s %s: got %d, want %d: %s", method, path, resp.StatusCode, wantStatus, body)
+	}
+	if out != nil {
+		if err := json.Unmarshal(body, out); err != nil {
+			s.T.Fatalf("decode %s %s: %v (%s)", method, path, err, body)
+		}
+	}
+}
+
+func registerTestServer(t *testing.T, ts *TestServer, pg pgTestTarget, cookie *http.Cookie, name string, withQueryPool bool) biz.Server {
+	t.Helper()
+	req := biz.CreateServerRequest{
+		Name:                   name,
+		Host:                   pg.Host,
+		Port:                   pg.Port,
+		MaintenanceDatabase:    pg.Database,
+		TLSMode:                "disable",
+		AdminUsername:          pg.AdminUser,
+		AdminPassword:          pg.AdminPassword,
+		QueryConnectionEnabled: withQueryPool,
+	}
+	if withQueryPool {
+		req.QueryUsername = pg.QueryUser
+		req.QueryPassword = pg.QueryPassword
+	}
+	var srv biz.Server
+	ts.MustJSON(http.MethodPost, "/api/v1/servers", req, cookie, http.StatusCreated, &srv)
+	return srv
+}
+
+func lookupDatabaseID(t *testing.T, ts *TestServer, cookie *http.Cookie, serverID, dbName string) string {
+	t.Helper()
+	var dbList biz.DatabaseListResult
+	ts.MustJSON(http.MethodGet, "/api/v1/servers/"+serverID+"/databases", nil, cookie, http.StatusOK, &dbList)
+	for _, d := range dbList.Databases {
+		if d.Name == dbName {
+			return d.ID
+		}
+	}
+	if len(dbList.Databases) > 0 && dbName == "" {
+		return dbList.Databases[0].ID
+	}
+	t.Fatalf("database %q not found in %+v", dbName, dbList.Databases)
+	return ""
+}
+
 // ============================================================================
 // Shared HTTP, Auth & Direct PostgreSQL Teardown Helpers
 // ============================================================================
@@ -476,8 +527,5 @@ func dropRoleDirect(t *testing.T, pg pgTestTarget, roleName string) {
 }
 
 func envOrDefault(key, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
-	}
-	return fallback
+	return cmp.Or(strings.TrimSpace(os.Getenv(key)), fallback)
 }

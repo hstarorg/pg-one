@@ -19,27 +19,11 @@ func TestRolesMembershipsSCRAMPasswordsAndGrantTemplatesIntegration(t *testing.T
 	ts := NewTestServer(t, "", nil)
 	cookie := bootstrapSignedInAdmin(t, ts)
 
-	resp, body := ts.RequestJSON(http.MethodPost, "/api/v1/servers", map[string]any{
-		"name":                   "Roles Test PG",
-		"host":                   pg.Host,
-		"port":                   pg.Port,
-		"maintenanceDatabase":    pg.Database,
-		"tlsMode":                "prefer",
-		"adminUsername":          pg.AdminUser,
-		"adminPassword":          pg.AdminPassword,
-		"queryConnectionEnabled": false,
-	}, cookie)
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("register server = %d: %s", resp.StatusCode, string(body))
-	}
-	var srv biz.Server
-	if err := json.Unmarshal(body, &srv); err != nil {
-		t.Fatal(err)
-	}
+	srv := registerTestServer(t, ts, pg, cookie, "Roles Test PG", false)
 
 	// Create a dedicated test database + table + sequence so grant templates & revocations exercise TABLE, SEQUENCE, SCHEMA, DATABASE, DEFAULT PRIVILEGES
 	dbName := fmt.Sprintf("roles_db_%d", time.Now().UnixNano()%100000)
-	resp, body = ts.RequestJSON(http.MethodPost, "/api/v1/servers/"+srv.ID+"/databases", map[string]any{
+	resp, body := ts.RequestJSON(http.MethodPost, "/api/v1/servers/"+srv.ID+"/databases", map[string]any{
 		"name":  dbName,
 		"owner": pg.AdminUser,
 	}, cookie)

@@ -341,48 +341,12 @@ func TestPerRouteBodyLimitsAndLargeAgentReportIntegration(t *testing.T) {
 	ts := NewTestServer(t, "", nil)
 	cookie := bootstrapSignedInAdmin(t, ts)
 
-	resp, body := ts.RequestJSON(http.MethodPost, "/api/v1/servers", biz.CreateServerRequest{
-		Name:                "Body Limit Primary",
-		Host:                pg.Host,
-		Port:                pg.Port,
-		MaintenanceDatabase: pg.Database,
-		TLSMode:             "disable",
-		AdminUsername:       pg.AdminUser,
-		AdminPassword:       pg.AdminPassword,
-	}, cookie)
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create server = %d: %s", resp.StatusCode, string(body))
-	}
-	var srv biz.Server
-	if err := json.Unmarshal(body, &srv); err != nil {
-		t.Fatal(err)
-	}
-
-	// Discover database ref ID for postgres maintenance DB.
-	resp, body = ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/databases", srv.ID), nil, cookie)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("list databases = %d: %s", resp.StatusCode, string(body))
-	}
-	var dbList struct {
-		Databases []biz.Database `json:"databases"`
-	}
-	if err := json.Unmarshal(body, &dbList); err != nil || len(dbList.Databases) == 0 {
-		t.Fatalf("decode databases: %v (%s)", err, string(body))
-	}
-	var dbID string
-	for _, d := range dbList.Databases {
-		if d.Name == pg.Database {
-			dbID = d.ID
-			break
-		}
-	}
-	if dbID == "" {
-		dbID = dbList.Databases[0].ID
-	}
+	srv := registerTestServer(t, ts, pg, cookie, "Body Limit Primary", false)
+	dbID := lookupDatabaseID(t, ts, cookie, srv.ID, pg.Database)
 
 	// 1. SQL query > 16 KiB (e.g. 24 KiB comment + SELECT 1) succeeds (previously failed with 413).
 	largeReadSQL := "/* " + strings.Repeat("select_comment_", 1700) + " */\nSELECT 1 AS ok;"
-	resp, body = ts.RequestJSON(
+	resp, body := ts.RequestJSON(
 		http.MethodPost,
 		fmt.Sprintf("/api/v1/servers/%s/databases/%s/queries", srv.ID, dbID),
 		biz.RunQueryRequest{SQL: largeReadSQL},
@@ -559,43 +523,12 @@ func TestGracefulLongPollShutdownAndQueuedActionCancelOnDisconnectIntegration(t 
 	ts := NewTestServer(t, "", nil)
 	cookie := bootstrapSignedInAdmin(t, ts)
 
-	resp, body := ts.RequestJSON(http.MethodPost, "/api/v1/servers", biz.CreateServerRequest{
-		Name:                "Shutdown & Queue Guard Primary",
-		Host:                pg.Host,
-		Port:                pg.Port,
-		MaintenanceDatabase: pg.Database,
-		TLSMode:             "disable",
-		AdminUsername:       pg.AdminUser,
-		AdminPassword:       pg.AdminPassword,
-	}, cookie)
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create server = %d: %s", resp.StatusCode, string(body))
-	}
-	var srv biz.Server
-	if err := json.Unmarshal(body, &srv); err != nil {
-		t.Fatal(err)
-	}
-
-	// Find maintenance database ref ID.
-	resp, body = ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/databases", srv.ID), nil, cookie)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("list databases = %d: %s", resp.StatusCode, string(body))
-	}
-	var dbList struct {
-		Databases []biz.Database `json:"databases"`
-	}
-	_ = json.Unmarshal(body, &dbList)
-	dbID := dbList.Databases[0].ID
-	for _, d := range dbList.Databases {
-		if d.Name == pg.Database {
-			dbID = d.ID
-			break
-		}
-	}
+	srv := registerTestServer(t, ts, pg, cookie, "Shutdown & Queue Guard Primary", false)
+	dbID := lookupDatabaseID(t, ts, cookie, srv.ID, pg.Database)
 
 	// Part 1: Prevent ghost execution when caller disconnects while a UI action is queued behind an active job.
 	// Submit a blocking job that holds the server's serial queue for ~800ms.
-	resp, body = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/tickets", srv.ID), biz.CreateTicketRequest{
+	resp, body := ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/tickets", srv.ID), biz.CreateTicketRequest{
 		DatabaseID: dbID,
 		Kind:       "DML",
 		Title:      "Hold server queue briefly",
@@ -770,27 +703,8 @@ func TestSQLiteIndexesRetentionWorkerAndAgentLogPruningIntegration(t *testing.T)
 	}
 
 	// 3. Register a server, run a query (creating recent query_history), insert a 45-day-old query_history row, then retire the server!
-	resp, body := ts.RequestJSON(http.MethodPost, "/api/v1/servers", biz.CreateServerRequest{
-		Name:                "Retention Retired Server",
-		Host:                pg.Host,
-		Port:                pg.Port,
-		MaintenanceDatabase: pg.Database,
-		TLSMode:             "disable",
-		AdminUsername:       pg.AdminUser,
-		AdminPassword:       pg.AdminPassword,
-	}, cookie)
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create server = %d: %s", resp.StatusCode, string(body))
-	}
-	var srv biz.Server
-	_ = json.Unmarshal(body, &srv)
-
-	resp, body = ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/databases", srv.ID), nil, cookie)
-	var dbList struct {
-		Databases []biz.Database `json:"databases"`
-	}
-	_ = json.Unmarshal(body, &dbList)
-	dbID := dbList.Databases[0].ID
+	srv := registerTestServer(t, ts, pg, cookie, "Retention Retired Server", false)
+	dbID := lookupDatabaseID(t, ts, cookie, srv.ID, "")
 
 	qResp, qBody := ts.RequestJSON(
 		http.MethodPost,
@@ -989,36 +903,8 @@ func TestCursorPaginationAuditFiltersAndRoleRevokeValidationIntegration(t *testi
 	ts := NewTestServer(t, "", nil)
 	cookie := bootstrapSignedInAdmin(t, ts)
 
-	resp, body := ts.RequestJSON(http.MethodPost, "/api/v1/servers", map[string]any{
-		"name":                   "Pagination & Revoke Guard PG",
-		"host":                   pg.Host,
-		"port":                   pg.Port,
-		"maintenanceDatabase":    pg.Database,
-		"tlsMode":                "prefer",
-		"adminUsername":          pg.AdminUser,
-		"adminPassword":          pg.AdminPassword,
-		"queryConnectionEnabled": false,
-	}, cookie)
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("register server = %d: %s", resp.StatusCode, string(body))
-	}
-	var srv biz.Server
-	if err := json.Unmarshal(body, &srv); err != nil {
-		t.Fatal(err)
-	}
-
-	// List databases to grab maintenance DB ID
-	resp, body = ts.RequestJSON(http.MethodGet, "/api/v1/servers/"+srv.ID+"/databases", nil, cookie)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("list databases = %d: %s", resp.StatusCode, string(body))
-	}
-	var dbList struct {
-		Databases []biz.Database `json:"databases"`
-	}
-	if err := json.Unmarshal(body, &dbList); err != nil || len(dbList.Databases) == 0 {
-		t.Fatalf("unmarshal databases: %v (%s)", err, string(body))
-	}
-	dbID := dbList.Databases[0].ID
+	srv := registerTestServer(t, ts, pg, cookie, "Pagination & Revoke Guard PG", false)
+	dbID := lookupDatabaseID(t, ts, cookie, srv.ID, "")
 
 	// 1. Query history cursor pagination (4 queries -> 2 pages of limit=2)
 	for i := 1; i <= 4; i++ {
@@ -1031,7 +917,7 @@ func TestCursorPaginationAuditFiltersAndRoleRevokeValidationIntegration(t *testi
 		}
 	}
 
-	resp, body = ts.RequestJSON(http.MethodGet, "/api/v1/servers/"+srv.ID+"/query-history?limit=2", nil, cookie)
+	resp, body := ts.RequestJSON(http.MethodGet, "/api/v1/servers/"+srv.ID+"/query-history?limit=2", nil, cookie)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("query-history page 1 = %d: %s", resp.StatusCode, string(body))
 	}

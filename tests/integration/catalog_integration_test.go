@@ -20,48 +20,24 @@ func TestCatalogDatabasesSchemasRelationsAndPreviewIntegration(t *testing.T) {
 	cookie := bootstrapSignedInAdmin(t, ts)
 
 	// Register live PostgreSQL server with isolated query role
-	resp, body := ts.RequestJSON(http.MethodPost, "/api/v1/servers", map[string]any{
-		"name":                   "Catalog Test PG",
-		"host":                   pg.Host,
-		"port":                   pg.Port,
-		"maintenanceDatabase":    pg.Database,
-		"tlsMode":                "prefer",
-		"adminUsername":          pg.AdminUser,
-		"adminPassword":          pg.AdminPassword,
-		"queryConnectionEnabled": true,
-		"queryUsername":          pg.QueryUser,
-		"queryPassword":          pg.QueryPassword,
-	}, cookie)
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("register server = %d: %s", resp.StatusCode, string(body))
-	}
-	var srv biz.Server
-	if err := json.Unmarshal(body, &srv); err != nil {
-		t.Fatal(err)
-	}
+	srv := registerTestServer(t, ts, pg, cookie, "Catalog Test PG", true)
 
 	// 1. Unknown server returns 404 server_not_found
-	resp, _ = ts.RequestJSON(http.MethodGet, "/api/v1/servers/srv_missing/databases", nil, cookie)
+	resp, _ := ts.RequestJSON(http.MethodGet, "/api/v1/servers/srv_missing/databases", nil, cookie)
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("missing server GET /databases = %d, want 404", resp.StatusCode)
 	}
 
 	// 2. List initial databases (includes postgres + template1/template0) and persists stable dbr_* refs
-	resp, body = ts.RequestJSON(http.MethodGet, "/api/v1/servers/"+srv.ID+"/databases", nil, cookie)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /databases = %d: %s", resp.StatusCode, string(body))
-	}
 	var dbList biz.DatabaseListResult
-	if err := json.Unmarshal(body, &dbList); err != nil {
-		t.Fatal(err)
-	}
+	ts.MustJSON(http.MethodGet, "/api/v1/servers/"+srv.ID+"/databases", nil, cookie, http.StatusOK, &dbList)
 	if len(dbList.Databases) == 0 || len(dbList.RoleNames) == 0 {
 		t.Fatalf("expected non-empty databases and roleNames, got %+v", dbList)
 	}
 
 	// 3. Create a new database via non-transactional admin endpoint
 	newDBName := fmt.Sprintf("commerce_it_%d", time.Now().UnixNano()%100000)
-	resp, body = ts.RequestJSON(http.MethodPost, "/api/v1/servers/"+srv.ID+"/databases", map[string]any{
+	resp, body := ts.RequestJSON(http.MethodPost, "/api/v1/servers/"+srv.ID+"/databases", map[string]any{
 		"name":  newDBName,
 		"owner": pg.AdminUser,
 	}, cookie)

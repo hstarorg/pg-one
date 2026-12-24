@@ -685,22 +685,7 @@ func TestServerPoolReuseAndEvictionOnRotationAndRetireIntegration(t *testing.T) 
 	ts := NewTestServer(t, "", nil)
 	cookie := bootstrapSignedInAdmin(t, ts)
 
-	resp, body := ts.RequestJSON(http.MethodPost, "/api/v1/servers", biz.CreateServerRequest{
-		Name:                "Pooled Primary",
-		Host:                pg.Host,
-		Port:                pg.Port,
-		MaintenanceDatabase: pg.Database,
-		TLSMode:             "disable",
-		AdminUsername:       pg.AdminUser,
-		AdminPassword:       pg.AdminPassword,
-	}, cookie)
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create server = %d: %s", resp.StatusCode, string(body))
-	}
-	var srv biz.Server
-	if err := json.Unmarshal(body, &srv); err != nil {
-		t.Fatal(err)
-	}
+	srv := registerTestServer(t, ts, pg, cookie, "Pooled Primary", false)
 
 	if got := ts.Pools.ActivePoolCount(srv.ID); got != 0 {
 		t.Fatalf("initial cached pool count = %d, want 0 (prober dials directly)", got)

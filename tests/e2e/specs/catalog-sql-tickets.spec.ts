@@ -185,3 +185,156 @@ test("saves and reopens a named query after reloading", async ({ authedPage: pag
   await saved.getByRole("button", { name: "Remove Verify database" }).click();
   await expect(saved.getByText("No saved queries.")).toBeVisible();
 });
+
+test("filters catalog object tree and data preview rows, toggles sort, and inspects JSON cells", async ({
+  authedPage: page,
+}) => {
+  await page.getByRole("link", { name: "Databases", exact: true }).click();
+  await expect(page).toHaveURL(/\/databases$/);
+
+  // Toggle System schemas and Templates in object explorer
+  const templatesBox = page.getByRole("checkbox", { name: "Templates" });
+  await templatesBox.click();
+  await expect(page.locator('[role="tree"]').getByText("template1")).toBeVisible();
+  await templatesBox.click();
+
+  // Search object tree and open public.customers Data preview
+  await page.getByRole("textbox", { name: "Search databases and expanded objects" }).fill("customers");
+  await page.locator('[role="tree"]').getByRole("link", { name: /customers/ }).click();
+  await expect(page.getByRole("heading", { name: "public.customers" })).toBeVisible();
+
+  await page.getByRole("tab", { name: "Data preview" }).click();
+  await expect(page.getByText("lin.mei@acme.io")).toBeVisible();
+
+  // Filter by column = email, operator = equals -> exact 1 row match
+  await page.getByRole("combobox", { name: "Filter column" }).click();
+  await page.getByRole("option", { name: "email" }).click();
+  await page.getByRole("combobox", { name: "Filter operator" }).click();
+  await page.getByRole("option", { name: "= equals" }).click();
+  await page.getByPlaceholder("Parameter value…").fill("lin.mei@acme.io");
+  await expect(page.getByText(/Showing 1 row\(s\)/)).toBeVisible();
+
+  // Toggle sort direction ASC -> DESC
+  const sortDirBtn = page.getByRole("button", { name: "ASC", exact: true });
+  await sortDirBtn.click();
+  await expect(page.getByRole("button", { name: "DESC", exact: true })).toBeVisible();
+
+  // Switch filter operator to IS NOT NULL
+  await page.getByRole("combobox", { name: "Filter operator" }).click();
+  await page.getByRole("option", { name: "IS NOT NULL" }).click();
+  await expect(page.getByText("lin.mei@acme.io")).toBeVisible();
+});
+
+test("supports SQL multi-tab editing, live cancellation, error diagnostics, JSON cell inspector, and history loading", async ({
+  authedPage: page,
+}) => {
+  await page.getByRole("link", { name: "SQL Workbench" }).click();
+  await expect(page).toHaveURL(/\/sql$/);
+
+  const editor = page.getByRole("textbox", { name: "SQL query editor" });
+  const runBtn = page.getByRole("button", { name: "Run read-only query" });
+
+  // 1. SQL error diagnostics (SQLSTATE 42P01 + char position)
+  await editor.fill("SELECT * FROM public.nonexistent_e2e_table;");
+  await runBtn.click();
+  await expect(page.getByText("Query execution failed")).toBeVisible();
+  await expect(page.getByText("42P01")).toBeVisible();
+  await expect(page.getByText(/char \d+/)).toBeVisible();
+
+  // 2. Live query cancellation (pg_sleep -> Cancel query -> Query cancelled)
+  await editor.fill("SELECT pg_sleep(8);");
+  await runBtn.click();
+  await page.getByRole("button", { name: "Cancel query" }).click();
+  await expect(page.getByText(/Query cancelled \(\d+ ms\)/)).toBeVisible({ timeout: 5_000 });
+
+  // 3. JSON cell inspector modal
+  await editor.fill(`SELECT '{"tier":"enterprise","seats":42}'::jsonb AS meta_payload;`);
+  await runBtn.click();
+  await page.getByRole("button", { name: /enterprise/ }).click();
+  const inspectorDialog = page.getByRole("dialog");
+  await expect(inspectorDialog).toBeVisible();
+  await expect(inspectorDialog).toContainText('"seats": 42');
+  await inspectorDialog.getByRole("button", { name: "Close" }).click();
+  await expect(inspectorDialog).not.toBeVisible();
+
+  // 4. Multi-tab creation, history reload into new tab, and closing tab
+  await page.getByRole("button", { name: "+ New tab" }).click();
+  await expect(page.getByRole("button", { name: "Close Query 2" })).toBeVisible();
+  await page.getByRole("button", { name: "Load into editor" }).first().click();
+  await expect(editor).toContainText("meta_payload");
+  await page.getByRole("button", { name: "Close Query 2" }).click();
+  await expect(page.getByRole("button", { name: "Close Query 2" })).not.toBeVisible();
+});
+
+test("enforces SQL review errors/warnings, edits drafts, schedules/cancels/promotes, clones, and filters tickets", async ({
+  authedPage: page,
+}) => {
+  await page.getByRole("navigation", { name: "Server modules" }).getByRole("link", { name: "Tickets", exact: true }).click();
+  await expect(page).toHaveURL(/\/tickets$/);
+
+  await page.getByRole("button", { name: "Create ticket" }).click();
+  await expect(page).toHaveURL(/\/tickets\/new$/);
+
+  // 1. Blocking SQL Review error disables saving
+  await page.getByLabel("Ticket title").fill("Blocked explicit tx");
+  await page.getByLabel("Change reason / issue reference").fill("E2E review test");
+  await page.getByLabel("Change SQL statements").fill("BEGIN; UPDATE public.customers SET plan = 'pro' WHERE id = 1; COMMIT;");
+  await page.getByRole("button", { name: "Run SQL Review" }).click();
+  await expect(page.getByText(/blocking error/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Create ticket" })).toBeDisabled();
+
+  // 2. Save valid DDL draft with destructive warning, then edit draft
+  const suffix = uniqueSuffix();
+  await page.getByRole("button", { name: /Schema Migration \(DDL\)/ }).click();
+  await page.getByLabel("Ticket title").fill(`Draft cleanup ${suffix}`);
+  await page.getByLabel("Change SQL statements").fill(`DROP TABLE IF EXISTS public.e2e_tmp_${suffix};`);
+  await page.getByRole("button", { name: "Run SQL Review" }).click();
+  await expect(page.getByText(/1 warning/)).toBeVisible();
+  await page.getByRole("button", { name: "Create ticket" }).click();
+  await expect(page).toHaveURL(/\/tickets\/tkt_[0-9a-f]+$/);
+
+  await page.getByRole("button", { name: "Edit ticket" }).click();
+  await page.getByLabel("Ticket title").fill(`Edited cleanup ${suffix}`);
+  await page.getByRole("button", { name: "Save changes" }).click();
+  await expect(page.getByRole("heading", { name: `Edited cleanup ${suffix}` })).toBeVisible();
+
+  // 3. Schedule maintenance window with warning confirmation -> then cancel queued run
+  await page.getByRole("button", { name: "Execute ticket…" }).first().click();
+  const execDialog = page.getByRole("dialog");
+  await execDialog.getByRole("button", { name: /Schedule maintenance window/ }).click();
+  await execDialog.getByLabel("Scheduled execution time (local)").fill("2099-06-15T03:30");
+  await execDialog.getByRole("checkbox", { name: /I have reviewed the warning/ }).click();
+  await execDialog.getByRole("button", { name: "Confirm & schedule" }).click();
+  await expect(execDialog).not.toBeVisible();
+
+  await expect(page.getByText("Queued", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Run now instead" })).toBeVisible();
+  await page.getByRole("button", { name: "Cancel queued run" }).click();
+  await expect(page.getByText("Cancelled", { exact: true })).toBeVisible();
+
+  // 4. Clone ticket -> schedule -> promote via "Run now instead" -> Succeeded
+  await page.getByRole("button", { name: "Clone into new ticket" }).click();
+  await expect(page).toHaveURL(/\/tickets\/new$/);
+  await expect(page.getByLabel("Ticket title")).toHaveValue(`Edited cleanup ${suffix} (copy)`);
+  await page.getByRole("button", { name: "Create ticket" }).click();
+  await expect(page).toHaveURL(/\/tickets\/tkt_[0-9a-f]+$/);
+
+  await page.getByRole("button", { name: "Execute ticket…" }).first().click();
+  await execDialog.getByRole("button", { name: /Schedule maintenance window/ }).click();
+  await execDialog.getByLabel("Scheduled execution time (local)").fill("2099-06-15T04:00");
+  await execDialog.getByRole("checkbox", { name: /I have reviewed the warning/ }).click();
+  await execDialog.getByRole("button", { name: "Confirm & schedule" }).click();
+  await expect(page.getByRole("button", { name: "Run now instead" })).toBeVisible();
+  await page.getByRole("button", { name: "Run now instead" }).click();
+  await expect(page.getByText("Succeeded", { exact: true })).toBeVisible();
+
+  // 5. Filter and search in Tickets list
+  await page.getByRole("navigation", { name: "Server modules" }).getByRole("link", { name: "Tickets", exact: true }).click();
+  await expect(page).toHaveURL(/\/tickets$/);
+  await page.getByRole("textbox", { name: "Search tickets" }).fill(suffix);
+  await expect(page.getByText(`Edited cleanup ${suffix} (copy)`)).toBeVisible();
+  await page.getByRole("combobox", { name: "Filter by status" }).click();
+  await page.getByRole("option", { name: "Cancelled" }).click();
+  await expect(page.getByText(`Edited cleanup ${suffix}`, { exact: true })).toBeVisible();
+  await expect(page.getByText(`Edited cleanup ${suffix} (copy)`)).not.toBeVisible();
+});

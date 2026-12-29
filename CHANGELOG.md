@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.1.0 - 2026-12-29
+
+### Features
+
+- (queries,servers,backups,roles) Add cursor pagination, audit filters, and revoke grant validation
+- (web) Fix negative CSV export, add group role memberships UI, and wire cursor pagination
+
+### Bug Fixes
+
+- (httpapi,cmd) Support per-route JSON body limits and embed tzdata
+- (biz,httpapi) Drain workers and long-polls on shutdown and cancel disconnected queued actions
+- (backups,agent) Retry completion reports, track WAL state transitions, and unblock reconciliation
+- (sqlguard) Block quoted and nested escapes while allowing reserved-like column names
+- (auth,servers) Add auth audit events, per-IP login rate limiting, and probe path/IP guards
+
+### Performance
+
+- (postgres,roles) Cache bounded pgx connection pools and optimize role permission checks
+- (data,agent) Add SQLite indexes, background retention sweep, and agent log pruning
+- (httpapi,web,catalog) Enable HTTP gzip, split entry bundle, virtualize grids, and add typed preview filters
+
+### Refactoring
+
+- (backend) Remove zero-mock interfaces, dead methods, and stdlib reinventions
+- (data,biz) Deduplicate job/audit SQL, rollback handling, endpoints, and mirrored DTOs
+- (web) Use backend SQL review, useInfiniteQuery, nested route guard, and prune dead UI
+- (web) Deduplicate server probe cards, virtual result grids, and job controls
+- (tests) Share test helpers and pgBackRest CLI simulator
+
+### Documentation
+
+- Add Docker Compose quick start example
+
 ## 0.0.2 - 2026-12-19
 
 ### Build

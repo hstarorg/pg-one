@@ -1,3 +1,5 @@
+import { unlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { expect, test } from "../fixtures";
 
 test("onboard outbound pg-one agent, verify Disk repository, schedule backups, run Full/Diff, and record restore drill", async ({
@@ -83,4 +85,81 @@ test("onboard outbound pg-one agent, verify Disk repository, schedule backups, r
   await page.getByRole("button", { name: "Restore guide & drill" }).first().click();
   await page.getByRole("button", { name: "Run isolated restore drill" }).click();
   await expect(page.getByText("Start the agent with --allow-restore-drills to run an isolated restore.", { exact: true })).toBeVisible();
+});
+
+test("configures S3 repository, runs automated isolated restore drill, and cancels active backup run", async ({
+  authedPage: page,
+  workspace,
+  spawnAgent,
+}) => {
+  await page.getByRole("link", { name: "Backups", exact: true }).click();
+  await expect(page).toHaveURL(/\/backups$/);
+
+  // 1. Issue agent token & launch agent with --allow-restore-drills + S3 env credentials
+  await page.getByRole("button", { name: "Connect backup agent" }).click();
+  await page.getByRole("button", { name: "Generate agent token" }).click();
+  const cmdPre = page.locator("pre").filter({ hasText: "./pg-one agent --server-url=" });
+  await expect(cmdPre).toBeVisible();
+  const tokenMatch = /--token=(pga_[a-f0-9]+)/.exec((await cmdPre.textContent()) ?? "");
+  expect(tokenMatch).not.toBeNull();
+  await page.getByRole("button", { name: "Done" }).click();
+
+  const agent = await spawnAgent({
+    token: tokenMatch![1]!,
+    systemIdentifier: workspace.systemIdentifier,
+    allowRestoreDrills: true,
+    fakePgTools: true,
+    env: {
+      AWS_ACCESS_KEY_ID: "AKIAE2ETESTKEY123456",
+      AWS_SECRET_ACCESS_KEY: "E2ESecretKeyValue987654321",
+    },
+  });
+
+  // 2. Configure S3 Object Storage repository (also toggling IAM role vs env vars credential modes)
+  await page.getByRole("button", { name: "Configure repository" }).click();
+  const repoDialog = page.getByRole("dialog");
+  await repoDialog.getByLabel("Storage backend").click();
+  await page.getByRole("option", { name: "S3 Object Storage" }).click();
+
+  await repoDialog.getByLabel("Agent credential source").click();
+  await page.getByRole("option", { name: "IAM instance / pod role" }).click();
+  await expect(repoDialog.getByLabel("Access key env var")).not.toBeVisible();
+  await repoDialog.getByLabel("Agent credential source").click();
+  await page.getByRole("option", { name: "Agent host env vars" }).click();
+  await expect(repoDialog.getByLabel("Access key env var")).toBeVisible();
+
+  await repoDialog.getByLabel("S3 bucket").fill("pgone-e2e-backups");
+  await repoDialog.getByLabel("Region").fill("us-east-1");
+  await repoDialog.getByLabel("Repository path prefix").fill("/e2e-cluster");
+  const autoVerifyBox = repoDialog.getByRole("checkbox", {
+    name: /Immediately queue stanza initialization/,
+  });
+  if (!(await autoVerifyBox.isChecked())) {
+    await autoVerifyBox.click();
+  }
+  await repoDialog.getByRole("button", { name: "Save repository" }).click();
+  await expect(page.getByText("Repository readable")).toBeVisible({ timeout: 10_000 });
+
+  // 3. Run Full backup -> trigger automated isolated restore drill
+  await page.getByRole("button", { name: "Run Full backup" }).click();
+  await expect(page.getByText("Repository backup sets (1 available)")).toBeVisible({ timeout: 10_000 });
+
+  await page.getByRole("button", { name: "Restore guide & drill" }).first().click();
+  await page.getByRole("button", { name: "Run isolated restore drill" }).click();
+  await expect(page.getByText("Restore verified")).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText("Drill verified")).toBeVisible();
+  await expect(page.getByText("RESTORE DRILL", { exact: true })).toBeVisible();
+
+  // 4. Slow differential backup -> live cancellation from Execution history
+  const sleepFlag = join(agent.stateDir, "BACKUP_SLEEP_SEC");
+  await writeFile(sleepFlag, "10");
+  try {
+    await page.getByRole("button", { name: "Run Differential" }).click();
+    const cancelBtn = page.getByRole("region", { name: /Execution history/ }).getByRole("button", { name: "Cancel", exact: true });
+    await expect(cancelBtn).toBeVisible({ timeout: 5_000 });
+    await cancelBtn.click();
+    await expect(page.getByText("Cancelled", { exact: true })).toBeVisible({ timeout: 10_000 });
+  } finally {
+    await unlink(sleepFlag).catch(() => {});
+  }
 });

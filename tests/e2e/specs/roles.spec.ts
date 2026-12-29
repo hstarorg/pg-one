@@ -59,3 +59,71 @@ test("create LOGIN and NOLOGIN group roles, manage memberships, apply app_ro gra
   await expect(page.locator("body")).not.toContainText(secretPass);
   await expect(page.locator("body")).not.toContainText("SCRAM-SHA-256$");
 });
+
+test("toggles login, resets passwords, applies app_owner and app_rw templates, and revokes direct grants", async ({
+  authedPage: page,
+}) => {
+  const suffix = uniqueSuffix();
+  const ownerRole = `owner_e2e_${suffix}`;
+  const rwRole = `rw_e2e_${suffix}`;
+  const appSchema = `app_${suffix}`;
+
+  await page.getByRole("link", { name: "Roles & Grants", exact: true }).click();
+  await expect(page).toHaveURL(/\/roles$/);
+
+  const createDialog = page.getByRole("dialog", { name: "Create PostgreSQL user role" });
+  const createLoginRole = async (name: string) => {
+    await page.getByRole("button", { name: "Create role", exact: true }).click();
+    await expect(createDialog).toBeVisible();
+    await createDialog.getByLabel("Role name").fill(name);
+    await createDialog.getByLabel("Initial password").fill("InitialRole99!Pass");
+    await createDialog.getByRole("button", { name: "Create role", exact: true }).click();
+    await expect(createDialog).not.toBeVisible();
+    await expect(page.getByRole("heading", { name })).toBeVisible();
+  };
+
+  // 1. Create owner role -> Disable/Enable login -> Generated & Custom password reset
+  await createLoginRole(ownerRole);
+
+  await page.getByRole("button", { name: "Disable login" }).click();
+  await expect(page.getByText(new RegExp(`Disabled LOGIN on "${ownerRole}"`))).toBeVisible();
+  await page.getByRole("button", { name: "Enable login" }).click();
+  await expect(page.getByText(new RegExp(`Re-enabled LOGIN on "${ownerRole}"`))).toBeVisible();
+
+  await page.getByRole("button", { name: "Reset password" }).click();
+  const resetDialog = page.getByRole("dialog");
+  await resetDialog.getByRole("button", { name: "Generate & reset password" }).click();
+  await expect(resetDialog).not.toBeVisible();
+  await expect(page.getByText(/Copy one-time generated secret now: pg1_/)).toBeVisible();
+
+  await page.getByRole("button", { name: "Reset password" }).click();
+  await resetDialog.getByLabel("New password (optional)").fill("CustomReset99!E2E");
+  await resetDialog.getByRole("button", { name: "Set password" }).click();
+  await expect(resetDialog).not.toBeVisible();
+  await expect(page.getByText(new RegExp(`Updated password for "${ownerRole}" via SCRAM-SHA-256 verifier`))).toBeVisible();
+
+  // 2. Apply app_owner template with "+ Create new app schema…"
+  await page.getByRole("button", { name: "Grant template" }).click();
+  const grantDialog = page.getByRole("dialog");
+  await grantDialog.getByRole("button", { name: /app_owner/ }).click();
+  await grantDialog.getByLabel("Target boundary (Schema vs Whole DB)").click();
+  await page.getByRole("option", { name: "+ Create new app schema…" }).click();
+  await grantDialog.getByLabel("New application schema name").fill(appSchema);
+  await grantDialog.getByRole("button", { name: "Execute grant manifest" }).click();
+  await expect(grantDialog).not.toBeVisible();
+  await expect(page.getByText(new RegExp(`Applied app_owner template`))).toBeVisible();
+  await expect(page.getByText("app_owner · Schema Owner")).toBeVisible();
+
+  // 3. Create rw role -> apply app_rw template on appSchema -> revoke direct schema grant
+  await createLoginRole(rwRole);
+  await page.getByRole("button", { name: "Grant template" }).click();
+  await grantDialog.getByRole("button", { name: /app_rw/ }).click();
+  await grantDialog.getByLabel("Target boundary (Schema vs Whole DB)").click();
+  await page.getByRole("option", { name: new RegExp(appSchema) }).click();
+  await grantDialog.getByRole("button", { name: "Execute grant manifest" }).click();
+  await expect(grantDialog).not.toBeVisible();
+  await expect(page.getByText("app_rw · Read-Write Data")).toBeVisible();
+
+  await page.getByRole("button", { name: "Revoke schema" }).first().click();
+  await expect(page.getByText(/Revoked direct SCHEMA/)).toBeVisible();
+});

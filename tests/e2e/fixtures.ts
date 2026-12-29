@@ -31,7 +31,16 @@ export interface AgentHarness {
   diskRepoDir: string;
   pgDataDir: string;
   workDir: string;
+  stateDir: string;
   stop: () => Promise<void>;
+}
+
+export interface SpawnAgentOptions {
+  token: string;
+  systemIdentifier: string;
+  allowRestoreDrills?: boolean;
+  fakePgTools?: boolean;
+  env?: Record<string, string>;
 }
 
 async function getFreePort(): Promise<number> {
@@ -147,7 +156,7 @@ export const test = base.extend<{
   appURL: string;
   workspace: BootstrappedWorkspace;
   authedPage: Page;
-  spawnAgent: (opts: { token: string; systemIdentifier: string }) => Promise<AgentHarness>;
+  spawnAgent: (opts: SpawnAgentOptions) => Promise<AgentHarness>;
 }>({
   // 1. Spawn an isolated compiled pg-one binary with a clean SQLite data directory per test
   appURL: async ({}, use) => {
@@ -197,7 +206,13 @@ export const test = base.extend<{
   spawnAgent: async ({ appURL }, use) => {
     const activeHarnesses: Array<{ proc: ChildProcess; dir: string }> = [];
 
-    const launch = async ({ token, systemIdentifier }: { token: string; systemIdentifier: string }): Promise<AgentHarness> => {
+    const launch = async ({
+      token,
+      systemIdentifier,
+      allowRestoreDrills = false,
+      fakePgTools = false,
+      env: extraEnv,
+    }: SpawnAgentOptions): Promise<AgentHarness> => {
       const binPath = process.env.PGONE_E2E_BINARY!;
       const rootDir = await mkdtemp(join(tmpdir(), "pgone-e2e-agent-"));
       const pgDataDir = join(rootDir, "pgdata");
@@ -217,19 +232,35 @@ export const test = base.extend<{
       await copyFile(fakePgBackRestSrc, fakePgBackRest);
       await chmod(fakePgBackRest, 0o755);
 
-      const proc = spawn(
-        binPath,
-        [
-          "agent",
-          `--server-url=${appURL}`,
-          `--token=${token}`,
-          `--pg-data=${pgDataDir}`,
-          `--work-dir=${workDir}`,
-          `--pgbackrest-bin=${fakePgBackRest}`,
-          "--poll-wait=5",
-        ],
-        { stdio: ["ignore", "pipe", "pipe"] },
-      );
+      const agentEnv: NodeJS.ProcessEnv = { ...process.env, ...extraEnv };
+      if (fakePgTools) {
+        const fakePostgres = join(stateDir, "postgres");
+        const fakePsql = join(stateDir, "psql");
+        await writeFile(fakePostgres, "#!/bin/sh\ntrap 'exit 0' INT TERM\nwhile true; do sleep 1; done\n");
+        await writeFile(fakePsql, "#!/bin/sh\necho t\nexit 0\n");
+        await chmod(fakePostgres, 0o755);
+        await chmod(fakePsql, 0o755);
+        agentEnv.PATH = `${stateDir}:${agentEnv.PATH ?? ""}`;
+      }
+
+      const args = [
+        "agent",
+        `--server-url=${appURL}`,
+        `--token=${token}`,
+        `--pg-data=${pgDataDir}`,
+        `--work-dir=${workDir}`,
+        `--pgbackrest-bin=${fakePgBackRest}`,
+        "--poll-wait=5",
+        "--heartbeat-sec=1",
+      ];
+      if (allowRestoreDrills) {
+        args.push("--allow-restore-drills");
+      }
+
+      const proc = spawn(binPath, args, {
+        env: agentEnv,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
 
       const record = { proc, dir: rootDir };
       activeHarnesses.push(record);
@@ -238,6 +269,7 @@ export const test = base.extend<{
         diskRepoDir,
         pgDataDir,
         workDir,
+        stateDir,
         stop: async () => {
           await terminateProcess(proc, 1500);
         },

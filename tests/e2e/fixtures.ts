@@ -158,6 +158,40 @@ export const test = base.extend<{
   authedPage: Page;
   spawnAgent: (opts: SpawnAgentOptions) => Promise<AgentHarness>;
 }>({
+  // Optional Playwright Chromium V8 block-level JS coverage capture when PGONE_E2E_COVERAGE=1
+  page: async ({ page }, use, testInfo) => {
+    const collectCoverage = process.env.PGONE_E2E_COVERAGE === "1";
+    const cdp = collectCoverage ? await page.context().newCDPSession(page) : null;
+    if (cdp) {
+      await cdp.send("Profiler.enable");
+      await cdp.send("Profiler.startPreciseCoverage", { callCount: true, detailed: true });
+    }
+    try {
+      await use(page);
+    } finally {
+      if (cdp) {
+        try {
+          const { result } = await cdp.send("Profiler.takePreciseCoverage");
+          await cdp.send("Profiler.stopPreciseCoverage");
+          const assetEntries = result
+            .filter((entry) => entry.url.includes("/assets/") && entry.url.endsWith(".js"))
+            .map((entry) => ({ url: entry.url, functions: entry.functions }));
+          if (assetEntries.length > 0) {
+            const covDir = join(repoRoot, ".coverage", "e2e-v8");
+            await mkdir(covDir, { recursive: true });
+            const outFile = join(
+              covDir,
+              `v8-${testInfo.workerIndex}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`,
+            );
+            await writeFile(outFile, JSON.stringify(assetEntries));
+          }
+        } catch {
+          // Page may already be closed or non-browser unit test skipped navigation
+        }
+      }
+    }
+  },
+
   // 1. Spawn an isolated compiled pg-one binary with a clean SQLite data directory per test
   appURL: async ({}, use) => {
     const binPath = process.env.PGONE_E2E_BINARY;

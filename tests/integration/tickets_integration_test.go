@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/hstarorg/pg-one/internal/biz"
+	"github.com/hstarorg/pg-one/internal/data"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -612,6 +613,180 @@ func TestTicketsTransactionalRolloutIdempotencyRollbackCancelAndReconciliationIn
 	}
 	if len(seenIDs) != expectedTotal {
 		t.Fatalf("traversed %d tickets across %d pages, want totalCount=%d", len(seenIDs), pagesFetched, expectedTotal)
+	}
+}
+
+func TestTicketsSchedulingReconciliationAndOrphanRecoveryIntegration(t *testing.T) {
+	pg := acquirePostgresTarget(t)
+	ts := NewTestServer(t, "", nil)
+	cookie := bootstrapSignedInAdmin(t, ts)
+
+	srv := registerTestServer(t, ts, pg, cookie, "Tickets Sched PG", false)
+	dbName := fmt.Sprintf("tickets_sched_%d", time.Now().UnixNano()%100000)
+	var targetDB biz.Database
+	ts.MustJSON(http.MethodPost, "/api/v1/servers/"+srv.ID+"/databases", map[string]any{
+		"name":  dbName,
+		"owner": pg.AdminUser,
+	}, cookie, http.StatusCreated, &targetDB)
+	t.Cleanup(func() { dropDatabaseDirect(t, pg, dbName) })
+
+	// 1. Live SQL review endpoint (POST /ticket-reviews)
+	var reviewOut struct {
+		HasErrors       bool `json:"hasErrors"`
+		HasWarnings     bool `json:"hasWarnings"`
+		RequiresConfirm bool `json:"requiresConfirm"`
+	}
+	ts.MustJSON(http.MethodPost, "/api/v1/servers/"+srv.ID+"/ticket-reviews", map[string]any{
+		"kind":            "DDL",
+		"transactionMode": "single_tx",
+		"sqlText":         "CREATE TABLE public.sched_tbl (id int PRIMARY KEY); DROP TABLE public.old_tbl;",
+	}, cookie, http.StatusOK, &reviewOut)
+	if reviewOut.HasErrors || !reviewOut.HasWarnings || !reviewOut.RequiresConfirm {
+		t.Fatalf("unexpected review output: %+v", reviewOut)
+	}
+
+	// 2. Scheduled timing validation errors (empty / invalid timestamp)
+	for _, badSched := range []string{"", "not-a-timestamp"} {
+		resp, raw := ts.RequestJSON(http.MethodPost, "/api/v1/servers/"+srv.ID+"/tickets", map[string]any{
+			"databaseId": targetDB.ID,
+			"kind":       "DDL",
+			"title":      "Bad schedule",
+			"reason":     "Test",
+			"sqlText":    "CREATE TABLE public.sched_bad (id int);",
+			"config": map[string]any{
+				"timing":          "scheduled",
+				"scheduledAt":     badSched,
+				"transactionMode": "single_tx",
+			},
+		}, cookie)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("scheduledAt=%q status = %d, want 400: %s", badSched, resp.StatusCode, string(raw))
+		}
+	}
+
+	// 3. Scheduled ticket with RFC3339 future time -> promoted via POST /execute
+	futureRFC3339 := time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339)
+	var schedTkt biz.TicketDTO
+	ts.MustJSON(http.MethodPost, "/api/v1/servers/"+srv.ID+"/tickets", map[string]any{
+		"databaseId": targetDB.ID,
+		"kind":       "DDL",
+		"title":      "Scheduled RFC3339 DDL",
+		"reason":     "Maintenance window",
+		"sqlText":    "CREATE TABLE public.sched_items (id int PRIMARY KEY);",
+		"config": map[string]any{
+			"timing":          "scheduled",
+			"scheduledAt":     futureRFC3339,
+			"transactionMode": "single_tx",
+		},
+	}, cookie, http.StatusAccepted, &schedTkt)
+	if schedTkt.Status != "queued" {
+		t.Fatalf("scheduled ticket status = %s, want queued", schedTkt.Status)
+	}
+
+	// Promote scheduled ticket to run immediately
+	resp, body := ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/tickets/%s/execute", srv.ID, schedTkt.ID), map[string]any{}, cookie)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("promote scheduled ticket = %d: %s", resp.StatusCode, string(body))
+	}
+	doneSched := waitForTicketTerminalStatus(t, ts, cookie, srv.ID, schedTkt.ID, 10*time.Second)
+	if doneSched.Status != "succeeded" {
+		t.Fatalf("promoted scheduled ticket = %s (%s)", doneSched.Status, doneSched.ErrorMessage)
+	}
+
+	// 4. Scheduled ticket with HTML datetime-local format ("2099-06-15T03:30") -> then cancelled
+	var localSchedTkt biz.TicketDTO
+	ts.MustJSON(http.MethodPost, "/api/v1/servers/"+srv.ID+"/tickets", map[string]any{
+		"databaseId": targetDB.ID,
+		"kind":       "DML",
+		"title":      "Scheduled local datetime DML",
+		"reason":     "Local window",
+		"sqlText":    "INSERT INTO public.sched_items (id) VALUES (1);",
+		"config": map[string]any{
+			"timing":          "scheduled",
+			"scheduledAt":     "2099-06-15T03:30",
+			"transactionMode": "single_tx",
+		},
+	}, cookie, http.StatusAccepted, &localSchedTkt)
+	resp, _ = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/jobs/%s/cancel", srv.ID, localSchedTkt.JobID), map[string]any{}, cookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("cancel local scheduled ticket = %d", resp.StatusCode)
+	}
+
+	// 5. ReconcileJob validation & error paths + failed reconciliation outcome
+	for _, tc := range []struct {
+		name   string
+		srvID  string
+		jobID  string
+		body   map[string]any
+		want   int
+	}{
+		{"invalid outcome", srv.ID, doneSched.JobID, map[string]any{"outcome": "maybe", "note": "checked"}, http.StatusBadRequest},
+		{"empty note", srv.ID, doneSched.JobID, map[string]any{"outcome": "failed", "note": "   "}, http.StatusBadRequest},
+		{"missing server", "srv_missing", doneSched.JobID, map[string]any{"outcome": "failed", "note": "checked"}, http.StatusNotFound},
+		{"missing job", srv.ID, "job_missing", map[string]any{"outcome": "failed", "note": "checked"}, http.StatusNotFound},
+		{"already succeeded job", srv.ID, doneSched.JobID, map[string]any{"outcome": "failed", "note": "checked"}, http.StatusConflict},
+	} {
+		r, b := ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/jobs/%s/reconcile", tc.srvID, tc.jobID), tc.body, cookie)
+		if r.StatusCode != tc.want {
+			t.Fatalf("reconcile %s = %d, want %d: %s", tc.name, r.StatusCode, tc.want, string(b))
+		}
+	}
+
+	// 6. TicketStore RenewLease & RecoverOrphanedRunningJobs directly on real SQLite
+	ticketStore := data.NewTicketStore(ts.DB)
+	now := time.Now().UTC()
+	var orphanJobID, orphanLeaseID string
+	orphanJobID = "job_orphan_test_1"
+	orphanLeaseID = "lse_orphan_1"
+	_, err := ts.DB.Exec(`
+		INSERT INTO jobs (id, server_id, database_id, kind, status, actor_type, actor_name,
+			operation_key, request_hash, payload, target_snapshot, available_at, claimed_at,
+			lease_owner, lease_id, lease_expires_at, created_at)
+		VALUES (?, ?, ?, 'ticket', 'running', 'admin', 'admin', 'op_orphan_1', 'h1', '{}', '{}', ?, ?, 'dead-worker', ?, ?, ?)
+	`, orphanJobID, srv.ID, targetDB.ID, now.UnixMilli(), now.UnixMilli(), orphanLeaseID, now.Add(30*time.Second).UnixMilli(), now.UnixMilli())
+	if err != nil {
+		t.Fatalf("insert synthetic running job: %v", err)
+	}
+
+	// RenewLease with wrong lease ID -> ErrJobLeaseLost
+	if _, err := ticketStore.RenewLease(t.Context(), orphanJobID, "lse_wrong", 30*time.Second, now); !errors.Is(err, data.ErrJobLeaseLost) {
+		t.Fatalf("RenewLease wrong lease = %v, want ErrJobLeaseLost", err)
+	}
+	// RenewLease with matching lease ID -> succeeds, cancelRequested=false
+	cancelReq, err := ticketStore.RenewLease(t.Context(), orphanJobID, orphanLeaseID, 30*time.Second, now)
+	if err != nil || cancelReq {
+		t.Fatalf("RenewLease valid = (cancel=%v, err=%v), want (false, nil)", cancelReq, err)
+	}
+	// Mark cancel_requested_at and verify RenewLease reports cancelRequested=true
+	if _, err := ts.DB.Exec(`UPDATE jobs SET cancel_requested_at = ? WHERE id = ?`, now.UnixMilli(), orphanJobID); err != nil {
+		t.Fatal(err)
+	}
+	cancelReq, err = ticketStore.RenewLease(t.Context(), orphanJobID, orphanLeaseID, 30*time.Second, now)
+	if err != nil || !cancelReq {
+		t.Fatalf("RenewLease after cancel = (cancel=%v, err=%v), want (true, nil)", cancelReq, err)
+	}
+
+	// RecoverOrphanedRunningJobs transitions dead-worker's running job -> needs_reconciliation
+	recovered, err := ticketStore.RecoverOrphanedRunningJobs(t.Context(), "live-worker", now)
+	if err != nil || recovered != 1 {
+		t.Fatalf("RecoverOrphanedRunningJobs = (%d, %v), want (1, nil)", recovered, err)
+	}
+
+	// Now reconcile that recovered job as "failed" via HTTP
+	var reconciledJob biz.JobDTO
+	ts.MustJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/jobs/%s/reconcile", srv.ID, orphanJobID), map[string]any{
+		"outcome": "failed",
+		"note":    "Confirmed target table untouched after crash.",
+	}, cookie, http.StatusOK, &reconciledJob)
+	if reconciledJob.Status != "failed" || reconciledJob.ReconciliationNote == "" {
+		t.Fatalf("reconciled orphan job = %+v", reconciledJob)
+	}
+
+	// 7. List tickets with kind, status, databaseId, and search query filters
+	var filtered biz.TicketListResult
+	ts.MustJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/tickets?databaseId=%s&kind=DDL&status=succeeded&q=RFC3339", srv.ID, targetDB.ID), nil, cookie, http.StatusOK, &filtered)
+	if len(filtered.Tickets) != 1 || filtered.Tickets[0].ID != schedTkt.ID {
+		t.Fatalf("filtered tickets = %+v, want [%s]", filtered.Tickets, schedTkt.ID)
 	}
 }
 

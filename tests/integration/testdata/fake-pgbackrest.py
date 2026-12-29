@@ -14,6 +14,8 @@ if "version" in args:
 config_path = ""
 stanza = ""
 btype = "full"
+pg1_override = ""
+restore_set = ""
 cmd = ""
 for a in args:
     if a.startswith("--config="):
@@ -22,6 +24,10 @@ for a in args:
         stanza = a.split("=", 1)[1]
     elif a.startswith("--type="):
         btype = a.split("=", 1)[1]
+    elif a.startswith("--pg1-path="):
+        pg1_override = a.split("=", 1)[1]
+    elif a.startswith("--set="):
+        restore_set = a.split("=", 1)[1]
     elif not a.startswith("--"):
         cmd = a
 
@@ -113,7 +119,7 @@ if cmd == "backup":
             actual_type = "full"
         else:
             prior = fulls[-1]["label"]
-    base_ts = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now_sec)) + f"{st['seq']:02d}"
+    base_ts = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now_sec + st["seq"]))
     label = f"{base_ts}F" if actual_type == "full" else f"{prior}_{base_ts}D"
     size_repo = 52428800 if actual_type == "full" else 8388608
     st["backups"].append({
@@ -136,6 +142,19 @@ if cmd == "backup":
             if (b["type"] == "full" and b["label"] in keep) or (b["type"] != "full" and b.get("prior") in keep)
         ]
     save_state(st)
+    sys.exit(0)
+
+if cmd == "restore":
+    if fail_stage == "restore":
+        sys.stderr.write("ERROR: [043]: restore failed repo1-s3-key-secret=TOPSECRET123\n")
+        sys.exit(43)
+    target = pg1_override or cfg.get("pg1-path", "")
+    if not target:
+        sys.stderr.write("ERROR: [044]: missing --pg1-path for restore\n")
+        sys.exit(44)
+    os.makedirs(target, exist_ok=True)
+    with open(os.path.join(target, "postgresql.auto.conf"), "w") as af:
+        af.write("# restored auto conf\n")
     sys.exit(0)
 
 if cmd == "info":

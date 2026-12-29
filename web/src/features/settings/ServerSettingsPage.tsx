@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router";
+import { formatDateTime } from "@/i18n";
 import { APIError, errorMessage } from "@/shared/api/client";
 import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
@@ -29,6 +31,7 @@ export function ServerSettingsPage({
   onUpdated: (server: ManagedServer) => void;
   onRetired: (id: string) => void;
 }) {
+  const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
 
@@ -124,24 +127,24 @@ export function ServerSettingsPage({
   function validateSettingsFields(): string | null {
     const trimmedAdmin = adminUsername.trim();
     if (!trimmedAdmin) {
-      return "Enter an admin connection role.";
+      return t("settings.validation.adminRoleRequired");
     }
     if (trimmedAdmin !== server.adminUsername && !newAdminPassword) {
-      return "Enter the password when changing the admin connection role.";
+      return t("settings.validation.adminPasswordOnRoleChange");
     }
     if (queryEnabled) {
       const trimmedQuery = queryUsername.trim();
       if (!trimmedQuery) {
-        return "Enter a read-only query role, or uncheck the dedicated query connection pool.";
+        return t("settings.validation.queryRoleRequired");
       }
       if (trimmedQuery === trimmedAdmin) {
-        return "Use a separate low-privilege role for the query connection instead of the admin role.";
+        return t("settings.validation.queryRoleDistinct");
       }
       if (!server.queryConnectionEnabled && !newQueryPassword) {
-        return "Enter the password when enabling a dedicated read-only query role.";
+        return t("settings.validation.queryPasswordOnEnable");
       }
       if (server.queryConnectionEnabled && trimmedQuery !== (server.queryUsername ?? "") && !newQueryPassword) {
-        return "Enter the password when changing the query connection role.";
+        return t("settings.validation.queryPasswordOnRoleChange");
       }
     }
     return null;
@@ -184,7 +187,7 @@ export function ServerSettingsPage({
   async function handleSave(e: FormEvent) {
     e.preventDefault();
     if (!displayName.trim()) {
-      setErrorNotice("Enter a display name for this server.");
+      setErrorNotice(t("settings.validation.nameRequired"));
       return;
     }
     const validationErr = validateSettingsFields();
@@ -217,7 +220,7 @@ export function ServerSettingsPage({
       setTestedSignature(null);
       setNewAdminPassword("");
       setNewQueryPassword("");
-      setSavedNotice("Settings verified, saved, and connection pool revision incremented.");
+      setSavedNotice(t("settings.savedNotice"));
       await queryClient.invalidateQueries({ queryKey: ["servers", server.id, "audit-events"] });
       window.setTimeout(() => setSavedNotice(""), 3500);
     } catch (cause) {
@@ -226,7 +229,7 @@ export function ServerSettingsPage({
         if (failedProbe) {
           setProbe(failedProbe);
           setTestedSignature(snapshot);
-          setErrorNotice("Connection verification failed. Fix the highlighted stage below before saving changes.");
+          setErrorNotice(t("settings.validation.probeFailed"));
           await queryClient.invalidateQueries({ queryKey: ["servers", server.id, "audit-events"] });
           return;
         }
@@ -256,11 +259,10 @@ export function ServerSettingsPage({
     <section className="mx-auto w-full max-w-6xl" aria-labelledby="settings-heading">
       <div className="mb-6">
         <h1 id="settings-heading" className="text-3xl font-bold tracking-tight">
-          Server settings
+          {t("settings.title")}
         </h1>
         <p className="mt-1 text-sm text-muted-foreground">
-          Update display name, test and update the PostgreSQL connection credentials saved in PGOne, review audit
-          events, or retire this server connection.
+          {t("settings.subtitle")}
         </p>
       </div>
 
@@ -287,12 +289,14 @@ export function ServerSettingsPage({
           noValidate
         >
           <div>
-            <h2 className="text-base font-semibold">PostgreSQL connection settings</h2>
-            <p className="mt-0.5 font-mono text-xs text-muted-foreground">Bound endpoint: {endpoint}</p>
+            <h2 className="text-base font-semibold">{t("settings.connectionTitle")}</h2>
+            <p className="mt-0.5 font-mono text-xs text-muted-foreground">
+              {t("settings.boundEndpoint", { endpoint })}
+            </p>
           </div>
 
           <div className="field">
-            <Label htmlFor="set-name">Display name</Label>
+            <Label htmlFor="set-name">{t("settings.displayName")}</Label>
             <Input
               id="set-name"
               value={displayName}
@@ -309,22 +313,21 @@ export function ServerSettingsPage({
             onCaCertRefChange={setCaCertRef}
             selectId="set-tls"
             caInputId="set-ca-ref"
-            label="TLS policy"
+            label={t("settings.tlsPolicy")}
           />
 
           <hr className="border-0 border-t border-border" />
 
           <div className="grid gap-1.5">
-            <h3 className="text-sm font-semibold">Database connection credentials</h3>
+            <h3 className="text-sm font-semibold">{t("settings.credentialsTitle")}</h3>
             <p className="text-xs text-muted-foreground">
-              Updates the PostgreSQL role credentials stored by PGOne to connect to this server (does not alter role
-              passwords inside PostgreSQL or your PGOne web login).
+              {t("settings.credentialsHelp")}
             </p>
           </div>
 
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="field">
-              <Label htmlFor="set-admin-user">Admin connection role</Label>
+              <Label htmlFor="set-admin-user">{t("settings.adminRole")}</Label>
               <Input
                 id="set-admin-user"
                 value={adminUsername}
@@ -334,13 +337,13 @@ export function ServerSettingsPage({
               />
             </div>
             <div className="field">
-              <Label htmlFor="set-admin-pass">Admin connection password</Label>
+              <Label htmlFor="set-admin-pass">{t("settings.adminPassword")}</Label>
               <Input
                 id="set-admin-pass"
                 type="password"
                 value={newAdminPassword}
                 onChange={(e) => setNewAdminPassword(e.target.value)}
-                placeholder="Leave blank to keep saved password"
+                placeholder={t("settings.keepSavedPasswordPlaceholder")}
                 autoComplete="new-password"
               />
             </div>
@@ -353,19 +356,22 @@ export function ServerSettingsPage({
                 checked={queryEnabled}
                 onCheckedChange={(c) => setQueryEnabled(Boolean(c))}
               />
-              Use separate read-only query connection role (optional)
+              {t("settings.useSeparateQueryRole")}
             </Label>
             {!queryEnabled && (
               <p className="pl-6 text-xs text-muted-foreground">
-                When unchecked, SQL workbench and table previews use <code className="font-mono">{adminUsername || server.adminUsername}</code>{" "}
-                inside a strict <code className="font-mono">SET TRANSACTION READ ONLY</code> session.
+                {t("settings.queryUncheckedPrefix")}
+                <code className="font-mono">{adminUsername || server.adminUsername}</code>
+                {t("settings.queryUncheckedMid")}
+                <code className="font-mono">SET TRANSACTION READ ONLY</code>
+                {t("settings.queryUncheckedSuffix")}
               </p>
             )}
 
             {queryEnabled && (
               <div className="grid gap-3 sm:grid-cols-2">
                 <div className="field">
-                  <Label htmlFor="set-query-user">Query connection role</Label>
+                  <Label htmlFor="set-query-user">{t("settings.queryRole")}</Label>
                   <Input
                     id="set-query-user"
                     value={queryUsername}
@@ -375,7 +381,7 @@ export function ServerSettingsPage({
                   />
                 </div>
                 <div className="field">
-                  <Label htmlFor="set-query-pass">Query connection password</Label>
+                  <Label htmlFor="set-query-pass">{t("settings.queryPassword")}</Label>
                   <Input
                     id="set-query-pass"
                     type="password"
@@ -383,8 +389,8 @@ export function ServerSettingsPage({
                     onChange={(e) => setNewQueryPassword(e.target.value)}
                     placeholder={
                       server.queryConnectionEnabled && queryUsername.trim() === (server.queryUsername ?? "")
-                        ? "Leave blank to keep saved password"
-                        : "Enter query role password"
+                        ? t("settings.keepSavedPasswordPlaceholder")
+                        : t("settings.enterQueryPasswordPlaceholder")
                     }
                     autoComplete="new-password"
                   />
@@ -401,11 +407,11 @@ export function ServerSettingsPage({
               disabled={testing || saving}
               onClick={() => void handleTestConnection()}
             >
-              {testing ? "Testing connection…" : "Test connection"}
+              {testing ? t("settings.testingConnection") : t("settings.testConnection")}
             </Button>
 
             <Button type="submit" className="min-h-10 px-5" disabled={testing || saving}>
-              {saving ? "Verifying & saving…" : "Save connection settings"}
+              {saving ? t("settings.savingSettings") : t("settings.saveSettings")}
             </Button>
           </div>
         </form>
@@ -425,10 +431,9 @@ export function ServerSettingsPage({
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-5 py-3.5">
               <div>
                 <h2 id="audit-log-heading" className="font-semibold">
-                  Server operation events ({auditEvents.length}
-                  {auditHasMore ? "+" : ""})
+                  {t("settings.audit.title", { count: auditEvents.length, plus: auditHasMore ? "+" : "" })}
                 </h2>
-                <p className="text-xs text-muted-foreground">Append-only SQLite audit log with credential redaction</p>
+                <p className="text-xs text-muted-foreground">{t("settings.audit.subtitle")}</p>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
                 <Select
@@ -437,30 +442,30 @@ export function ServerSettingsPage({
                     if (v) setAuditActionFilter(v);
                   }}
                 >
-                  <SelectTrigger className="h-7 w-28 bg-card text-[11px]" aria-label="Filter audit events by category">
+                  <SelectTrigger className="h-7 w-28 bg-card text-[11px]" aria-label={t("settings.audit.categoryAria")}>
                     <SelectValue>
                       {(val: string | null) => {
                         switch (val) {
                           case "server.":
-                            return "Server";
+                            return t("settings.audit.catServer");
                           case "role.":
-                            return "Roles";
+                            return t("settings.audit.catRoles");
                           case "ticket.":
-                            return "Tickets";
+                            return t("settings.audit.catTickets");
                           case "backup.":
-                            return "Backups";
+                            return t("settings.audit.catBackups");
                           default:
-                            return "All actions";
+                            return t("settings.audit.allActions");
                         }
                       }}
                     </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="__all__">All actions</SelectItem>
-                    <SelectItem value="server.">Server</SelectItem>
-                    <SelectItem value="role.">Roles</SelectItem>
-                    <SelectItem value="ticket.">Tickets</SelectItem>
-                    <SelectItem value="backup.">Backups</SelectItem>
+                    <SelectItem value="__all__">{t("settings.audit.allActions")}</SelectItem>
+                    <SelectItem value="server.">{t("settings.audit.catServer")}</SelectItem>
+                    <SelectItem value="role.">{t("settings.audit.catRoles")}</SelectItem>
+                    <SelectItem value="ticket.">{t("settings.audit.catTickets")}</SelectItem>
+                    <SelectItem value="backup.">{t("settings.audit.catBackups")}</SelectItem>
                   </SelectContent>
                 </Select>
                 <Select
@@ -469,26 +474,30 @@ export function ServerSettingsPage({
                     if (v) setAuditOutcomeFilter(v);
                   }}
                 >
-                  <SelectTrigger className="h-7 w-28 bg-card text-[11px]" aria-label="Filter audit events by outcome">
+                  <SelectTrigger className="h-7 w-28 bg-card text-[11px]" aria-label={t("settings.audit.outcomeAria")}>
                     <SelectValue>
                       {(val: string | null) =>
-                        val === "succeeded" ? "Succeeded" : val === "failed" ? "Failed" : "All outcomes"
+                        val === "succeeded"
+                          ? t("settings.audit.outcomeSucceeded")
+                          : val === "failed"
+                            ? t("settings.audit.outcomeFailed")
+                            : t("settings.audit.allOutcomes")
                       }
                     </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="__all__">All outcomes</SelectItem>
-                    <SelectItem value="succeeded">Succeeded</SelectItem>
-                    <SelectItem value="failed">Failed</SelectItem>
+                    <SelectItem value="__all__">{t("settings.audit.allOutcomes")}</SelectItem>
+                    <SelectItem value="succeeded">{t("settings.audit.outcomeSucceeded")}</SelectItem>
+                    <SelectItem value="failed">{t("settings.audit.outcomeFailed")}</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
             </div>
             {auditQuery.isLoading ? (
-              <p className="px-5 py-4 text-xs text-muted-foreground">Loading audit events…</p>
+              <p className="px-5 py-4 text-xs text-muted-foreground">{t("settings.audit.loading")}</p>
             ) : auditEvents.length === 0 ? (
               <p className="px-5 py-4 text-xs text-muted-foreground">
-                No audited operations matched the selected filters.
+                {t("settings.audit.empty")}
               </p>
             ) : (
               <>
@@ -498,13 +507,13 @@ export function ServerSettingsPage({
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5">
                           <span className="font-mono font-semibold">{evt.action}</span>
-                          {evt.outcome === "failed" && <Badge variant="error">failed</Badge>}
+                          {evt.outcome === "failed" && <Badge variant="error">{t("settings.audit.failedBadge")}</Badge>}
                         </div>
                         <Badge variant="mono">{evt.actor}</Badge>
                       </div>
                       <p className="mt-1 text-muted-foreground">{evt.detail}</p>
                       <p className="mt-0.5 font-mono text-[10px] text-muted-foreground">
-                        {evt.target} · {new Date(evt.createdAt).toLocaleString()}
+                        {evt.target} · {formatDateTime(evt.createdAt, i18n.language)}
                       </p>
                     </li>
                   ))}
@@ -519,7 +528,7 @@ export function ServerSettingsPage({
                       disabled={auditQuery.isFetchingNextPage}
                       onClick={() => void auditQuery.fetchNextPage()}
                     >
-                      {auditQuery.isFetchingNextPage ? "Loading…" : "Load older events"}
+                      {auditQuery.isFetchingNextPage ? t("common.loading") : t("settings.audit.loadOlder")}
                     </Button>
                   </div>
                 )}
@@ -529,10 +538,11 @@ export function ServerSettingsPage({
 
           {/* 3. Retire Server Connection */}
           <section className="rounded-lg border border-[#e3b2b9] bg-card p-5">
-            <h2 className="text-sm font-semibold text-[#812231]">Retire server connection</h2>
+            <h2 className="text-sm font-semibold text-[#812231]">{t("settings.retire.title")}</h2>
             <p className="mt-1 text-xs text-muted-foreground">
-              Stops future scheduled backups and removes <strong>{server.name}</strong> from active navigation. Database
-              objects, roles, and existing pgBackRest repositories remain untouched on their hosts.
+              {t("settings.retire.descriptionPrefix")}
+              <strong>{server.name}</strong>
+              {t("settings.retire.descriptionSuffix")}
             </p>
             <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
               <Label htmlFor="confirm-retire" className="cursor-pointer text-xs">
@@ -541,7 +551,7 @@ export function ServerSettingsPage({
                   checked={confirmRetire}
                   onCheckedChange={(c) => setConfirmRetire(Boolean(c))}
                 />
-                Confirm no active jobs are running
+                {t("settings.retire.confirmLabel")}
               </Label>
               <Button
                 type="button"
@@ -550,7 +560,7 @@ export function ServerSettingsPage({
                 disabled={!confirmRetire || retiring}
                 onClick={() => void handleRetire()}
               >
-                {retiring ? "Retiring…" : "Retire server"}
+                {retiring ? t("settings.retire.retiring") : t("settings.retire.retireButton")}
               </Button>
             </div>
           </section>

@@ -1,7 +1,7 @@
 import { createInstance, type Resource } from "i18next";
 import { initReactI18next } from "react-i18next";
-import en from "./locales/en.json";
-import zhCN from "./locales/zh-CN.json";
+import en from "./locales/en.json" with { type: "json" };
+import zhCN from "./locales/zh-CN.json" with { type: "json" };
 
 export const locales = [
   { code: "en", label: "English", translation: en },

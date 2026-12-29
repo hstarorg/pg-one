@@ -3,7 +3,7 @@ package pgbackrest
 import (
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -42,18 +42,14 @@ func ValidateScheduleSpec(spec ScheduleSpec) (*ValidatedSchedule, error) {
 	if len(spec.WeekDays) == 0 {
 		return nil, errors.New("weekDays must specify at least one day of the week (0=Sunday..6=Saturday)")
 	}
-	seen := make(map[int]bool, len(spec.WeekDays))
-	days := make([]int, 0, len(spec.WeekDays))
-	for _, d := range spec.WeekDays {
+	days := slices.Clone(spec.WeekDays)
+	for _, d := range days {
 		if d < 0 || d > 6 {
 			return nil, fmt.Errorf("weekDay %d out of range (must be 0..6)", d)
 		}
-		if !seen[d] {
-			seen[d] = true
-			days = append(days, d)
-		}
 	}
-	sort.Ints(days)
+	slices.Sort(days)
+	days = slices.Compact(days)
 
 	return &ValidatedSchedule{
 		WeekDays:  days,

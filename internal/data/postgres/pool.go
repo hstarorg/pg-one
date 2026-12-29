@@ -3,11 +3,8 @@ package postgres
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -47,12 +44,6 @@ type poolEntry struct {
 	lastUsed time.Time
 }
 
-type caCacheKey struct {
-	path        string
-	modTimeNano int64
-	size        int64
-}
-
 // PooledConn wraps either a pooled *pgxpool.Conn or an unpooled *pgx.Conn fallback.
 type PooledConn struct {
 	poolConn *pgxpool.Conn
@@ -85,22 +76,14 @@ func (c *PooledConn) Release() {
 // PoolManager caches bounded pgx connection pools keyed by server, purpose, database, and config revision,
 // and evicts/closes pools immediately on credential rotation, endpoint update, or server retirement.
 type PoolManager struct {
-	mu      sync.Mutex
-	closed  bool
-	pools   map[poolKey]*poolEntry
-	caPools map[string]struct {
-		key  caCacheKey
-		pool *x509.CertPool
-	}
+	mu     sync.Mutex
+	closed bool
+	pools  map[poolKey]*poolEntry
 }
 
 func NewPoolManager() *PoolManager {
 	return &PoolManager{
 		pools: make(map[poolKey]*poolEntry),
-		caPools: make(map[string]struct {
-			key  caCacheKey
-			pool *x509.CertPool
-		}),
 	}
 }
 
@@ -150,7 +133,7 @@ func (pm *PoolManager) getOrCreatePool(
 	}
 	pm.mu.Unlock()
 
-	tlsCfg, fallbackCfg, err := pm.buildCachedTLSConfigs(ep.Host, ep.TLSMode, ep.CARef)
+	tlsCfg, fallbackCfg, err := buildTLSConfigs(ep.Host, ep.TLSMode, ep.CARef)
 	if err != nil {
 		return nil, err
 	}
@@ -288,61 +271,6 @@ func (pm *PoolManager) ActivePoolCount(serverID string) int {
 	return n
 }
 
-func (pm *PoolManager) buildCachedTLSConfigs(host, tlsMode, caRef string) (*tls.Config, *tls.Config, error) {
-	trimmedCA := strings.TrimSpace(caRef)
-	if (tlsMode == "verify-ca" || tlsMode == "verify-full") && trimmedCA != "" {
-		roots, err := pm.loadCachedCACertPool(trimmedCA)
-		if err != nil {
-			return nil, nil, err
-		}
-		return buildTLSConfigsWithRoots(host, tlsMode, roots)
-	}
-	return buildTLSConfigs(host, tlsMode, caRef)
-}
-
-func (pm *PoolManager) loadCachedCACertPool(caPath string) (*x509.CertPool, error) {
-	info, err := os.Stat(caPath)
-	if err != nil {
-		return nil, fmt.Errorf("read CA certificate %q: %v", caPath, sanitizeError(err))
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("CA file %q must be a regular PEM file", caPath)
-	}
-	if info.Size() <= 0 || info.Size() > maxCACertFileBytes {
-		return nil, fmt.Errorf("CA file %q exceeds maximum 2 MiB size", caPath)
-	}
-	ck := caCacheKey{
-		path:        caPath,
-		modTimeNano: info.ModTime().UnixNano(),
-		size:        info.Size(),
-	}
-
-	pm.mu.Lock()
-	if cached, ok := pm.caPools[caPath]; ok && cached.key == ck {
-		pool := cached.pool
-		pm.mu.Unlock()
-		return pool, nil
-	}
-	pm.mu.Unlock()
-
-	pemBytes, err := readBoundedRegularFile(caPath, maxCACertFileBytes)
-	if err != nil {
-		return nil, fmt.Errorf("read CA certificate %q: %v", caPath, sanitizeError(err))
-	}
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(pemBytes) {
-		return nil, fmt.Errorf("CA file %q does not contain valid PEM certificates", caPath)
-	}
-
-	pm.mu.Lock()
-	pm.caPools[caPath] = struct {
-		key  caCacheKey
-		pool *x509.CertPool
-	}{key: ck, pool: roots}
-	pm.mu.Unlock()
-	return roots, nil
-}
-
 func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -382,23 +310,6 @@ func dialStandaloneConn(ctx context.Context, ep Endpoint, appName string, dialTi
 		connCfg.RuntimeParams["application_name"] = appName
 	}
 	return pgx.ConnectConfig(ctx, connCfg)
-}
-
-func acquireConn(
-	ctx context.Context,
-	pm *PoolManager,
-	ep Endpoint,
-	appName string,
-	dialTimeout time.Duration,
-) (*PooledConn, error) {
-	if pm != nil {
-		return pm.Acquire(ctx, ep, appName, dialTimeout)
-	}
-	conn, err := dialStandaloneConn(ctx, ep, appName, dialTimeout)
-	if err != nil {
-		return nil, err
-	}
-	return &PooledConn{rawConn: conn}, nil
 }
 
 func makePoolKey(ep Endpoint, appName string) poolKey {

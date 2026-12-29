@@ -2,10 +2,7 @@ package data
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
-	"fmt"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -34,13 +31,21 @@ func NewAuditStore(db *sql.DB) *AuditStore {
 	return &AuditStore{db: db}
 }
 
-func (s *AuditStore) Append(ctx context.Context, evt AuditEventRecord) (AuditEventRecord, error) {
+type dbExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+const auditSelectSQL = `
+	SELECT
+		id, COALESCE(server_id, ''), COALESCE(database_id, ''), COALESCE(job_id, ''),
+		actor_type, actor_name, action, outcome,
+		target, COALESCE(target_snapshot, ''), detail, created_at
+	FROM audit_events
+`
+
+func insertAuditExec(ctx context.Context, exec dbExecer, evt AuditEventRecord) (AuditEventRecord, error) {
 	if evt.ID == "" {
-		id, err := newAuditEventID()
-		if err != nil {
-			return AuditEventRecord{}, err
-		}
-		evt.ID = id
+		evt.ID = newPrefixedHexID("aud_")
 	}
 	if evt.ActorType == "" {
 		evt.ActorType = "admin"
@@ -54,8 +59,7 @@ func (s *AuditStore) Append(ctx context.Context, evt AuditEventRecord) (AuditEve
 	if evt.CreatedAt.IsZero() {
 		evt.CreatedAt = time.Now().UTC()
 	}
-
-	_, err := s.db.ExecContext(ctx, `
+	_, err := exec.ExecContext(ctx, `
 		INSERT INTO audit_events (
 			id, server_id, database_id, job_id,
 			actor_type, actor_name, action, outcome,
@@ -73,9 +77,13 @@ func (s *AuditStore) Append(ctx context.Context, evt AuditEventRecord) (AuditEve
 		evt.Target,
 		nullableString(evt.TargetSnapshot),
 		evt.Detail,
-		evt.CreatedAt.UnixMilli(),
+		evt.CreatedAt.UTC().UnixMilli(),
 	)
 	return evt, err
+}
+
+func (s *AuditStore) Append(ctx context.Context, evt AuditEventRecord) (AuditEventRecord, error) {
+	return insertAuditExec(ctx, s.db, evt)
 }
 
 type AuditEventFilter struct {
@@ -89,14 +97,6 @@ type AuditEventPage struct {
 	Events     []AuditEventRecord
 	HasMore    bool
 	NextCursor string
-}
-
-func (s *AuditStore) ListByServer(ctx context.Context, serverID string, limit int) ([]AuditEventRecord, error) {
-	page, err := s.ListByServerPage(ctx, serverID, AuditEventFilter{Limit: limit})
-	if err != nil {
-		return nil, err
-	}
-	return page.Events, nil
 }
 
 func (s *AuditStore) ListByServerPage(
@@ -130,46 +130,15 @@ func (s *AuditStore) ListByServerPage(
 	}
 	args = append(args, limit+1)
 
-	query := `
-		SELECT
-			id, COALESCE(server_id, ''), COALESCE(database_id, ''), COALESCE(job_id, ''),
-			actor_type, actor_name, action, outcome,
-			target, COALESCE(target_snapshot, ''), detail, created_at
-		FROM audit_events
-		WHERE ` + strings.Join(clauses, " AND ") + `
-		ORDER BY created_at DESC, id DESC
-		LIMIT ?
-	`
+	query := auditSelectSQL + " WHERE " + strings.Join(clauses, " AND ") + " ORDER BY created_at DESC, id DESC LIMIT ?"
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return AuditEventPage{}, err
 	}
 	defer rows.Close()
 
-	out := make([]AuditEventRecord, 0, limit+1)
-	for rows.Next() {
-		var rec AuditEventRecord
-		var createdMs int64
-		if err := rows.Scan(
-			&rec.ID,
-			&rec.ServerID,
-			&rec.DatabaseID,
-			&rec.JobID,
-			&rec.ActorType,
-			&rec.ActorName,
-			&rec.Action,
-			&rec.Outcome,
-			&rec.Target,
-			&rec.TargetSnapshot,
-			&rec.Detail,
-			&createdMs,
-		); err != nil {
-			return AuditEventPage{}, err
-		}
-		rec.CreatedAt = time.UnixMilli(createdMs).UTC()
-		out = append(out, rec)
-	}
-	if err := rows.Err(); err != nil {
+	out, err := scanAuditRows(rows, limit+1)
+	if err != nil {
 		return AuditEventPage{}, err
 	}
 
@@ -189,37 +158,23 @@ func (s *AuditStore) ListByServerPage(
 }
 
 func (s *AuditStore) ListByJob(ctx context.Context, serverID, jobID string) ([]AuditEventRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT
-			id, COALESCE(server_id, ''), COALESCE(database_id, ''), COALESCE(job_id, ''),
-			actor_type, actor_name, action, outcome,
-			target, COALESCE(target_snapshot, ''), detail, created_at
-		FROM audit_events
-		WHERE server_id = ? AND job_id = ?
-		ORDER BY created_at ASC, id ASC
-	`, serverID, jobID)
+	rows, err := s.db.QueryContext(ctx, auditSelectSQL+` WHERE server_id = ? AND job_id = ? ORDER BY created_at ASC, id ASC`, serverID, jobID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	return scanAuditRows(rows, 0)
+}
 
-	out := make([]AuditEventRecord, 0)
+func scanAuditRows(rows *sql.Rows, capHint int) ([]AuditEventRecord, error) {
+	out := make([]AuditEventRecord, 0, max(0, capHint))
 	for rows.Next() {
 		var rec AuditEventRecord
 		var createdMs int64
 		if err := rows.Scan(
-			&rec.ID,
-			&rec.ServerID,
-			&rec.DatabaseID,
-			&rec.JobID,
-			&rec.ActorType,
-			&rec.ActorName,
-			&rec.Action,
-			&rec.Outcome,
-			&rec.Target,
-			&rec.TargetSnapshot,
-			&rec.Detail,
-			&createdMs,
+			&rec.ID, &rec.ServerID, &rec.DatabaseID, &rec.JobID,
+			&rec.ActorType, &rec.ActorName, &rec.Action, &rec.Outcome,
+			&rec.Target, &rec.TargetSnapshot, &rec.Detail, &createdMs,
 		); err != nil {
 			return nil, err
 		}
@@ -227,12 +182,4 @@ func (s *AuditStore) ListByJob(ctx context.Context, serverID, jobID string) ([]A
 		out = append(out, rec)
 	}
 	return out, rows.Err()
-}
-
-func newAuditEventID() (string, error) {
-	buf := make([]byte, 8)
-	if _, err := rand.Read(buf); err != nil {
-		return "", fmt.Errorf("generate audit event id: %w", err)
-	}
-	return "aud_" + hex.EncodeToString(buf), nil
 }

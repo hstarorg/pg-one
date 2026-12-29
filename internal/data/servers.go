@@ -45,22 +45,22 @@ func NewServerStore(db *sql.DB) *ServerStore {
 	return &ServerStore{db: db}
 }
 
+const serverSelectSQL = `
+	SELECT
+		srv.id, srv.name, srv.host, srv.port, srv.maintenance_database,
+		srv.tls_mode, COALESCE(srv.ca_ref, ''), COALESCE(srv.system_identifier, ''),
+		COALESCE(srv.pg_version, ''), COALESCE(srv.probe_json, ''),
+		srv.target_revision, srv.created_at, srv.updated_at,
+		adm.id, adm.username, adm.credential_ciphertext, adm.revision, adm.updated_at,
+		COALESCE(qry.id, ''), COALESCE(qry.username, ''), COALESCE(qry.credential_ciphertext, ''),
+		COALESCE(qry.revision, 0), COALESCE(qry.updated_at, 0)
+	FROM servers srv
+	JOIN server_connections adm ON adm.server_id = srv.id AND adm.purpose = 'admin'
+	LEFT JOIN server_connections qry ON qry.server_id = srv.id AND qry.purpose = 'query'
+`
+
 func (s *ServerStore) ListActive(ctx context.Context) ([]ServerRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT
-			srv.id, srv.name, srv.host, srv.port, srv.maintenance_database,
-			srv.tls_mode, COALESCE(srv.ca_ref, ''), COALESCE(srv.system_identifier, ''),
-			COALESCE(srv.pg_version, ''), COALESCE(srv.probe_json, ''),
-			srv.target_revision, srv.created_at, srv.updated_at,
-			adm.id, adm.username, adm.credential_ciphertext, adm.revision, adm.updated_at,
-			COALESCE(qry.id, ''), COALESCE(qry.username, ''), COALESCE(qry.credential_ciphertext, ''),
-			COALESCE(qry.revision, 0), COALESCE(qry.updated_at, 0)
-		FROM servers srv
-		JOIN server_connections adm ON adm.server_id = srv.id AND adm.purpose = 'admin'
-		LEFT JOIN server_connections qry ON qry.server_id = srv.id AND qry.purpose = 'query'
-		WHERE srv.retired_at IS NULL
-		ORDER BY srv.created_at ASC, srv.id ASC
-	`)
+	rows, err := s.db.QueryContext(ctx, serverSelectSQL+` WHERE srv.retired_at IS NULL ORDER BY srv.created_at ASC, srv.id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -108,20 +108,7 @@ func (s *ServerStore) ListRetired(ctx context.Context) ([]RetiredServer, error) 
 }
 
 func (s *ServerStore) GetActive(ctx context.Context, id string) (ServerRecord, bool, error) {
-	row := s.db.QueryRowContext(ctx, `
-		SELECT
-			srv.id, srv.name, srv.host, srv.port, srv.maintenance_database,
-			srv.tls_mode, COALESCE(srv.ca_ref, ''), COALESCE(srv.system_identifier, ''),
-			COALESCE(srv.pg_version, ''), COALESCE(srv.probe_json, ''),
-			srv.target_revision, srv.created_at, srv.updated_at,
-			adm.id, adm.username, adm.credential_ciphertext, adm.revision, adm.updated_at,
-			COALESCE(qry.id, ''), COALESCE(qry.username, ''), COALESCE(qry.credential_ciphertext, ''),
-			COALESCE(qry.revision, 0), COALESCE(qry.updated_at, 0)
-		FROM servers srv
-		JOIN server_connections adm ON adm.server_id = srv.id AND adm.purpose = 'admin'
-		LEFT JOIN server_connections qry ON qry.server_id = srv.id AND qry.purpose = 'query'
-		WHERE srv.id = ? AND srv.retired_at IS NULL
-	`, id)
+	row := s.db.QueryRowContext(ctx, serverSelectSQL+` WHERE srv.id = ? AND srv.retired_at IS NULL`, id)
 
 	rec, err := scanServerRow(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -134,20 +121,7 @@ func (s *ServerStore) GetActive(ctx context.Context, id string) (ServerRecord, b
 }
 
 func (s *ServerStore) GetAny(ctx context.Context, id string) (ServerRecord, bool, error) {
-	row := s.db.QueryRowContext(ctx, `
-		SELECT
-			srv.id, srv.name, srv.host, srv.port, srv.maintenance_database,
-			srv.tls_mode, COALESCE(srv.ca_ref, ''), COALESCE(srv.system_identifier, ''),
-			COALESCE(srv.pg_version, ''), COALESCE(srv.probe_json, ''),
-			srv.target_revision, srv.created_at, srv.updated_at,
-			adm.id, adm.username, adm.credential_ciphertext, adm.revision, adm.updated_at,
-			COALESCE(qry.id, ''), COALESCE(qry.username, ''), COALESCE(qry.credential_ciphertext, ''),
-			COALESCE(qry.revision, 0), COALESCE(qry.updated_at, 0)
-		FROM servers srv
-		JOIN server_connections adm ON adm.server_id = srv.id AND adm.purpose = 'admin'
-		LEFT JOIN server_connections qry ON qry.server_id = srv.id AND qry.purpose = 'query'
-		WHERE srv.id = ?
-	`, id)
+	row := s.db.QueryRowContext(ctx, serverSelectSQL+` WHERE srv.id = ?`, id)
 
 	rec, err := scanServerRow(row)
 	if errors.Is(err, sql.ErrNoRows) {

@@ -76,179 +76,19 @@ func writeFakePGData(t *testing.T, systemIdentifier string) string {
 	return pgData
 }
 
-// buildFakePGBackRestExecutable writes a stateful POSIX python3/sh pgbackrest simulator that parses
-// the rendered pgbackrest.conf INI file, persists stanza state & backup sets (with retention-full
-// pruning, full/diff parent chains, configurable WAL archive check failures, and slow sleep for
-// cancel tests), and outputs authentic `pgbackrest info --output=json`.
+// buildFakePGBackRestExecutable copies the shared POSIX python3 pgBackRest simulator into stateDir
+// so state files, FAIL_STAGE, and BACKUP_SLEEP_SEC resolve inside stateDir automatically.
 func buildFakePGBackRestExecutable(t *testing.T, stateDir string) string {
 	t.Helper()
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	script, err := os.ReadFile("testdata/fake-pgbackrest.py")
+	if err != nil {
+		t.Fatal(err)
+	}
 	binPath := filepath.Join(stateDir, "fake-pgbackrest")
-	script := `#!/usr/bin/env python3
-import json, os, sys, time
-
-state_root = os.environ.get("FAKE_PGBR_STATE_DIR", "` + stateDir + `")
-args = sys.argv[1:]
-
-if "version" in args:
-    print("pgBackRest 2.53.1")
-    sys.exit(0)
-
-config_path = ""
-stanza = ""
-btype = "full"
-cmd = ""
-for a in args:
-    if a.startswith("--config="):
-        config_path = a.split("=", 1)[1]
-    elif a.startswith("--stanza="):
-        stanza = a.split("=", 1)[1]
-    elif a.startswith("--type="):
-        btype = a.split("=", 1)[1]
-    elif not a.startswith("--"):
-        cmd = a
-
-cfg = {}
-if config_path and os.path.exists(config_path):
-    with open(config_path, "r") as f:
-        for line in f:
-            line = line.strip()
-            if "=" in line and not line.startswith("["):
-                k, v = line.split("=", 1)
-                cfg[k.strip()] = v.strip()
-
-repo_type = cfg.get("repo1-type", "posix")
-repo_key = cfg.get("repo1-path", "/default")
-if repo_type == "s3":
-    if not cfg.get("repo1-s3-bucket"):
-        sys.stderr.write("ERROR: [037]: missing s3 bucket\n")
-        sys.exit(37)
-    repo_key = "s3_" + cfg.get("repo1-s3-bucket", "") + "_" + cfg.get("repo1-path", "").replace("/", "_")
-else:
-    repo_key = "disk_" + repo_key.replace("/", "_")
-
-retention_full = int(cfg.get("repo1-retention-full", "2"))
-db_file = os.path.join(state_root, f"{stanza}__{repo_key}.json")
-
-def load_state():
-    if os.path.exists(db_file):
-        with open(db_file, "r") as f:
-            return json.load(f)
-    return {"created": False, "backups": [], "seq": 0}
-
-def save_state(st):
-    with open(db_file, "w") as f:
-        json.dump(st, f)
-
-fail_flag = os.path.join(state_root, "FAIL_STAGE")
-fail_stage = ""
-if os.path.exists(fail_flag):
-    with open(fail_flag, "r") as f:
-        fail_stage = f.read().strip()
-
-sleep_flag = os.path.join(state_root, "BACKUP_SLEEP_SEC")
-sleep_sec = 0.0
-if os.path.exists(sleep_flag):
-    with open(sleep_flag, "r") as f:
-        try:
-            sleep_sec = float(f.read().strip())
-        except Exception:
-            sleep_sec = 0.0
-
-st = load_state()
-
-if cmd == "stanza-create":
-    if fail_stage == "stanza_create":
-        sys.stderr.write("ERROR: [039]: repository permission denied repo1-s3-key-secret=TOPSECRET123\n")
-        sys.exit(39)
-    st["created"] = True
-    save_state(st)
-    sys.exit(0)
-
-if cmd == "check":
-    if not st["created"]:
-        sys.stderr.write("ERROR: [055]: stanza has not been created\n")
-        sys.exit(55)
-    if fail_stage == "archive_check":
-        sys.stderr.write("ERROR: [082]: WAL segment 000000010000000100000009 was not archived before the 60000ms timeout\n")
-        sys.exit(82)
-    sys.exit(0)
-
-if cmd == "backup":
-    if not st["created"]:
-        sys.stderr.write("ERROR: [055]: stanza missing\n")
-        sys.exit(55)
-    if sleep_sec > 0:
-        time.sleep(sleep_sec)
-    if fail_stage == "backup":
-        sys.stderr.write("ERROR: [042]: disk write failure during backup\n")
-        sys.exit(42)
-    st["seq"] += 1
-    now_sec = int(time.time())
-    fulls = [b for b in st["backups"] if b["type"] == "full"]
-    actual_type = btype
-    prior = ""
-    if actual_type == "diff":
-        if not fulls:
-            actual_type = "full"
-        else:
-            prior = fulls[-1]["label"]
-    suffix = "F" if actual_type == "full" else "D"
-    base_ts = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now_sec)) + f"{st['seq']:02d}"
-    label = f"{base_ts}F" if actual_type == "full" else f"{prior}_{base_ts}D"
-    entry = {
-        "label": label,
-        "type": actual_type,
-        "prior": prior,
-        "error": False,
-        "timestamp": {"start": now_sec, "stop": now_sec + 1},
-        "info": {
-            "size": 104857600,
-            "repository": {
-                "size": 52428800 if actual_type == "full" else 8388608,
-                "delta": 52428800 if actual_type == "full" else 8388608,
-            },
-        },
-        "archive": {
-            "start": f"0000000100000001000000{st['seq']:02X}",
-            "stop": f"0000000100000001000000{st['seq']:02X}",
-        },
-    }
-    st["backups"].append(entry)
-    # Enforce retention-full count pruning (remove oldest fulls and any diffs depending on them)
-    current_fulls = [b for b in st["backups"] if b["type"] == "full"]
-    if len(current_fulls) > retention_full:
-        keep_full_labels = set(b["label"] for b in current_fulls[-retention_full:])
-        pruned = []
-        for b in st["backups"]:
-            if b["type"] == "full" and b["label"] in keep_full_labels:
-                pruned.append(b)
-            elif b["type"] != "full" and b.get("prior") in keep_full_labels:
-                pruned.append(b)
-        st["backups"] = pruned
-    save_state(st)
-    sys.exit(0)
-
-if cmd == "info":
-    code = 0 if st["created"] else 1
-    msg = "ok" if st["created"] else "missing stanza path"
-    payload = [{
-        "name": stanza,
-        "cipher": "none",
-        "status": {"code": code, "message": msg},
-        "db": [{"id": 1, "system-id": 7100200300400500600, "version": 180000}],
-        "archive": [{"id": "18-1", "min": "000000010000000100000001", "max": "0000000100000001000000FF"}],
-        "backup": st["backups"],
-    }]
-    print(json.dumps(payload))
-    sys.exit(0)
-
-sys.stderr.write(f"unknown command: {cmd}\n")
-sys.exit(2)
-`
-	if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
+	if err := os.WriteFile(binPath, script, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return binPath
@@ -292,27 +132,8 @@ func TestBackupsAgentPullEndToEndLifecycleIntegration(t *testing.T) {
 	sessionCookie := bootstrapSignedInAdmin(t, ts)
 
 	// Register two distinct servers to verify strict per-server agent token isolation.
-	createServer := func(name string) biz.Server {
-		resp, body := ts.RequestJSON(http.MethodPost, "/api/v1/servers", biz.CreateServerRequest{
-			Name:                name,
-			Host:                pg.Host,
-			Port:                pg.Port,
-			MaintenanceDatabase: pg.Database,
-			TLSMode:             "disable",
-			AdminUsername:       pg.AdminUser,
-			AdminPassword:       pg.AdminPassword,
-		}, sessionCookie)
-		if resp.StatusCode != http.StatusCreated {
-			t.Fatalf("create server %s = %d: %s", name, resp.StatusCode, string(body))
-		}
-		var srv biz.Server
-		if err := json.Unmarshal(body, &srv); err != nil {
-			t.Fatal(err)
-		}
-		return srv
-	}
-	srvA := createServer("Prod Backup Primary")
-	srvB := createServer("Analytics Secondary")
+	srvA := registerTestServer(t, ts, pg, sessionCookie, "Prod Backup Primary", false)
+	srvB := registerTestServer(t, ts, pg, sessionCookie, "Analytics Secondary", false)
 
 	sysID := ""
 	if srvA.Probe != nil {
@@ -776,20 +597,7 @@ func TestBackupsCompletionRetryWALTransitionsAndReconciliationUnblockIntegration
 	ts := NewTestServer(t, "", nil)
 	cookie := bootstrapSignedInAdmin(t, ts)
 
-	resp, body := ts.RequestJSON(http.MethodPost, "/api/v1/servers", biz.CreateServerRequest{
-		Name:                "Resilience Backup Primary",
-		Host:                pg.Host,
-		Port:                pg.Port,
-		MaintenanceDatabase: pg.Database,
-		TLSMode:             "disable",
-		AdminUsername:       pg.AdminUser,
-		AdminPassword:       pg.AdminPassword,
-	}, cookie)
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create server = %d: %s", resp.StatusCode, string(body))
-	}
-	var srv biz.Server
-	_ = json.Unmarshal(body, &srv)
+	srv := registerTestServer(t, ts, pg, cookie, "Resilience Backup Primary", false)
 
 	sysID := ""
 	if srv.Probe != nil {
@@ -799,7 +607,7 @@ func TestBackupsCompletionRetryWALTransitionsAndReconciliationUnblockIntegration
 	fakeStateDir := filepath.Join(t.TempDir(), "fake-pgbr")
 	fakeBin := buildFakePGBackRestExecutable(t, fakeStateDir)
 
-	resp, body = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/agent-token", srv.ID), nil, cookie)
+	resp, body := ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/backup/agent-token", srv.ID), nil, cookie)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("issue token = %d: %s", resp.StatusCode, string(body))
 	}

@@ -1,4 +1,5 @@
 import { Link } from "react-router";
+import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
 import { formatServerAddress, serverPath, useRetiredServers, type ManagedServer } from "./api";
 
@@ -45,23 +46,13 @@ export function ServersPage({ servers, currentServerId }: { servers: ManagedServ
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-semibold wrap-anywhere">{server.name}</span>
-                      {server.probe?.pgVersion && (
-                        <span className="rounded border border-border bg-[#fbfbf9] px-2 py-0.5 font-mono text-xs text-muted-foreground">
-                          {server.probe.pgVersion}
-                        </span>
-                      )}
+                      {server.probe?.pgVersion && <Badge variant="mono">{server.probe.pgVersion}</Badge>}
                       {server.probe?.overall === "error" ? (
-                        <span className="rounded border border-[#e3b2b9] bg-[#fcf0f1] px-2 py-0.5 text-xs font-medium text-[#812231]">
-                          Connection issue
-                        </span>
+                        <Badge variant="error">Connection issue</Badge>
                       ) : server.probe?.overall === "ok" ? (
-                        <span className="rounded border border-[#a9d5ba] bg-[#edf8f1] px-2 py-0.5 text-xs font-medium text-[#1b6539]">
-                          Connected
-                        </span>
+                        <Badge variant="ok">Connected</Badge>
                       ) : (
-                        <span className="rounded border border-border bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">
-                          Registered
-                        </span>
+                        <Badge variant="neutral">Registered</Badge>
                       )}
                     </div>
                     <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-xs text-muted-foreground">

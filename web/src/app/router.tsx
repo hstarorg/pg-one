@@ -162,70 +162,36 @@ export function AppRouter() {
             {/* Server-scoped module routes */}
             <Route
               path="/servers/:serverId"
-              element={
-                routeServer ? (
-                  <ServerHomePage server={routeServer} onServerUpdated={upsertCachedServer} />
-                ) : (
-                  <Navigate to="/servers" replace />
-                )
-              }
-            />
-            <Route
-              path="/servers/:serverId/databases"
-              element={routeServer ? <CatalogExplorerPage server={routeServer} /> : <Navigate to="/servers" replace />}
-            />
-            <Route
-              path="/servers/:serverId/databases/:databaseId"
-              element={routeServer ? <CatalogExplorerPage server={routeServer} /> : <Navigate to="/servers" replace />}
-            />
-            <Route
-              path="/servers/:serverId/databases/:databaseId/relations/:relationOid"
-              element={routeServer ? <CatalogExplorerPage server={routeServer} /> : <Navigate to="/servers" replace />}
-            />
-            <Route
-              path="/servers/:serverId/roles"
-              element={routeServer ? <RolesPage server={routeServer} /> : <Navigate to="/servers" replace />}
-            />
-            <Route
-              path="/servers/:serverId/roles/:roleOid"
-              element={routeServer ? <RolesPage server={routeServer} /> : <Navigate to="/servers" replace />}
-            />
-            <Route
-              path="/servers/:serverId/sql"
-              element={routeServer ? <SqlWorkbenchPage server={routeServer} servers={servers} /> : <Navigate to="/servers" replace />}
-            />
-            <Route
-              path="/servers/:serverId/tickets"
-              element={routeServer ? <TicketsPage server={routeServer} /> : <Navigate to="/servers" replace />}
-            />
-            <Route
-              path="/servers/:serverId/tickets/new"
-              element={
-                routeServer ? <TicketsPage server={routeServer} createMode /> : <Navigate to="/servers" replace />
-              }
-            />
-            <Route
-              path="/servers/:serverId/tickets/:ticketId"
-              element={routeServer ? <TicketsPage server={routeServer} /> : <Navigate to="/servers" replace />}
-            />
-            <Route
-              path="/servers/:serverId/backups"
-              element={routeServer ? <BackupsPage server={routeServer} /> : <Navigate to="/servers" replace />}
-            />
-            <Route
-              path="/servers/:serverId/settings"
-              element={
-                routeServer ? (
+              element={routeServer ? <Outlet /> : <Navigate to="/servers" replace />}
+            >
+              <Route
+                index
+                element={<ServerHomePage server={routeServer!} onServerUpdated={upsertCachedServer} />}
+              />
+              <Route path="databases" element={<CatalogExplorerPage server={routeServer!} />} />
+              <Route path="databases/:databaseId" element={<CatalogExplorerPage server={routeServer!} />} />
+              <Route
+                path="databases/:databaseId/relations/:relationOid"
+                element={<CatalogExplorerPage server={routeServer!} />}
+              />
+              <Route path="roles" element={<RolesPage server={routeServer!} />} />
+              <Route path="roles/:roleOid" element={<RolesPage server={routeServer!} />} />
+              <Route path="sql" element={<SqlWorkbenchPage server={routeServer!} servers={servers} />} />
+              <Route path="tickets" element={<TicketsPage server={routeServer!} />} />
+              <Route path="tickets/new" element={<TicketsPage server={routeServer!} createMode />} />
+              <Route path="tickets/:ticketId" element={<TicketsPage server={routeServer!} />} />
+              <Route path="backups" element={<BackupsPage server={routeServer!} />} />
+              <Route
+                path="settings"
+                element={
                   <ServerSettingsPage
-                    server={routeServer}
+                    server={routeServer!}
                     onUpdated={upsertCachedServer}
                     onRetired={removeCachedServer}
                   />
-                ) : (
-                  <Navigate to="/servers" replace />
-                )
-              }
-            />
+                }
+              />
+            </Route>
           </Route>
 
           <Route path="*" element={<Navigate to={home} replace />} />

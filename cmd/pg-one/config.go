@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"net/url"
 	"os"
@@ -21,14 +22,8 @@ type config struct {
 }
 
 func readConfig() (config, error) {
-	addr := os.Getenv("PGONE_ADDR")
-	if addr == "" {
-		addr = "127.0.0.1:5000"
-	}
-	dataDir := os.Getenv("PGONE_DATA_DIR")
-	if dataDir == "" {
-		dataDir = ".pg-one"
-	}
+	addr := cmp.Or(os.Getenv("PGONE_ADDR"), "127.0.0.1:5000")
+	dataDir := cmp.Or(os.Getenv("PGONE_DATA_DIR"), ".pg-one")
 	publicOrigin := strings.TrimSuffix(os.Getenv("PGONE_PUBLIC_ORIGIN"), "/")
 	if publicOrigin != "" {
 		u, err := url.Parse(publicOrigin)

@@ -76,8 +76,6 @@ export interface TicketItem {
   title: string;
   reason: string;
   sqlText: string;
-  rollbackSql?: string;
-  parentTicketNumber?: number;
   config: TicketConfig;
   reviewFindings: SqlReviewFinding[];
   revision: number;
@@ -128,8 +126,6 @@ export interface CreateTicketPayload {
   title: string;
   reason: string;
   sqlText: string;
-  rollbackSql?: string;
-  parentTicketNumber?: number;
   config: TicketConfig;
   asDraft?: boolean;
   confirmWarnings?: boolean;
@@ -142,7 +138,6 @@ export interface UpdateDraftTicketPayload {
   title: string;
   reason: string;
   sqlText: string;
-  rollbackSql?: string;
   config: TicketConfig;
   revision: number;
 }

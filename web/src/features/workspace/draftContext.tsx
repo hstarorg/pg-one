@@ -9,8 +9,6 @@ export interface TicketDraftSeed {
   title?: string;
   reason?: string;
   sqlText: string;
-  rollbackSql?: string;
-  parentTicketNumber?: number;
 }
 
 export interface SqlWorkbenchDraft {

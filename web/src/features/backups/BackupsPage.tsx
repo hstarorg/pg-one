@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { errorMessage } from "@/shared/api/client";
 import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
@@ -9,22 +9,21 @@ import { Input } from "@/shared/ui/input";
 import { Label } from "@/shared/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/select";
 import { Textarea } from "@/shared/ui/textarea";
+import { TicketStatusBadge } from "../servers/ServerHomePage";
 import type { ManagedServer } from "../servers/api";
+import { cancelServerJob, reconcileServerJob } from "../tickets/api";
 import {
-  cancelBackupJob,
   formatBytes,
   formatRepositoryLocation,
   getServerBackupOverview,
   issueBackupAgentToken,
   listServerBackupRunsPage,
-  reconcileBackupJob,
   recordBackupRestoreDrill,
   saveBackupRepository,
   saveBackupSchedules,
   triggerManualBackupRun,
   verifyBackupRepository,
   type BackupRunItem,
-  type BackupRunStatus,
   type BackupSetItem,
   type IssueAgentTokenResponse,
 } from "./api";
@@ -61,51 +60,22 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
   const sets = overview?.sets ?? [];
   const baseRuns = overview?.runs ?? [];
 
-  const [olderRuns, setOlderRuns] = useState<{
-    serverId: string;
-    baseTopId: string;
-    runs: BackupRunItem[];
-    hasMore: boolean;
-    nextCursor?: string;
-  } | null>(null);
-  const [loadingOlderRuns, setLoadingOlderRuns] = useState(false);
-
-  const baseTopRunId = baseRuns[0]?.id ?? "";
-  const validOlderRuns =
-    olderRuns && olderRuns.serverId === server.id && olderRuns.baseTopId === baseTopRunId ? olderRuns : null;
+  const olderRunsQuery = useInfiniteQuery({
+    queryKey: ["backups", server.id, "older-runs", baseRuns[0]?.id] as const,
+    initialPageParam: overview?.runsNextCursor,
+    queryFn: ({ pageParam, signal }) => listServerBackupRunsPage(server.id, { cursor: pageParam, limit: 30 }, signal),
+    getNextPageParam: (last) => (last.hasMore ? last.nextCursor : undefined),
+    enabled: false,
+  });
 
   const runs = useMemo(() => {
-    if (!validOlderRuns || validOlderRuns.runs.length === 0) return baseRuns;
+    const extra = olderRunsQuery.data?.pages.flatMap((p) => p.runs) ?? [];
+    if (extra.length === 0) return baseRuns;
     const seen = new Set(baseRuns.map((r) => r.id));
-    return [...baseRuns, ...validOlderRuns.runs.filter((r) => !seen.has(r.id))];
-  }, [baseRuns, validOlderRuns]);
+    return [...baseRuns, ...extra.filter((r) => !seen.has(r.id))];
+  }, [baseRuns, olderRunsQuery.data]);
 
-  const runsHasMore = validOlderRuns ? validOlderRuns.hasMore : Boolean(overview?.runsHasMore);
-  const runsNextCursor = validOlderRuns ? validOlderRuns.nextCursor : overview?.runsNextCursor;
-
-  async function handleLoadOlderRuns() {
-    if (!runsNextCursor || loadingOlderRuns) return;
-    setLoadingOlderRuns(true);
-    try {
-      const nextPage = await listServerBackupRunsPage(server.id, {
-        cursor: runsNextCursor,
-        limit: 30,
-      });
-      setOlderRuns((prev) => {
-        const existing =
-          prev && prev.serverId === server.id && prev.baseTopId === baseTopRunId ? prev.runs : [];
-        return {
-          serverId: server.id,
-          baseTopId: baseTopRunId,
-          runs: [...existing, ...nextPage.runs],
-          hasMore: nextPage.hasMore,
-          nextCursor: nextPage.nextCursor,
-        };
-      });
-    } finally {
-      setLoadingOlderRuns(false);
-    }
-  }
+  const runsHasMore = olderRunsQuery.data ? Boolean(olderRunsQuery.hasNextPage) : Boolean(overview?.runsHasMore);
 
   const [bannerError, setBannerError] = useState("");
   const [busyAction, setBusyAction] = useState<string>("");
@@ -320,7 +290,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
     setBusyAction(`cancel-${run.id}`);
     setBannerError("");
     try {
-      await cancelBackupJob(server.id, run.jobId);
+      await cancelServerJob(server.id, run.jobId);
       await refreshOverview();
     } catch (cause) {
       setBannerError(errorMessage(cause));
@@ -370,7 +340,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
     setBusyAction("reconcile");
     setReconcileError("");
     try {
-      await reconcileBackupJob(server.id, reconcileRun.jobId, {
+      await reconcileServerJob(server.id, reconcileRun.jobId, {
         outcome: reconcileOutcome,
         note: reconcileNote.trim(),
       });
@@ -779,7 +749,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                       <Badge variant="mono">{formatRunTitle(run)}</Badge>
                       <span className="text-muted-foreground">via {run.source}</span>
                     </div>
-                    <RunStatusBadge status={run.status} />
+                    <TicketStatusBadge status={run.status} />
                   </div>
 
                   <p className="mt-1 font-mono text-[11px] text-muted-foreground">
@@ -849,10 +819,10 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                 variant="outline"
                 size="xs"
                 className="w-full"
-                disabled={loadingOlderRuns}
-                onClick={() => void handleLoadOlderRuns()}
+                disabled={olderRunsQuery.isFetching}
+                onClick={() => void olderRunsQuery.fetchNextPage()}
               >
-                {loadingOlderRuns ? "Loading…" : "Load older runs"}
+                {olderRunsQuery.isFetching ? "Loading…" : "Load older runs"}
               </Button>
             </div>
           )}
@@ -1178,73 +1148,65 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
               </Button>
             </div>
 
-            {/* Full Schedule Row */}
-            <div className="grid gap-2.5 rounded-md border border-border p-3.5">
-              <div className="flex items-center justify-between gap-2">
-                <Label htmlFor="sched-full-on" className="flex cursor-pointer items-center gap-2 font-semibold">
-                  <Checkbox
-                    id="sched-full-on"
-                    checked={fullEnabled}
-                    onCheckedChange={(c) => setFullEnabled(Boolean(c))}
+            {[
+              {
+                key: "full",
+                checkboxId: "sched-full-on",
+                title: "Full backup schedule",
+                timeLabel: "Full backup local time",
+                enabled: fullEnabled,
+                setEnabled: setFullEnabled,
+                time: fullTime,
+                setTime: setFullTime,
+                days: fullDays,
+                setDays: setFullDays,
+              },
+              {
+                key: "diff",
+                checkboxId: "sched-diff-on",
+                title: "Differential backup schedule",
+                timeLabel: "Differential backup local time",
+                enabled: diffEnabled,
+                setEnabled: setDiffEnabled,
+                time: diffTime,
+                setTime: setDiffTime,
+                days: diffDays,
+                setDays: setDiffDays,
+              },
+            ].map((row) => (
+              <div key={row.key} className="grid gap-2.5 rounded-md border border-border p-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <Label htmlFor={row.checkboxId} className="flex cursor-pointer items-center gap-2 font-semibold">
+                    <Checkbox
+                      id={row.checkboxId}
+                      checked={row.enabled}
+                      onCheckedChange={(c) => row.setEnabled(Boolean(c))}
+                    />
+                    {row.title}
+                  </Label>
+                  <Input
+                    aria-label={row.timeLabel}
+                    value={row.time}
+                    onChange={(e) => row.setTime(e.target.value)}
+                    placeholder="02:00"
+                    className="w-24 font-mono text-xs"
                   />
-                  Full backup schedule
-                </Label>
-                <Input
-                  aria-label="Full backup local time"
-                  value={fullTime}
-                  onChange={(e) => setFullTime(e.target.value)}
-                  placeholder="02:00"
-                  className="w-24 font-mono text-xs"
-                />
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {WEEK_DAY_LABELS.map((w) => (
+                    <Button
+                      key={`${row.key}-${w.day}`}
+                      type="button"
+                      size="sm"
+                      variant={row.days.includes(w.day) ? "default" : "outline"}
+                      onClick={() => toggleWeekDay(row.days, w.day, row.setDays)}
+                    >
+                      {w.short}
+                    </Button>
+                  ))}
+                </div>
               </div>
-              <div className="flex flex-wrap gap-1.5">
-                {WEEK_DAY_LABELS.map((w) => (
-                  <Button
-                    key={`full-${w.day}`}
-                    type="button"
-                    size="sm"
-                    variant={fullDays.includes(w.day) ? "default" : "outline"}
-                    onClick={() => toggleWeekDay(fullDays, w.day, setFullDays)}
-                  >
-                    {w.short}
-                  </Button>
-                ))}
-              </div>
-            </div>
-
-            {/* Differential Schedule Row */}
-            <div className="grid gap-2.5 rounded-md border border-border p-3.5">
-              <div className="flex items-center justify-between gap-2">
-                <Label htmlFor="sched-diff-on" className="flex cursor-pointer items-center gap-2 font-semibold">
-                  <Checkbox
-                    id="sched-diff-on"
-                    checked={diffEnabled}
-                    onCheckedChange={(c) => setDiffEnabled(Boolean(c))}
-                  />
-                  Differential backup schedule
-                </Label>
-                <Input
-                  aria-label="Differential backup local time"
-                  value={diffTime}
-                  onChange={(e) => setDiffTime(e.target.value)}
-                  placeholder="02:00"
-                  className="w-24 font-mono text-xs"
-                />
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {WEEK_DAY_LABELS.map((w) => (
-                  <Button
-                    key={`diff-${w.day}`}
-                    type="button"
-                    size="sm"
-                    variant={diffDays.includes(w.day) ? "default" : "outline"}
-                    onClick={() => toggleWeekDay(diffDays, w.day, setDiffDays)}
-                  >
-                    {w.short}
-                  </Button>
-                ))}
-              </div>
-            </div>
+            ))}
 
             <div className="flex justify-end gap-2 pt-1">
               <DialogClose render={<Button type="button" variant="ghost" />}>Cancel</DialogClose>
@@ -1410,24 +1372,5 @@ function formatRunTitle(run: BackupRunItem): string {
       return "RESTORE DRILL";
     case "backup":
       return `${(run.actualType || run.requestedType || "backup").toUpperCase()} BACKUP`;
-  }
-}
-
-function RunStatusBadge({ status }: { status: BackupRunStatus }) {
-  switch (status) {
-    case "succeeded":
-      return <Badge variant="ok">Succeeded</Badge>;
-    case "failed":
-      return <Badge variant="error">Failed</Badge>;
-    case "running":
-      return <Badge variant="default">Running</Badge>;
-    case "queued":
-      return <Badge variant="default">Queued</Badge>;
-    case "cancelled":
-      return <Badge variant="neutral">Cancelled</Badge>;
-    case "skipped":
-      return <Badge variant="neutral">Skipped</Badge>;
-    case "needs_reconciliation":
-      return <Badge variant="warn">Needs check</Badge>;
   }
 }

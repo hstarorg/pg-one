@@ -63,16 +63,13 @@ type Auth struct {
 	failBuckets map[string]*ipFailBucket
 }
 
-func NewAuth(store *data.AuthStore) *Auth {
+func NewAuth(store *data.AuthStore, audit *data.AuditStore) *Auth {
 	return &Auth{
 		store:       store,
+		audit:       audit,
 		hashSlots:   make(chan struct{}, 2),
 		failBuckets: make(map[string]*ipFailBucket),
 	}
-}
-
-func (a *Auth) SetAuditStore(audit *data.AuditStore) {
-	a.audit = audit
 }
 
 func (a *Auth) Initialized(ctx context.Context) (bool, error) {

@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -8,6 +8,7 @@ import { test as base, expect, type APIRequestContext, type Page } from "@playwr
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, "../..");
+const fakePgBackRestSrc = join(repoRoot, "tests/integration/testdata/fake-pgbackrest.py");
 
 export interface PgTestTarget {
   host: string;
@@ -212,52 +213,8 @@ export const test = base.extend<{
       ctrlBuf.writeBigUInt64LE(BigInt(systemIdentifier), 0);
       await writeFile(join(pgDataDir, "global", "pg_control"), ctrlBuf);
 
-      const fakePgBackRest = join(rootDir, "fake-pgbackrest");
-      await writeFile(
-        fakePgBackRest,
-        `#!/usr/bin/env python3
-import json, os, sys, time
-state_file = ${JSON.stringify(join(stateDir, "stanza.json"))}
-args = sys.argv[1:]
-if "version" in args:
-    print("pgBackRest 2.53.1")
-    sys.exit(0)
-stanza = "e2e-primary-pg"
-btype = "full"
-cmd = ""
-for a in args:
-    if a.startswith("--stanza="): stanza = a.split("=", 1)[1]
-    elif a.startswith("--type="): btype = a.split("=", 1)[1]
-    elif not a.startswith("--"): cmd = a
-st = json.load(open(state_file)) if os.path.exists(state_file) else {"created": False, "backups": [], "seq": 0}
-if cmd == "stanza-create":
-    st["created"] = True
-    json.dump(st, open(state_file, "w"))
-    sys.exit(0)
-if cmd == "check":
-    sys.exit(0 if st["created"] else 55)
-if cmd == "backup":
-    st["seq"] += 1
-    now_sec = int(time.time())
-    fulls = [b for b in st["backups"] if b["type"] == "full"]
-    actual = "full" if (btype == "diff" and not fulls) else btype
-    prior = fulls[-1]["label"] if actual == "diff" else ""
-    ts = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now_sec)) + f"{st['seq']:02d}"
-    label = f"{ts}F" if actual == "full" else f"{prior}_{ts}D"
-    st["backups"].append({
-        "label": label, "type": actual, "prior": prior, "error": False,
-        "timestamp": {"start": now_sec, "stop": now_sec + 1},
-        "info": {"size": 67108864, "repository": {"size": 33554432, "delta": 33554432 if actual == "full" else 4194304}},
-        "archive": {"start": "000000010000000100000001", "stop": "000000010000000100000002"}
-    })
-    json.dump(st, open(state_file, "w"))
-    sys.exit(0)
-if cmd == "info":
-    print(json.dumps([{"name": stanza, "status": {"code": 0 if st["created"] else 1, "message": "ok"}, "db": [{"id": 1, "system-id": int(${JSON.stringify(systemIdentifier)}), "version": 180000}], "backup": st["backups"]}]))
-    sys.exit(0)
-sys.exit(2)
-`,
-      );
+      const fakePgBackRest = join(stateDir, "fake-pgbackrest");
+      await copyFile(fakePgBackRestSrc, fakePgBackRest);
       await chmod(fakePgBackRest, 0o755);
 
       const proc = spawn(

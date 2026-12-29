@@ -1,5 +1,4 @@
 import {
-  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -20,7 +19,7 @@ import { Input } from "@/shared/ui/input";
 import { Label } from "@/shared/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/shared/ui/tabs";
-import { useVirtualRows } from "@/shared/ui/useVirtualRows";
+import { CellInspectorDialog, VirtualDataGrid } from "@/shared/ui/VirtualDataGrid";
 import { serverPath, type ManagedServer } from "../servers/api";
 import { useWorkspaceDrafts } from "../workspace/draftContext";
 import {
@@ -31,7 +30,7 @@ import {
   listDatabaseSchemas,
   listServerDatabases,
   previewRelationRows,
-  type CatalogColumn,
+  quoteIdent,
   type CatalogDatabase,
   type CatalogRelationDetail,
   type CatalogRelationSummary,
@@ -348,44 +347,11 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
     }
   }
 
-  function quoteIdent(ident: string) {
-    return /^[a-z_][a-z0-9_]*$/.test(ident) ? ident : `"${ident.replace(/"/g, '""')}"`;
-  }
-
   function buildGeneratedSelect(rel: CatalogRelationDetail) {
-    if (previewQuery.data?.generatedSql) {
-      return previewQuery.data.generatedSql;
-    }
-    const qualified = `${quoteIdent(rel.schema)}.${quoteIdent(rel.name)}`;
-    const pkCols = rel.columns.filter((c) => c.isPrimaryKey).map((c) => quoteIdent(c.name));
-    let whereClause = "";
-    if (filterCol !== "__all__") {
-      const colIdent = quoteIdent(filterCol);
-      if (filterOp === "is_null") {
-        whereClause = `\n WHERE ${colIdent} IS NULL`;
-      } else if (filterOp === "not_null") {
-        whereClause = `\n WHERE ${colIdent} IS NOT NULL`;
-      } else if (filterVal.trim()) {
-        const escaped = filterVal.trim().replace(/'/g, "''");
-        const opMap: Record<string, string> = { eq: "=", neq: "<>", gt: ">", gte: ">=", lt: "<", lte: "<=" };
-        const sqlOp = opMap[filterOp];
-        whereClause = sqlOp
-          ? `\n WHERE ${colIdent} ${sqlOp} '${escaped}'`
-          : `\n WHERE ${colIdent}::text ILIKE '%${escaped}%'`;
-      }
-    }
-
-    const orderParts: string[] = [];
-    if (sortCol !== "__pk__") {
-      orderParts.push(`${quoteIdent(sortCol)} ${sortDir}`);
-    }
-    for (const pk of pkCols) {
-      if (!orderParts.some((p) => p.startsWith(`${pk} `))) {
-        orderParts.push(`${pk} ${sortCol === "__pk__" ? sortDir : "ASC"}`);
-      }
-    }
-    const orderClause = orderParts.length > 0 ? `\n ORDER BY ${orderParts.join(", ")}` : "";
-    return `SELECT *\n  FROM ${qualified}${whereClause}${orderClause}\n LIMIT ${pageSize};`;
+    return (
+      previewQuery.data?.generatedSql ??
+      `SELECT *\n  FROM ${quoteIdent(rel.schema)}.${quoteIdent(rel.name)}\n LIMIT ${pageSize};`
+    );
   }
 
   function handleCopyQualified(rel: CatalogRelationDetail) {
@@ -1133,10 +1099,13 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                     )}
 
                     {/* Data Grid */}
-                    <PreviewDataGrid
-                      columns={selectedRelation.columns}
+                    <VirtualDataGrid
+                      columns={selectedRelation.columns.map((c) => ({ name: c.name, typeLabel: c.type }))}
                       rows={previewRows}
+                      getCellValue={(row, colName) => row[colName]}
                       isLoading={previewQuery.isLoading}
+                      loadingMessage="Running READ ONLY preview query…"
+                      emptyMessage="0 rows matched the current filter criteria."
                       onExpandCell={handleExpandPreviewCell}
                     />
 
@@ -1357,18 +1326,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
         </DialogContent>
       </Dialog>
 
-      {/* Cell Inspector Dialog */}
-      <Dialog open={expandedCell !== null} onOpenChange={(open) => !open && setExpandedCell(null)}>
-        <DialogContent size="lg">
-          <DialogTitle className="font-mono text-base">{expandedCell?.title}</DialogTitle>
-          <pre className="max-h-80 overflow-auto rounded-md border border-border bg-[#fbfbf9] p-3.5 font-mono text-xs leading-relaxed">
-            {expandedCell?.content}
-          </pre>
-          <div className="flex justify-end">
-            <DialogClose render={<Button type="button" variant="outline" />}>Close</DialogClose>
-          </div>
-        </DialogContent>
-      </Dialog>
+      <CellInspectorDialog cell={expandedCell} onClose={() => setExpandedCell(null)} />
     </section>
   );
 }
@@ -1628,141 +1586,6 @@ function ClusterCatalogPanel({
       </div>
     </div>
   );
-}
-
-const PreviewDataGrid = memo(function PreviewDataGrid({
-  columns,
-  rows,
-  isLoading,
-  onExpandCell,
-}: {
-  columns: CatalogColumn[];
-  rows: Record<string, unknown>[];
-  isLoading: boolean;
-  onExpandCell: (title: string, content: string) => void;
-}) {
-  const virtual = useVirtualRows(isLoading ? 0 : rows.length, 36, 16, 540);
-  const colSpan = Math.max(1, columns.length);
-  const visibleRows = virtual.isVirtualized ? rows.slice(virtual.startIndex, virtual.endIndex) : rows;
-
-  return (
-    <div
-      ref={virtual.containerRef}
-      onScroll={virtual.onScroll}
-      className={
-        virtual.isVirtualized
-          ? "max-h-[540px] overflow-auto rounded-md border border-border"
-          : "overflow-x-auto rounded-md border border-border"
-      }
-    >
-      <table className="w-full border-collapse text-left text-xs">
-        <thead className={virtual.isVirtualized ? "sticky top-0 z-10" : undefined}>
-          <tr className="border-b border-border bg-[#fbfbf9] text-muted-foreground">
-            {columns.map((col) => (
-              <th key={col.name} className="px-3 py-2.5 whitespace-nowrap">
-                <span className="font-mono font-semibold text-foreground">{col.name}</span>
-                <span className="ml-1.5 font-mono text-[10px] font-normal text-muted-foreground">
-                  {col.type}
-                </span>
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-border font-mono">
-          {isLoading ? (
-            <tr>
-              <td colSpan={colSpan} className="px-4 py-8 text-center font-sans text-muted-foreground">
-                Running READ ONLY preview query…
-              </td>
-            </tr>
-          ) : rows.length === 0 ? (
-            <tr>
-              <td colSpan={colSpan} className="px-4 py-8 text-center font-sans text-muted-foreground">
-                0 rows matched the current filter criteria.
-              </td>
-            </tr>
-          ) : (
-            <>
-              {virtual.topPaddingPx > 0 && (
-                <tr aria-hidden="true">
-                  <td colSpan={colSpan} style={{ height: virtual.topPaddingPx, padding: 0, border: 0 }} />
-                </tr>
-              )}
-              {visibleRows.map((row, idx) => {
-                const rIdx = virtual.startIndex + idx;
-                return (
-                  <tr key={rIdx} className="hover:bg-accent/30">
-                    {columns.map((col) => (
-                      <td key={col.name} className="max-w-[240px] px-3 py-2 align-top">
-                        <CellValue column={col.name} value={row[col.name]} onExpand={onExpandCell} />
-                      </td>
-                    ))}
-                  </tr>
-                );
-              })}
-              {virtual.bottomPaddingPx > 0 && (
-                <tr aria-hidden="true">
-                  <td colSpan={colSpan} style={{ height: virtual.bottomPaddingPx, padding: 0, border: 0 }} />
-                </tr>
-              )}
-            </>
-          )}
-        </tbody>
-      </table>
-    </div>
-  );
-});
-
-function CellValue({
-  column,
-  value,
-  onExpand,
-}: {
-  column: string;
-  value: unknown;
-  onExpand: (title: string, content: string) => void;
-}) {
-  if (value === null || value === undefined) {
-    return (
-      <span className="inline-block rounded border border-border bg-muted px-1.5 py-0.2 text-[10px] font-semibold text-muted-foreground italic">
-        NULL
-      </span>
-    );
-  }
-  if (value === "") {
-    return (
-      <span className="inline-block rounded border border-dashed border-border px-1.5 py-0.2 text-[10px] text-muted-foreground">
-        &quot;&quot; (empty)
-      </span>
-    );
-  }
-  if (typeof value === "object") {
-    const pretty = JSON.stringify(value, null, 2);
-    const compact = JSON.stringify(value);
-    return (
-      <button
-        type="button"
-        onClick={() => onExpand(`Column "${column}" (JSON / Array)`, pretty)}
-        className="max-w-full truncate rounded bg-accent/60 px-1.5 py-0.5 text-left text-primary hover:bg-accent"
-        title="Click to inspect JSON"
-      >
-        {compact}
-      </button>
-    );
-  }
-  const text = String(value);
-  if (text.length > 42) {
-    return (
-      <button
-        type="button"
-        onClick={() => onExpand(`Column "${column}"`, text)}
-        className="max-w-full truncate text-left underline decoration-dotted underline-offset-2"
-      >
-        {text.slice(0, 42)}…
-      </button>
-    );
-  }
-  return <span className="whitespace-nowrap">{text}</span>;
 }
 
 /* Compact vector icons for tree hierarchy clarity */

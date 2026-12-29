@@ -5,21 +5,13 @@ import { Button } from "@/shared/ui/button";
 import { Checkbox } from "@/shared/ui/checkbox";
 import { Input } from "@/shared/ui/input";
 import { Label } from "@/shared/ui/label";
+import { ConnectionProbeCard, TlsPolicyFields } from "./ConnectionProbeCard";
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/shared/ui/select";
-import {
-  TLS_MODES,
   formatServerAddress,
   registerServer,
   testServerConnection,
   type ManagedServer,
   type ProbeDiagnostic,
-  type ProbeStageStatus,
   type TlsMode,
 } from "./api";
 
@@ -164,7 +156,6 @@ export function NewServerPage({ onCreated }: { onCreated: (server: ManagedServer
     }
   }
 
-  const activeTlsDescription = TLS_MODES.find((item) => item.value === tlsMode)?.description;
   const previewEndpoint = host.trim()
     ? `${formatServerAddress({ host: host.trim(), port: Number.isInteger(parsedPort) && parsedPort > 0 ? parsedPort : 5432 })}/${maintenanceDatabase.trim() || "postgres"}`
     : "host:5432/postgres";
@@ -259,55 +250,16 @@ export function NewServerPage({ onCreated }: { onCreated: (server: ManagedServer
           {/* Section 2: Transport Security */}
           <fieldset className="grid gap-4 border-0 p-0 m-0">
             <legend className="text-base font-semibold">TLS &amp; transport security</legend>
-            <div className="field">
-              <Label htmlFor="tls-mode">SSL / TLS mode</Label>
-              <Select
-                value={tlsMode}
-                onValueChange={(value) => {
-                  if (value) setTlsMode(value as TlsMode);
-                }}
-                name="tlsMode"
-              >
-                <SelectTrigger id="tls-mode" aria-label="SSL / TLS mode">
-                  <SelectValue placeholder="Select SSL / TLS mode">
-                    {(value: TlsMode | null) => {
-                      const matched = TLS_MODES.find((item) => item.value === value);
-                      if (!matched) return "Select SSL / TLS mode";
-                      return (
-                        <span className="flex items-center gap-2 truncate">
-                          <span className="font-mono font-semibold">{matched.label}</span>
-                          <span className="truncate text-xs text-muted-foreground">{matched.description}</span>
-                        </span>
-                      );
-                    }}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent>
-                  {TLS_MODES.map((mode) => (
-                    <SelectItem key={mode.value} value={mode.value}>
-                      <span className="font-mono font-semibold">{mode.label}</span>
-                      <span className="text-xs text-muted-foreground">{mode.description}</span>
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              {activeTlsDescription && <small>{activeTlsDescription}.</small>}
-            </div>
-
-            {needsCa && (
-              <div className="field">
-                <Label htmlFor="ca-cert-ref">Root CA certificate reference</Label>
-                <Input
-                  id="ca-cert-ref"
-                  name="caCertRef"
-                  value={caCertRef}
-                  onChange={(e) => setCaCertRef(e.target.value)}
-                  placeholder="/etc/pg-one/certs/root-ca.pem"
-                  className="font-mono"
-                />
-                <small>Mounted CA bundle path or deployment secret reference used to verify the server certificate.</small>
-              </div>
-            )}
+            <TlsPolicyFields
+              tlsMode={tlsMode}
+              onTlsModeChange={setTlsMode}
+              caCertRef={caCertRef}
+              onCaCertRefChange={setCaCertRef}
+              selectId="tls-mode"
+              caInputId="ca-cert-ref"
+              label="SSL / TLS mode"
+              showDescription
+            />
           </fieldset>
 
           <hr className="border-0 border-t border-border" />
@@ -442,216 +394,15 @@ export function NewServerPage({ onCreated }: { onCreated: (server: ManagedServer
           </div>
         </div>
 
-        {/* Right Sticky Diagnostic Rail */}
-        <aside
-          className="rounded-lg border border-border bg-card lg:sticky lg:top-[88px]"
-          aria-labelledby="probe-panel-heading"
-        >
-          <div className="flex items-center justify-between gap-2 border-b border-border px-5 py-4">
-            <div>
-              <h2 id="probe-panel-heading" className="font-semibold">
-                Connection verification
-              </h2>
-              <p className="mt-0.5 font-mono text-xs text-muted-foreground wrap-anywhere">{previewEndpoint}</p>
-            </div>
-            <ProbeBadge probe={probe} isFresh={probeIsFresh} testing={testing || submitting} />
-          </div>
-
-          {!probe ? (
-            <div className="grid gap-4 px-5 py-5 text-sm">
-              <p className="text-muted-foreground">
-                Run <strong>Test connection</strong> before saving to inspect TCP reachability, TLS negotiation, role
-                credentials, and PostgreSQL cluster identity.
-              </p>
-              <div className="rounded-md border border-border bg-muted/40 px-3.5 py-3 text-xs text-muted-foreground">
-                <p className="font-semibold text-foreground">Verification checks</p>
-                <ul className="mt-1.5 list-disc space-y-1 pl-4">
-                  <li>TCP socket reachability &amp; round-trip latency</li>
-                  <li>TLS handshake &amp; server certificate CA chain</li>
-                  <li>Admin role privileges on maintenance database</li>
-                  <li>Isolated <code className="font-mono">READ ONLY</code> session check for query role</li>
-                </ul>
-              </div>
-            </div>
-          ) : (
-            <div className="grid gap-5 px-5 py-5 text-sm">
-              {!probeIsFresh && (
-                <p className="rounded-md border border-[#d9c99e] bg-[#fdf9ec] px-3 py-2 text-xs text-[#6e5314]">
-                  Connection inputs changed since the last probe. Re-run <strong>Test connection</strong> to verify
-                  updated settings.
-                </p>
-              )}
-
-              {probe.errorMessage && (
-                <div
-                  className="rounded-r-md border-l-[3px] border-destructive bg-[#fcf0f1] px-3.5 py-2.5 text-xs text-[#812231]"
-                  role="status"
-                >
-                  <p className="font-semibold">Probe failed at {probe.errorStage?.toUpperCase()} stage</p>
-                  <p className="mt-1 font-mono wrap-anywhere">{probe.errorMessage}</p>
-                </div>
-              )}
-
-              {/* Probe stages */}
-              <div>
-                <h3 className="mb-2.5 text-xs font-semibold text-muted-foreground">Verification stages</h3>
-                <ul className="grid gap-2.5">
-                  <StageRow label="1. TCP network" stage={probe.stages.network} />
-                  <StageRow label="2. TLS handshake" stage={probe.stages.tls} />
-                  <StageRow label="3. Admin role" stage={probe.stages.adminAuth} />
-                  <StageRow label="4. Query role" stage={probe.stages.queryAuth} />
-                </ul>
-              </div>
-
-              {/* Cluster Identity */}
-              {probe.pgVersion && (
-                <div className="border-t border-border pt-4">
-                  <h3 className="mb-2.5 text-xs font-semibold text-muted-foreground">Cluster identity</h3>
-                  <dl className="grid grid-cols-2 gap-3 rounded-md border border-border bg-[#fbfbf9] p-3 text-xs">
-                    <div>
-                      <dt className="text-muted-foreground">Server version</dt>
-                      <dd className="mt-0.5 font-mono font-semibold">{probe.pgVersion}</dd>
-                    </div>
-                    <div>
-                      <dt className="text-muted-foreground">Round-trip</dt>
-                      <dd className="mt-0.5 font-mono">{probe.latencyMs} ms</dd>
-                    </div>
-                    <div className="col-span-2">
-                      <dt className="text-muted-foreground">System identifier</dt>
-                      <dd className="mt-0.5 font-mono wrap-anywhere">{probe.systemIdentifier}</dd>
-                    </div>
-                  </dl>
-                </div>
-              )}
-
-              {/* Feature Readiness */}
-              <div className="border-t border-border pt-4">
-                <h3 className="mb-2.5 text-xs font-semibold text-muted-foreground">Capabilities after registration</h3>
-                <ul className="grid gap-2 text-xs">
-                  <CapabilityItem
-                    title="Catalog, roles & tickets"
-                    enabled={probe.capabilities.admin.enabled}
-                    detail={probe.capabilities.admin.detail}
-                  />
-                  <CapabilityItem
-                    title="SQL workbench & data preview"
-                    enabled={probe.capabilities.query.enabled}
-                    detail={probe.capabilities.query.detail}
-                  />
-                  <CapabilityItem
-                    title="pgBackRest physical backup"
-                    enabled={probe.capabilities.backup.enabled}
-                    detail={probe.capabilities.backup.detail}
-                    pendingLabel="Setup later"
-                  />
-                </ul>
-              </div>
-            </div>
-          )}
-        </aside>
+        <ConnectionProbeCard
+          endpoint={previewEndpoint}
+          probe={probe}
+          isFresh={probeIsFresh}
+          testing={testing || submitting}
+          mode="register"
+          className="lg:sticky lg:top-[88px]"
+        />
       </form>
     </section>
-  );
-}
-
-function ProbeBadge({
-  probe,
-  isFresh,
-  testing,
-}: {
-  probe: ProbeDiagnostic | null;
-  isFresh: boolean;
-  testing: boolean;
-}) {
-  if (testing) {
-    return (
-      <span className="rounded-full border border-border bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground">
-        Probing…
-      </span>
-    );
-  }
-  if (!probe) {
-    return (
-      <span className="rounded-full border border-border bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground">
-        Not tested
-      </span>
-    );
-  }
-  if (!isFresh) {
-    return (
-      <span className="rounded-full border border-[#d9c99e] bg-[#fdf9ec] px-2.5 py-0.5 text-xs font-medium text-[#6e5314]">
-        Modified
-      </span>
-    );
-  }
-  if (probe.overall === "ok") {
-    return (
-      <span className="rounded-full border border-[#a9d5ba] bg-[#edf8f1] px-2.5 py-0.5 text-xs font-semibold text-[#1b6539]">
-        Verified
-      </span>
-    );
-  }
-  return (
-    <span className="rounded-full border border-[#e3b2b9] bg-[#fcf0f1] px-2.5 py-0.5 text-xs font-semibold text-[#812231]">
-      Failed
-    </span>
-  );
-}
-
-function StageRow({
-  label,
-  stage,
-}: {
-  label: string;
-  stage: { status: ProbeStageStatus; detail: string };
-}) {
-  const tone: Record<ProbeStageStatus, { badge: string; text: string }> = {
-    ok: { badge: "bg-[#edf8f1] text-[#1b6539] border-[#a9d5ba]", text: "Pass" },
-    warning: { badge: "bg-[#fdf9ec] text-[#6e5314] border-[#d9c99e]", text: "Note" },
-    error: { badge: "bg-[#fcf0f1] text-[#812231] border-[#e3b2b9]", text: "Fail" },
-    skipped: { badge: "bg-muted text-muted-foreground border-border", text: "Skip" },
-  };
-  const current = tone[stage.status];
-
-  return (
-    <li className="rounded-md border border-border px-3 py-2">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-xs font-semibold">{label}</span>
-        <span className={`rounded border px-1.5 py-0.2 text-[11px] font-semibold ${current.badge}`}>
-          {current.text}
-        </span>
-      </div>
-      <p className="mt-1 font-mono text-[11px] leading-relaxed text-muted-foreground wrap-anywhere">{stage.detail}</p>
-    </li>
-  );
-}
-
-function CapabilityItem({
-  title,
-  enabled,
-  detail,
-  pendingLabel = "Disabled",
-}: {
-  title: string;
-  enabled: boolean;
-  detail: string;
-  pendingLabel?: string;
-}) {
-  return (
-    <li className="flex items-start justify-between gap-3 rounded-md border border-border px-3 py-2">
-      <div className="min-w-0">
-        <p className="font-semibold text-foreground">{title}</p>
-        <p className="mt-0.5 text-[11px] text-muted-foreground">{detail}</p>
-      </div>
-      <span
-        className={`shrink-0 rounded border px-1.5 py-0.5 text-[11px] font-medium ${
-          enabled
-            ? "border-[#a9d5ba] bg-[#edf8f1] text-[#1b6539]"
-            : "border-border bg-muted text-muted-foreground"
-        }`}
-      >
-        {enabled ? "Ready" : pendingLabel}
-      </span>
-    </li>
   );
 }

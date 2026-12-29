@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
 import { APIError, errorMessage } from "@/shared/api/client";
 import { Badge } from "@/shared/ui/badge";
@@ -8,8 +8,8 @@ import { Checkbox } from "@/shared/ui/checkbox";
 import { Input } from "@/shared/ui/input";
 import { Label } from "@/shared/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/select";
+import { ConnectionProbeCard, TlsPolicyFields } from "../servers/ConnectionProbeCard";
 import {
-  TLS_MODES,
   formatServerAddress,
   listServerAuditEventsPage,
   retireServerConnection,
@@ -17,8 +17,6 @@ import {
   updateServerConfig,
   type ManagedServer,
   type ProbeDiagnostic,
-  type ProbeStageStatus,
-  type ServerAuditEvent,
   type TlsMode,
 } from "../servers/api";
 
@@ -71,72 +69,30 @@ export function ServerSettingsPage({
 
   const [auditActionFilter, setAuditActionFilter] = useState<string>("__all__");
   const [auditOutcomeFilter, setAuditOutcomeFilter] = useState<string>("__all__");
-  const [olderAudit, setOlderAudit] = useState<{
-    scopeKey: string;
-    baseTopId: string;
-    events: ServerAuditEvent[];
-    hasMore: boolean;
-    nextCursor?: string;
-  } | null>(null);
-  const [loadingOlderAudit, setLoadingOlderAudit] = useState(false);
 
-  const auditScopeKey = `${server.id}:${auditActionFilter}:${auditOutcomeFilter}`;
-  const auditQueryKey = ["servers", server.id, "audit-events", auditActionFilter, auditOutcomeFilter] as const;
-  const auditQuery = useQuery({
-    queryKey: auditQueryKey,
-    queryFn: ({ signal }) =>
+  const auditQuery = useInfiniteQuery({
+    queryKey: ["servers", server.id, "audit-events", auditActionFilter, auditOutcomeFilter] as const,
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ pageParam, signal }) =>
       listServerAuditEventsPage(
         server.id,
         {
           action: auditActionFilter === "__all__" ? undefined : auditActionFilter,
           outcome: auditOutcomeFilter === "__all__" ? undefined : auditOutcomeFilter,
+          cursor: pageParam,
           limit: 40,
         },
         signal,
       ),
+    getNextPageParam: (lastPage) => (lastPage.hasMore ? lastPage.nextCursor : undefined),
     staleTime: 5_000,
   });
 
-  const firstAuditPage = auditQuery.data;
-  const baseAuditTopId = firstAuditPage?.events[0]?.id ?? "";
-  const validOlderAudit =
-    olderAudit && olderAudit.scopeKey === auditScopeKey && olderAudit.baseTopId === baseAuditTopId ? olderAudit : null;
-
-  const auditEvents = useMemo(() => {
-    const base = firstAuditPage?.events ?? [];
-    if (!validOlderAudit || validOlderAudit.events.length === 0) return base;
-    const seen = new Set(base.map((e) => e.id));
-    return [...base, ...validOlderAudit.events.filter((e) => !seen.has(e.id))];
-  }, [firstAuditPage?.events, validOlderAudit]);
-
-  const auditHasMore = validOlderAudit ? validOlderAudit.hasMore : Boolean(firstAuditPage?.hasMore);
-  const auditNextCursor = validOlderAudit ? validOlderAudit.nextCursor : firstAuditPage?.nextCursor;
-
-  async function handleLoadOlderAudit() {
-    if (!auditNextCursor || loadingOlderAudit) return;
-    setLoadingOlderAudit(true);
-    try {
-      const nextPage = await listServerAuditEventsPage(server.id, {
-        action: auditActionFilter === "__all__" ? undefined : auditActionFilter,
-        outcome: auditOutcomeFilter === "__all__" ? undefined : auditOutcomeFilter,
-        cursor: auditNextCursor,
-        limit: 40,
-      });
-      setOlderAudit((prev) => {
-        const existing =
-          prev && prev.scopeKey === auditScopeKey && prev.baseTopId === baseAuditTopId ? prev.events : [];
-        return {
-          scopeKey: auditScopeKey,
-          baseTopId: baseAuditTopId,
-          events: [...existing, ...nextPage.events],
-          hasMore: nextPage.hasMore,
-          nextCursor: nextPage.nextCursor,
-        };
-      });
-    } finally {
-      setLoadingOlderAudit(false);
-    }
-  }
+  const auditEvents = useMemo(
+    () => auditQuery.data?.pages.flatMap((p) => p.events) ?? [],
+    [auditQuery.data],
+  );
+  const auditHasMore = Boolean(auditQuery.hasNextPage);
 
   const needsCa = tlsMode === "verify-ca" || tlsMode === "verify-full";
 
@@ -262,7 +218,7 @@ export function ServerSettingsPage({
       setNewAdminPassword("");
       setNewQueryPassword("");
       setSavedNotice("Settings verified, saved, and connection pool revision incremented.");
-      await queryClient.invalidateQueries({ queryKey: auditQueryKey });
+      await queryClient.invalidateQueries({ queryKey: ["servers", server.id, "audit-events"] });
       window.setTimeout(() => setSavedNotice(""), 3500);
     } catch (cause) {
       if (cause instanceof APIError && cause.details && typeof cause.details === "object" && "probe" in cause.details) {
@@ -271,7 +227,7 @@ export function ServerSettingsPage({
           setProbe(failedProbe);
           setTestedSignature(snapshot);
           setErrorNotice("Connection verification failed. Fix the highlighted stage below before saving changes.");
-          await queryClient.invalidateQueries({ queryKey: auditQueryKey });
+          await queryClient.invalidateQueries({ queryKey: ["servers", server.id, "audit-events"] });
           return;
         }
       }
@@ -346,40 +302,15 @@ export function ServerSettingsPage({
             />
           </div>
 
-          <div className="field">
-            <Label htmlFor="set-tls">TLS policy</Label>
-            <Select
-              value={tlsMode}
-              onValueChange={(v) => {
-                if (v) setTlsMode(v as TlsMode);
-              }}
-            >
-              <SelectTrigger id="set-tls" aria-label="TLS policy">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {TLS_MODES.map((m) => (
-                  <SelectItem key={m.value} value={m.value}>
-                    <span className="font-mono font-semibold">{m.label}</span>
-                    <span className="text-xs text-muted-foreground">{m.description}</span>
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-
-          {needsCa && (
-            <div className="field">
-              <Label htmlFor="set-ca-ref">Root CA certificate reference</Label>
-              <Input
-                id="set-ca-ref"
-                value={caCertRef}
-                onChange={(e) => setCaCertRef(e.target.value)}
-                placeholder="/etc/pg-one/certs/root-ca.pem"
-                className="font-mono"
-              />
-            </div>
-          )}
+          <TlsPolicyFields
+            tlsMode={tlsMode}
+            onTlsModeChange={setTlsMode}
+            caCertRef={caCertRef}
+            onCaCertRefChange={setCaCertRef}
+            selectId="set-tls"
+            caInputId="set-ca-ref"
+            label="TLS policy"
+          />
 
           <hr className="border-0 border-t border-border" />
 
@@ -481,58 +412,13 @@ export function ServerSettingsPage({
 
         {/* Right Column: Live Connection Verification + Audit Trail + Retire Instance */}
         <div className="grid content-start gap-6">
-          {/* 1. Connection Verification Diagnostic Card */}
-          <section className="rounded-lg border border-border bg-card" aria-labelledby="settings-probe-heading">
-            <div className="flex items-center justify-between gap-2 border-b border-border px-5 py-3.5">
-              <div>
-                <h2 id="settings-probe-heading" className="font-semibold">
-                  Connection verification
-                </h2>
-                <p className="mt-0.5 font-mono text-xs text-muted-foreground wrap-anywhere">{endpoint}</p>
-              </div>
-              <ProbeStatusBadge probe={probe} isFresh={probeIsFresh} testing={testing || saving} />
-            </div>
-
-            {!probe ? (
-              <div className="px-5 py-4 text-xs text-muted-foreground">
-                Click <strong>Test connection</strong> to verify your updated TLS policy or rotated role credentials
-                against PostgreSQL before saving. Leaving a password field blank tests using the encrypted stored secret.
-              </div>
-            ) : (
-              <div className="grid gap-4 px-5 py-4 text-xs">
-                {!probeIsFresh && (
-                  <p className="rounded-md border border-[#d9c99e] bg-[#fdf9ec] px-3 py-2 text-[#6e5314]">
-                    Connection settings changed since the last check. Click <strong>Test connection</strong> to verify
-                    before saving.
-                  </p>
-                )}
-
-                {probe.errorMessage && (
-                  <div
-                    className="rounded-r-md border-l-[3px] border-destructive bg-[#fcf0f1] px-3.5 py-2.5 text-[#812231]"
-                    role="status"
-                  >
-                    <p className="font-semibold">Probe failed at {probe.errorStage?.toUpperCase()} stage</p>
-                    <p className="mt-1 font-mono wrap-anywhere">{probe.errorMessage}</p>
-                  </div>
-                )}
-
-                <ul className="grid gap-2">
-                  <StageItem label="1. TCP network" stage={probe.stages.network} />
-                  <StageItem label="2. TLS handshake" stage={probe.stages.tls} />
-                  <StageItem label="3. Admin role" stage={probe.stages.adminAuth} />
-                  <StageItem label="4. Query role" stage={probe.stages.queryAuth} />
-                </ul>
-
-                {probe.pgVersion && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-[#fbfbf9] px-3 py-2 font-mono text-[11px]">
-                    <span className="font-semibold">{probe.pgVersion}</span>
-                    <span className="text-muted-foreground">{probe.latencyMs} ms round-trip</span>
-                  </div>
-                )}
-              </div>
-            )}
-          </section>
+          <ConnectionProbeCard
+            endpoint={endpoint}
+            probe={probe}
+            isFresh={probeIsFresh}
+            testing={testing || saving}
+            mode="settings"
+          />
 
           {/* 2. Persisted Server Audit Events */}
           <section className="rounded-lg border border-border bg-card" aria-labelledby="audit-log-heading">
@@ -630,10 +516,10 @@ export function ServerSettingsPage({
                       variant="outline"
                       size="xs"
                       className="w-full"
-                      disabled={loadingOlderAudit}
-                      onClick={() => void handleLoadOlderAudit()}
+                      disabled={auditQuery.isFetchingNextPage}
+                      onClick={() => void auditQuery.fetchNextPage()}
                     >
-                      {loadingOlderAudit ? "Loading…" : "Load older events"}
+                      {auditQuery.isFetchingNextPage ? "Loading…" : "Load older events"}
                     </Button>
                   </div>
                 )}
@@ -671,77 +557,5 @@ export function ServerSettingsPage({
         </div>
       </div>
     </section>
-  );
-}
-
-function ProbeStatusBadge({
-  probe,
-  isFresh,
-  testing,
-}: {
-  probe: ProbeDiagnostic | null;
-  isFresh: boolean;
-  testing: boolean;
-}) {
-  if (testing) {
-    return (
-      <span className="rounded-full border border-border bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground">
-        Probing…
-      </span>
-    );
-  }
-  if (!probe) {
-    return (
-      <span className="rounded-full border border-border bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground">
-        Not tested
-      </span>
-    );
-  }
-  if (!isFresh) {
-    return (
-      <span className="rounded-full border border-[#d9c99e] bg-[#fdf9ec] px-2.5 py-0.5 text-xs font-medium text-[#6e5314]">
-        Modified
-      </span>
-    );
-  }
-  if (probe.overall === "ok") {
-    return (
-      <span className="rounded-full border border-[#a9d5ba] bg-[#edf8f1] px-2.5 py-0.5 text-xs font-semibold text-[#1b6539]">
-        Verified
-      </span>
-    );
-  }
-  return (
-    <span className="rounded-full border border-[#e3b2b9] bg-[#fcf0f1] px-2.5 py-0.5 text-xs font-semibold text-[#812231]">
-      Failed
-    </span>
-  );
-}
-
-function StageItem({
-  label,
-  stage,
-}: {
-  label: string;
-  stage: { status: ProbeStageStatus; detail: string };
-}) {
-  const tone: Record<ProbeStageStatus, { badge: string; text: string }> = {
-    ok: { badge: "bg-[#edf8f1] text-[#1b6539] border-[#a9d5ba]", text: "Pass" },
-    warning: { badge: "bg-[#fdf9ec] text-[#6e5314] border-[#d9c99e]", text: "Note" },
-    error: { badge: "bg-[#fcf0f1] text-[#812231] border-[#e3b2b9]", text: "Fail" },
-    skipped: { badge: "bg-muted text-muted-foreground border-border", text: "Skip" },
-  };
-  const current = tone[stage.status];
-
-  return (
-    <li className="rounded-md border border-border px-3 py-2">
-      <div className="flex items-center justify-between gap-2">
-        <span className="font-semibold">{label}</span>
-        <span className={`rounded border px-1.5 py-0.2 text-[11px] font-semibold ${current.badge}`}>
-          {current.text}
-        </span>
-      </div>
-      <p className="mt-1 font-mono text-[11px] leading-relaxed text-muted-foreground wrap-anywhere">{stage.detail}</p>
-    </li>
   );
 }

@@ -2,7 +2,6 @@ package biz
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -30,10 +29,6 @@ var (
 	ErrTargetChanged       = errors.New("ticket target snapshot changed")
 	ErrInvalidJobState     = errors.New("job state does not allow this operation")
 )
-
-type PostgresTicketExecutor interface {
-	Execute(ctx context.Context, ep postgres.Endpoint, plan postgres.TicketExecutionPlan) postgres.TicketExecutionOutcome
-}
 
 type TicketConfig struct {
 	DefaultSchema         string `json:"defaultSchema,omitempty"`
@@ -203,8 +198,8 @@ type Tickets struct {
 	dbRefs   *data.DatabaseRefStore
 	store    *data.TicketStore
 	audit    *data.AuditStore
-	pgCat    PostgresCatalog
-	executor PostgresTicketExecutor
+	pgCat    *postgres.Catalog
+	executor *postgres.TicketExecutor
 	box      *secretbox.Box
 
 	workerOwner string
@@ -221,11 +216,10 @@ func NewTickets(
 	dbRefs *data.DatabaseRefStore,
 	store *data.TicketStore,
 	audit *data.AuditStore,
-	pgCat PostgresCatalog,
-	executor PostgresTicketExecutor,
+	pgCat *postgres.Catalog,
+	executor *postgres.TicketExecutor,
 	box *secretbox.Box,
 ) *Tickets {
-	ownerID, _ := newWorkerOwnerID()
 	return &Tickets{
 		servers:     servers,
 		dbRefs:      dbRefs,
@@ -234,7 +228,7 @@ func NewTickets(
 		pgCat:       pgCat,
 		executor:    executor,
 		box:         box,
-		workerOwner: ownerID,
+		workerOwner: newPrefixedHexID("wrk_"),
 		wakeCh:      make(chan struct{}, 1),
 		runningCtx:  make(map[string]context.CancelFunc),
 		jobWaiters:  make(map[string]chan struct{}),
@@ -340,21 +334,8 @@ func (t *Tickets) Get(ctx context.Context, serverID, ticketID string) (TicketDTO
 
 	var timeline []AuditEvent
 	if rec.JobID != "" && t.audit != nil {
-		events, aErr := t.audit.ListByJob(ctx, rec.ServerID, rec.JobID)
-		if aErr == nil {
-			timeline = make([]AuditEvent, 0, len(events))
-			for _, e := range events {
-				timeline = append(timeline, AuditEvent{
-					ID:        e.ID,
-					ActorType: e.ActorType,
-					Actor:     e.ActorName,
-					Action:    e.Action,
-					Outcome:   e.Outcome,
-					Target:    e.Target,
-					Detail:    e.Detail,
-					CreatedAt: e.CreatedAt.UTC().Format(time.RFC3339),
-				})
-			}
+		if events, aErr := t.audit.ListByJob(ctx, rec.ServerID, rec.JobID); aErr == nil {
+			timeline = toAuditEvents(events)
 		}
 	}
 	return toTicketDTO(rec, timeline), nil
@@ -453,7 +434,7 @@ func (t *Tickets) Create(
 
 	opKey := strings.TrimSpace(idempotencyKey)
 	if opKey == "" {
-		opKey, _ = newWorkerOwnerID()
+		opKey = newPrefixedHexID("wrk_")
 	}
 	reqHash := hashTicketRequest(srv.ID, dbRef.ID, execRole, kind, title, reason, sqlText, cfg)
 
@@ -961,20 +942,10 @@ func (t *Tickets) runClaimedJob(appCtx context.Context, job data.JobRecord) {
 		return
 	}
 
-	adminSecret, err := t.box.Open(srv.AdminConn.CredentialCiphertext, srv.ID+":admin")
+	ep, err := openAdminEndpoint(t.box, srv, dbRef.Name)
 	if err != nil {
 		t.finishClaimedJob(job, "failed", 0, "", "credential_error", "Failed to decrypt server admin credential.", "ticket.failed")
 		return
-	}
-
-	ep := postgres.Endpoint{
-		Host:     srv.Host,
-		Port:     srv.Port,
-		Database: dbRef.Name,
-		Username: srv.AdminConn.Username,
-		Password: adminSecret,
-		TLSMode:  srv.TLSMode,
-		CARef:    srv.CARef,
 	}
 
 	defaultSchema := snap.DefaultSchema
@@ -1177,7 +1148,7 @@ func (t *Tickets) RunSystemAction(
 		ephemeralCipher = sealed
 	}
 
-	opKey, _ := newWorkerOwnerID()
+	opKey := newPrefixedHexID("wrk_")
 	sqlText := strings.TrimSpace(req.RedactedSQLText)
 	if sqlText == "" {
 		sqlText = strings.Join(req.Statements, ";\n") + ";"
@@ -1318,33 +1289,12 @@ func (t *Tickets) resolveActiveDatabaseByName(
 	}
 
 	if t.pgCat != nil {
-		secret, err := t.box.Open(srv.AdminConn.CredentialCiphertext, srv.ID+":admin")
+		ep, err := openAdminEndpoint(t.box, srv, srv.MaintenanceDatabase)
 		if err != nil {
 			return data.DatabaseRefRecord{}, err
 		}
-		ep := postgres.Endpoint{
-			Host:     srv.Host,
-			Port:     srv.Port,
-			Database: srv.MaintenanceDatabase,
-			Username: srv.AdminConn.Username,
-			Password: secret,
-			TLSMode:  srv.TLSMode,
-			CARef:    srv.CARef,
-		}
-		metas, err := t.pgCat.ListDatabases(ctx, ep)
-		if err != nil {
+		if _, _, err := syncObservedDatabases(ctx, t.pgCat, t.dbRefs, srv.ID, ep); err != nil {
 			return data.DatabaseRefRecord{}, wrapPgError(err)
-		}
-		obs := make([]data.ObservedDatabase, 0, len(metas))
-		for _, m := range metas {
-			obs = append(obs, data.ObservedDatabase{
-				PostgresOID: m.OID,
-				Name:        m.Name,
-				OwnerName:   m.Owner,
-			})
-		}
-		if _, err := t.dbRefs.SyncObserved(ctx, srv.ID, obs, time.Now().UTC()); err != nil {
-			return data.DatabaseRefRecord{}, err
 		}
 		if dbRef, found, err := t.dbRefs.GetActiveByName(ctx, srv.ID, dbName); err != nil {
 			return data.DatabaseRefRecord{}, err
@@ -1417,33 +1367,13 @@ func (t *Tickets) resolveActiveTarget(ctx context.Context, serverID, databaseID 
 	if err != nil {
 		return data.ServerRecord{}, data.DatabaseRefRecord{}, err
 	}
-	if !found {
+	if !found && t.pgCat != nil {
 		// Sync live databases once in case database_refs hasn't been populated yet
-		if t.pgCat != nil {
-			if secret, sErr := t.box.Open(srv.AdminConn.CredentialCiphertext, srv.ID+":admin"); sErr == nil {
-				ep := postgres.Endpoint{
-					Host:     srv.Host,
-					Port:     srv.Port,
-					Database: srv.MaintenanceDatabase,
-					Username: srv.AdminConn.Username,
-					Password: secret,
-					TLSMode:  srv.TLSMode,
-					CARef:    srv.CARef,
-				}
-				if metas, lErr := t.pgCat.ListDatabases(ctx, ep); lErr == nil {
-					obs := make([]data.ObservedDatabase, 0, len(metas))
-					for _, m := range metas {
-						obs = append(obs, data.ObservedDatabase{
-							PostgresOID: m.OID,
-							Name:        m.Name,
-							OwnerName:   m.Owner,
-						})
-					}
-					_, _ = t.dbRefs.SyncObserved(ctx, srv.ID, obs, time.Now().UTC())
-					dbRef, found, err = t.dbRefs.GetActive(ctx, srv.ID, dbID)
-					if err != nil {
-						return data.ServerRecord{}, data.DatabaseRefRecord{}, err
-					}
+		if ep, epErr := openAdminEndpoint(t.box, srv, srv.MaintenanceDatabase); epErr == nil {
+			if _, _, sErr := syncObservedDatabases(ctx, t.pgCat, t.dbRefs, srv.ID, ep); sErr == nil {
+				dbRef, found, err = t.dbRefs.GetActive(ctx, srv.ID, dbID)
+				if err != nil {
+					return data.ServerRecord{}, data.DatabaseRefRecord{}, err
 				}
 			}
 		}
@@ -1739,12 +1669,4 @@ func toTicketDTO(rec data.TicketRecord, timeline []AuditEvent) TicketDTO {
 		dto.ReconciliationNote = jDto.ReconciliationNote
 	}
 	return dto
-}
-
-func newWorkerOwnerID() (string, error) {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "wrk_default", err
-	}
-	return "wrk_" + hex.EncodeToString(b[:]), nil
 }

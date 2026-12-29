@@ -48,17 +48,14 @@ type QueryRunner struct {
 	pools         *PoolManager
 }
 
-func NewQueryRunner() *QueryRunner {
+func NewQueryRunner(pools *PoolManager) *QueryRunner {
 	return &QueryRunner{
 		DialTimeout:   3 * time.Second,
 		StmtTimeout:   DefaultQueryTimeout,
 		MaxRows:       DefaultMaxRows,
 		MaxResultByte: DefaultMaxResultByte,
+		pools:         pools,
 	}
-}
-
-func (r *QueryRunner) SetPoolManager(pm *PoolManager) {
-	r.pools = pm
 }
 
 func (r *QueryRunner) ExecuteReadOnly(
@@ -84,7 +81,7 @@ func (r *QueryRunner) ExecuteReadOnly(
 	defer cancel()
 
 	start := time.Now()
-	pconn, err := acquireConn(execCtx, r.pools, ep, "pg-one-sql-workbench", r.DialTimeout)
+	pconn, err := r.pools.Acquire(execCtx, ep, "pg-one-sql-workbench", r.DialTimeout)
 	if err != nil {
 		return QueryExecutionResult{}, extractQueryError(err), err
 	}

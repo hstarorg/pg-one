@@ -1,6 +1,7 @@
 package data
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -8,6 +9,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/hstarorg/pg-one/internal/infra/pgbackrest"
 )
 
 var (
@@ -118,18 +121,7 @@ type AgentPresenceUpdate struct {
 	SystemIdentifier  string
 }
 
-type ObservedSetInput struct {
-	Label         string
-	BackupType    string
-	ParentLabel   string
-	StartedAtMs   int64
-	StoppedAtMs   int64
-	SizeBytes     int64
-	RepoSizeBytes int64
-	ArchiveStart  string
-	ArchiveStop   string
-	Error         bool
-}
+type ObservedSetInput = pgbackrest.ObservedBackupSet
 
 type CompleteBackupJobParams struct {
 	ServerID       string
@@ -166,16 +158,17 @@ func NewBackupStore(db *sql.DB) *BackupStore {
 // Agent Token & Presence
 // ============================================================================
 
+const backupAgentSelectSQL = `
+	SELECT
+		id, server_id, token_prefix, token_hash,
+		COALESCE(hostname, ''), COALESCE(pgbackrest_version, ''),
+		COALESCE(pg_data_path, ''), COALESCE(system_identifier, ''),
+		last_seen_at, rotated_at, created_at
+	FROM backup_agents
+`
+
 func (s *BackupStore) GetAgentByServer(ctx context.Context, serverID string) (BackupAgentRecord, bool, error) {
-	row := s.db.QueryRowContext(ctx, `
-		SELECT
-			id, server_id, token_prefix, token_hash,
-			COALESCE(hostname, ''), COALESCE(pgbackrest_version, ''),
-			COALESCE(pg_data_path, ''), COALESCE(system_identifier, ''),
-			last_seen_at, rotated_at, created_at
-		FROM backup_agents
-		WHERE server_id = ?
-	`, serverID)
+	row := s.db.QueryRowContext(ctx, backupAgentSelectSQL+` WHERE server_id = ?`, serverID)
 	rec, err := scanBackupAgent(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return BackupAgentRecord{}, false, nil
@@ -202,10 +195,7 @@ func (s *BackupStore) UpsertAgentToken(
 	var existingID string
 	err = tx.QueryRowContext(ctx, `SELECT id FROM backup_agents WHERE server_id = ?`, serverID).Scan(&existingID)
 	if errors.Is(err, sql.ErrNoRows) {
-		newID, idErr := newRandomPrefixedID("agt_")
-		if idErr != nil {
-			return BackupAgentRecord{}, idErr
-		}
+		newID := newPrefixedHexID("agt_")
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO backup_agents (
 				id, server_id, token_prefix, token_hash, rotated_at, created_at
@@ -232,15 +222,7 @@ func (s *BackupStore) UpsertAgentToken(
 		return BackupAgentRecord{}, err
 	}
 
-	row := tx.QueryRowContext(ctx, `
-		SELECT
-			id, server_id, token_prefix, token_hash,
-			COALESCE(hostname, ''), COALESCE(pgbackrest_version, ''),
-			COALESCE(pg_data_path, ''), COALESCE(system_identifier, ''),
-			last_seen_at, rotated_at, created_at
-		FROM backup_agents
-		WHERE server_id = ?
-	`, serverID)
+	row := tx.QueryRowContext(ctx, backupAgentSelectSQL+` WHERE server_id = ?`, serverID)
 	rec, err := scanBackupAgent(row)
 	if err != nil {
 		return BackupAgentRecord{}, err
@@ -263,15 +245,7 @@ func (s *BackupStore) AuthenticateAndTouchAgent(
 	}
 	defer tx.Rollback()
 
-	row := tx.QueryRowContext(ctx, `
-		SELECT
-			id, server_id, token_prefix, token_hash,
-			COALESCE(hostname, ''), COALESCE(pgbackrest_version, ''),
-			COALESCE(pg_data_path, ''), COALESCE(system_identifier, ''),
-			last_seen_at, rotated_at, created_at
-		FROM backup_agents
-		WHERE token_hash = ?
-	`, tokenHash)
+	row := tx.QueryRowContext(ctx, backupAgentSelectSQL+` WHERE token_hash = ?`, tokenHash)
 	rec, err := scanBackupAgent(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return BackupAgentRecord{}, ErrAgentUnauthorized
@@ -292,10 +266,10 @@ func (s *BackupStore) AuthenticateAndTouchAgent(
 		return BackupAgentRecord{}, ErrAgentUnauthorized
 	}
 
-	host := firstNonEmptyStr(presence.Hostname, rec.Hostname)
-	ver := firstNonEmptyStr(presence.PGBackRestVersion, rec.PGBackRestVersion)
-	pgData := firstNonEmptyStr(presence.PGDataPath, rec.PGDataPath)
-	sysID := firstNonEmptyStr(presence.SystemIdentifier, rec.SystemIdentifier)
+	host := cmp.Or(strings.TrimSpace(presence.Hostname), strings.TrimSpace(rec.Hostname))
+	ver := cmp.Or(strings.TrimSpace(presence.PGBackRestVersion), strings.TrimSpace(rec.PGBackRestVersion))
+	pgData := cmp.Or(strings.TrimSpace(presence.PGDataPath), strings.TrimSpace(rec.PGDataPath))
+	sysID := cmp.Or(strings.TrimSpace(presence.SystemIdentifier), strings.TrimSpace(rec.SystemIdentifier))
 	nowMs := now.UTC().UnixMilli()
 
 	_, err = tx.ExecContext(ctx, `
@@ -326,16 +300,17 @@ func (s *BackupStore) AuthenticateAndTouchAgent(
 // Repositories & Schedules
 // ============================================================================
 
+const backupRepoSelectSQL = `
+	SELECT
+		id, server_id, stanza, repo_number, kind, config_json,
+		COALESCE(credential_ref, ''), retention_full, wal_archive_ok,
+		status, verified_at, last_info_at, COALESCE(last_error, ''),
+		created_at, updated_at, retired_at
+	FROM backup_repositories
+`
+
 func (s *BackupStore) GetActiveRepository(ctx context.Context, serverID string) (BackupRepositoryRecord, bool, error) {
-	row := s.db.QueryRowContext(ctx, `
-		SELECT
-			id, server_id, stanza, repo_number, kind, config_json,
-			COALESCE(credential_ref, ''), retention_full, wal_archive_ok,
-			status, verified_at, last_info_at, COALESCE(last_error, ''),
-			created_at, updated_at, retired_at
-		FROM backup_repositories
-		WHERE server_id = ? AND retired_at IS NULL
-	`, serverID)
+	row := s.db.QueryRowContext(ctx, backupRepoSelectSQL+` WHERE server_id = ? AND retired_at IS NULL`, serverID)
 	rec, err := scanBackupRepository(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return BackupRepositoryRecord{}, false, nil
@@ -347,16 +322,7 @@ func (s *BackupStore) GetActiveRepository(ctx context.Context, serverID string) 
 }
 
 func (s *BackupStore) ListRetiredRepositories(ctx context.Context, serverID string) ([]BackupRepositoryRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT
-			id, server_id, stanza, repo_number, kind, config_json,
-			COALESCE(credential_ref, ''), retention_full, wal_archive_ok,
-			status, verified_at, last_info_at, COALESCE(last_error, ''),
-			created_at, updated_at, retired_at
-		FROM backup_repositories
-		WHERE server_id = ? AND retired_at IS NOT NULL
-		ORDER BY retired_at DESC
-	`, serverID)
+	rows, err := s.db.QueryContext(ctx, backupRepoSelectSQL+` WHERE server_id = ? AND retired_at IS NOT NULL ORDER BY retired_at DESC`, serverID)
 	if err != nil {
 		return nil, err
 	}
@@ -431,11 +397,7 @@ func (s *BackupStore) SaveRepository(
 			}
 		}
 
-		newID, idErr := newRandomPrefixedID("rep_")
-		if idErr != nil {
-			return BackupRepositoryRecord{}, idErr
-		}
-		rec.ID = newID
+		rec.ID = newPrefixedHexID("rep_")
 		if rec.RepoNumber <= 0 {
 			rec.RepoNumber = 1
 		}
@@ -460,15 +422,7 @@ func (s *BackupStore) SaveRepository(
 		return BackupRepositoryRecord{}, err
 	}
 
-	row := tx.QueryRowContext(ctx, `
-		SELECT
-			id, server_id, stanza, repo_number, kind, config_json,
-			COALESCE(credential_ref, ''), retention_full, wal_archive_ok,
-			status, verified_at, last_info_at, COALESCE(last_error, ''),
-			created_at, updated_at, retired_at
-		FROM backup_repositories
-		WHERE id = ?
-	`, rec.ID)
+	row := tx.QueryRowContext(ctx, backupRepoSelectSQL+` WHERE id = ?`, rec.ID)
 	saved, err := scanBackupRepository(row)
 	if err != nil {
 		return BackupRepositoryRecord{}, err
@@ -604,10 +558,7 @@ func (s *BackupStore) SaveSchedules(
 			SELECT id FROM backup_schedules WHERE repository_id = ? AND backup_type = ?
 		`, repositoryID, item.BackupType).Scan(&existingID)
 		if errors.Is(err, sql.ErrNoRows) {
-			newID, idErr := newRandomPrefixedID("sch_")
-			if idErr != nil {
-				return nil, idErr
-			}
+			newID := newPrefixedHexID("sch_")
 			_, err = tx.ExecContext(ctx, `
 				INSERT INTO backup_schedules (
 					id, server_id, repository_id, backup_type, week_days_json,
@@ -692,14 +643,8 @@ func (s *BackupStore) EnqueueRun(
 		return existingRun, true, nil
 	}
 
-	jobID, err := newRandomPrefixedID("job_")
-	if err != nil {
-		return BackupRunRecord{}, false, err
-	}
-	runID, err := newRandomPrefixedID("bkr_")
-	if err != nil {
-		return BackupRunRecord{}, false, err
-	}
+	jobID := newPrefixedHexID("job_")
+	runID := newPrefixedHexID("bkr_")
 
 	nowUTC := now.UTC()
 	job.ID = jobID
@@ -969,14 +914,8 @@ func (s *BackupStore) TriggerScheduledSlot(
 		}
 	}
 
-	jobID, err := newRandomPrefixedID("job_")
-	if err != nil {
-		return false, BackupRunRecord{}, err
-	}
-	runID, err := newRandomPrefixedID("bkr_")
-	if err != nil {
-		return false, BackupRunRecord{}, err
-	}
+	jobID := newPrefixedHexID("job_")
+	runID := newPrefixedHexID("bkr_")
 
 	jobStatus := "queued"
 	if skipReason != "" {
@@ -1074,9 +1013,9 @@ func (s *BackupStore) ClaimNextBackupJobForServer(
 
 	// Do not dispatch new backup actions (except sync_info which resolves reconciliation!)
 	// while a previous backup job on this server is in `needs_reconciliation`.
-	var candidateJobID, candidateAction, candidateRepoRetired string
+	var candidateJobID, candidateRepoRetired string
 	err = tx.QueryRowContext(ctx, `
-		SELECT j.id, br.action, COALESCE(CAST(rp.retired_at AS TEXT), '')
+		SELECT j.id, COALESCE(CAST(rp.retired_at AS TEXT), '')
 		FROM jobs j
 		JOIN backup_runs br ON br.job_id = j.id
 		JOIN backup_repositories rp ON rp.id = br.repository_id
@@ -1104,14 +1043,13 @@ func (s *BackupStore) ClaimNextBackupJobForServer(
 		  )
 		ORDER BY j.available_at ASC, j.created_at ASC
 		LIMIT 1
-	`, serverID, nowMs).Scan(&candidateJobID, &candidateAction, &candidateRepoRetired)
+	`, serverID, nowMs).Scan(&candidateJobID, &candidateRepoRetired)
 	if errors.Is(err, sql.ErrNoRows) {
 		return BackupRunRecord{}, false, nil
 	}
 	if err != nil {
 		return BackupRunRecord{}, false, err
 	}
-	_ = candidateAction
 
 	if candidateRepoRetired != "" {
 		// Target repository was retired after this run was queued; mark skipped immediately.
@@ -1125,26 +1063,9 @@ func (s *BackupStore) ClaimNextBackupJobForServer(
 		return BackupRunRecord{}, false, nil
 	}
 
-	leaseID, err := newRandomPrefixedID("lse_")
-	if err != nil {
+	claimed, err := claimJobLeaseTx(ctx, tx, candidateJobID, leaseOwner, leaseTTL, nowMs)
+	if err != nil || !claimed {
 		return BackupRunRecord{}, false, err
-	}
-	expiresMs := now.UTC().Add(leaseTTL).UnixMilli()
-
-	res, err := tx.ExecContext(ctx, `
-		UPDATE jobs
-		SET status = 'running',
-		    claimed_at = ?,
-		    lease_id = ?,
-		    lease_owner = ?,
-		    lease_expires_at = ?
-		WHERE id = ? AND status = 'queued'
-	`, nowMs, leaseID, leaseOwner, expiresMs, candidateJobID)
-	if err != nil {
-		return BackupRunRecord{}, false, err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return BackupRunRecord{}, false, nil
 	}
 
 	claimedRun, found, err := getRunByJobIDTx(ctx, tx, serverID, candidateJobID)
@@ -1254,11 +1175,7 @@ func (s *BackupStore) CompleteBackupJob(ctx context.Context, p CompleteBackupJob
 				SELECT id FROM backup_sets WHERE repository_id = ? AND label = ?
 			`, run.RepositoryID, lbl).Scan(&setID)
 			if errors.Is(scanErr, sql.ErrNoRows) {
-				newSetID, idErr := newRandomPrefixedID("bks_")
-				if idErr != nil {
-					return BackupRunRecord{}, idErr
-				}
-				setID = newSetID
+				setID = newPrefixedHexID("bks_")
 				_, err = tx.ExecContext(ctx, `
 					INSERT INTO backup_sets (
 						id, server_id, repository_id, label, backup_type, parent_label,
@@ -1517,10 +1434,7 @@ func (s *BackupStore) CompleteBackupJob(ctx context.Context, p CompleteBackupJob
 
 	// 4. Update backup_runs & jobs + write audit event.
 	if run.Action == "restore_drill" && finalStatus != "cancelled" {
-		drillID, err := newRandomPrefixedID("drl_")
-		if err != nil {
-			return BackupRunRecord{}, err
-		}
+		drillID := newPrefixedHexID("drl_")
 		notes := errSummary
 		if finalStatus == "succeeded" {
 			notes = "PGOne restored the selected backup and queried the recovered instance through a private socket."
@@ -1802,14 +1716,6 @@ type BackupRunPage struct {
 	NextCursor string
 }
 
-func (s *BackupStore) ListRuns(ctx context.Context, serverID string, limit int) ([]BackupRunRecord, error) {
-	page, err := s.ListRunsPage(ctx, serverID, "", limit)
-	if err != nil {
-		return nil, err
-	}
-	return page.Runs, nil
-}
-
 func (s *BackupStore) ListRunsPage(
 	ctx context.Context,
 	serverID, cursor string,
@@ -1961,14 +1867,8 @@ func (s *BackupStore) EnsureAutoSyncInfoForReconciliation(
 		return false, err
 	}
 
-	jobID, err := newRandomPrefixedID("job_")
-	if err != nil {
-		return false, err
-	}
-	runID, err := newRandomPrefixedID("bkr_")
-	if err != nil {
-		return false, err
-	}
+	jobID := newPrefixedHexID("job_")
+	runID := newPrefixedHexID("bkr_")
 	opKey := fmt.Sprintf("autosync_%s_%d", repositoryID, nowMs)
 	if err := insertJobTx(ctx, tx, JobRecord{
 		ID:             jobID,
@@ -2132,11 +2032,7 @@ func (s *BackupStore) RecordRestoreDrill(
 		return RestoreDrillRecord{}, err
 	}
 
-	drillID, err := newRandomPrefixedID("drl_")
-	if err != nil {
-		return RestoreDrillRecord{}, err
-	}
-	drill.ID = drillID
+	drill.ID = newPrefixedHexID("drl_")
 	drill.CreatedAt = now.UTC()
 	if drill.VerifiedAt.IsZero() {
 		drill.VerifiedAt = drill.CreatedAt
@@ -2312,43 +2208,9 @@ func scanBackupRun(r rowScanner) (BackupRunRecord, error) {
 
 	j.ServerID = rec.ServerID
 	j.Kind = "backup"
-	j.AvailableAt = time.UnixMilli(jAvailMs).UTC()
-	j.CreatedAt = time.UnixMilli(jCreatedMs).UTC()
-	if jClaimMs.Valid {
-		t := time.UnixMilli(jClaimMs.Int64).UTC()
-		j.ClaimedAt = &t
-	}
-	if jExpMs.Valid {
-		t := time.UnixMilli(jExpMs.Int64).UTC()
-		j.LeaseExpiresAt = &t
-	}
-	if jCancelMs.Valid {
-		t := time.UnixMilli(jCancelMs.Int64).UTC()
-		j.CancelRequestedAt = &t
-	}
-	if jFinMs.Valid {
-		t := time.UnixMilli(jFinMs.Int64).UTC()
-		j.FinishedAt = &t
-	}
-	if jDurMs.Valid {
-		v := jDurMs.Int64
-		j.DurationMs = &v
-	}
-	if jReconMs.Valid {
-		t := time.UnixMilli(jReconMs.Int64).UTC()
-		j.ReconciledAt = &t
-	}
+	applyJobTimestamps(&j, jAvailMs, jCreatedMs, jClaimMs, jExpMs, jCancelMs, jFinMs, jDurMs, jReconMs)
 	rec.Job = j
 	return rec, nil
-}
-
-func firstNonEmptyStr(values ...string) string {
-	for _, v := range values {
-		if strings.TrimSpace(v) != "" {
-			return strings.TrimSpace(v)
-		}
-	}
-	return ""
 }
 
 func boolToInt(v bool) int {

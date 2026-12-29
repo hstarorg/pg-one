@@ -33,14 +33,14 @@ type Endpoint struct {
 }
 
 type DatabaseMeta struct {
-	OID              int64
-	Name             string
-	Owner            string
-	Encoding         string
-	SizeLabel        string
-	IsTemplate       bool
-	Connectable      bool
-	RestrictedReason string
+	OID              int64  `json:"oid"`
+	Name             string `json:"name"`
+	Owner            string `json:"owner"`
+	Encoding         string `json:"encoding"`
+	SizeLabel        string `json:"sizeLabel"`
+	IsTemplate       bool   `json:"isTemplate,omitempty"`
+	Connectable      bool   `json:"connectable"`
+	RestrictedReason string `json:"restrictedReason,omitempty"`
 }
 
 type SchemaMeta struct {
@@ -102,13 +102,13 @@ type RelationDetail struct {
 }
 
 type PreviewRequest struct {
-	FilterColumn   string
-	FilterOperator string // "contains" | "eq" | "neq" | "gt" | "gte" | "lt" | "lte" | "is_null" | "not_null"
-	FilterValue    string
-	SortColumn     string // "__pk__" or verified column name
-	SortDirection  string // "ASC" | "DESC"
-	Limit          int
-	Offset         int
+	FilterColumn   string `json:"filterColumn,omitempty"`
+	FilterOperator string `json:"filterOperator,omitempty"` // "contains" | "eq" | "neq" | "gt" | "gte" | "lt" | "lte" | "is_null" | "not_null"
+	FilterValue    string `json:"filterValue,omitempty"`
+	SortColumn     string `json:"sortColumn,omitempty"`    // "__pk__" or verified column name
+	SortDirection  string `json:"sortDirection,omitempty"` // "ASC" | "DESC"
+	Limit          int    `json:"limit,omitempty"`
+	Offset         int    `json:"offset,omitempty"`
 }
 
 type PreviewResult struct {
@@ -127,19 +127,16 @@ type Catalog struct {
 	pools        *PoolManager
 }
 
-func NewCatalog() *Catalog {
+func NewCatalog(pools *PoolManager) *Catalog {
 	return &Catalog{
 		DialTimeout:  3 * time.Second,
 		QueryTimeout: 10 * time.Second,
+		pools:        pools,
 	}
 }
 
-func (c *Catalog) SetPoolManager(pm *PoolManager) {
-	c.pools = pm
-}
-
 func (c *Catalog) acquireConn(ctx context.Context, ep Endpoint) (*PooledConn, error) {
-	return acquireConn(ctx, c.pools, ep, "pg-one-catalog", c.DialTimeout)
+	return c.pools.Acquire(ctx, ep, "pg-one-catalog", c.DialTimeout)
 }
 
 func (c *Catalog) ListDatabases(ctx context.Context, ep Endpoint) ([]DatabaseMeta, error) {
@@ -729,7 +726,7 @@ func (c *Catalog) PreviewRelation(
 
 // QuoteIdentifier quotes a PostgreSQL identifier safely using double quotes.
 func QuoteIdentifier(ident string) string {
-	return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"`
+	return pgx.Identifier{ident}.Sanitize()
 }
 
 // FormatIdentifierDisplay keeps simple lowercase identifiers unquoted for clean copyable SQL,

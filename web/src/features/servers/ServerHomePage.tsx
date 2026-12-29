@@ -465,6 +465,8 @@ export function TicketStatusBadge({ status }: { status: string }) {
       return <Badge variant="neutral">Ready to execute</Badge>;
     case "cancelled":
       return <Badge variant="neutral">Cancelled</Badge>;
+    case "skipped":
+      return <Badge variant="neutral">Skipped</Badge>;
     default:
       return <Badge variant="neutral">{status}</Badge>;
   }

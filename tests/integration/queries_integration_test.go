@@ -17,45 +17,8 @@ func TestSqlWorkbenchQueriesCancelAndHistoryIntegration(t *testing.T) {
 	ts := NewTestServer(t, "", nil)
 	cookie := bootstrapSignedInAdmin(t, ts)
 
-	// 1. Register server WITHOUT query role first -> SELECT fails with 409 query_role_required,
-	//    while DML rejection still works cleanly so Carry into Ticket is never blocked.
-	resp, body := ts.RequestJSON(http.MethodPost, "/api/v1/servers", map[string]any{
-		"name":                   "Workbench PG",
-		"host":                   pg.Host,
-		"port":                   pg.Port,
-		"maintenanceDatabase":    pg.Database,
-		"tlsMode":                "prefer",
-		"adminUsername":          pg.AdminUser,
-		"adminPassword":          pg.AdminPassword,
-		"queryConnectionEnabled": false,
-	}, cookie)
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("register server = %d: %s", resp.StatusCode, string(body))
-	}
-	var srv biz.Server
-	if err := json.Unmarshal(body, &srv); err != nil {
-		t.Fatal(err)
-	}
-
-	// Sync database refs
-	resp, body = ts.RequestJSON(http.MethodGet, "/api/v1/servers/"+srv.ID+"/databases", nil, cookie)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("list databases = %d: %s", resp.StatusCode, string(body))
-	}
-	var dbList biz.DatabaseListResult
-	if err := json.Unmarshal(body, &dbList); err != nil {
-		t.Fatal(err)
-	}
-	var maintDBID string
-	for _, d := range dbList.Databases {
-		if d.Name == pg.Database {
-			maintDBID = d.ID
-			break
-		}
-	}
-	if maintDBID == "" {
-		t.Fatalf("maintenance database %q not found in %+v", pg.Database, dbList.Databases)
-	}
+	srv := registerTestServer(t, ts, pg, cookie, "Workbench PG", false)
+	maintDBID := lookupDatabaseID(t, ts, cookie, srv.ID, pg.Database)
 
 	queriesPath := fmt.Sprintf("/api/v1/servers/%s/databases/%s/queries", srv.ID, maintDBID)
 
@@ -96,7 +59,7 @@ func TestSqlWorkbenchQueriesCancelAndHistoryIntegration(t *testing.T) {
 	})
 
 	// Without dedicated query role configured, valid SELECT runs seamlessly via AdminConn inside a strict READ ONLY transaction!
-	resp, body = ts.RequestJSON(http.MethodPost, queriesPath, map[string]any{
+	resp, body := ts.RequestJSON(http.MethodPost, queriesPath, map[string]any{
 		"queryId": "qry_admin_readonly_fallback",
 		"sql":     "SELECT current_user::text, current_setting('transaction_read_only') AS ro;",
 	}, cookie)

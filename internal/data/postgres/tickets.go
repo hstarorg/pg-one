@@ -29,8 +29,6 @@ type TicketExecutionPlan struct {
 	StatementTimeoutSec int
 	LockTimeoutSec      int
 	Statements          []string
-	// CommitFailureHook is used strictly in tests to simulate a lost PostgreSQL commit acknowledgement.
-	CommitFailureHook func() error
 }
 
 type TicketExecutionOutcome struct {
@@ -71,30 +69,7 @@ func (e *TicketExecutor) Execute(
 	}
 
 	start := time.Now()
-
-	tlsCfg, fallbackCfg, err := buildTLSConfigs(ep.Host, ep.TLSMode, ep.CARef)
-	if err != nil {
-		return TicketExecutionOutcome{
-			Outcome:      "failed",
-			DurationMs:   time.Since(start).Milliseconds(),
-			FailedStage:  "connect",
-			ErrorCode:    "tls_config_error",
-			ErrorMessage: err.Error(),
-		}
-	}
-	connCfg, err := makeConnConfig(ep.Host, ep.Port, ep.Database, ep.Username, ep.Password, tlsCfg, fallbackCfg, e.DialTimeout)
-	if err != nil {
-		return TicketExecutionOutcome{
-			Outcome:      "failed",
-			DurationMs:   time.Since(start).Milliseconds(),
-			FailedStage:  "connect",
-			ErrorCode:    "conn_config_error",
-			ErrorMessage: err.Error(),
-		}
-	}
-	connCfg.RuntimeParams["application_name"] = "pg-one-ticket-worker"
-
-	conn, err := pgx.ConnectConfig(ctx, connCfg)
+	conn, err := dialStandaloneConn(ctx, ep, "pg-one-ticket-worker", e.DialTimeout)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return TicketExecutionOutcome{
@@ -257,7 +232,6 @@ func (e *TicketExecutor) executeSingleTx(
 	}
 
 	results := make([]TicketStatementResult, 0, len(plan.Statements))
-	backendPID := conn.PgConn().PID()
 
 	// Watch for user cancellation during statement execution: send PostgreSQL Protocol CancelRequest
 	// (`conn.PgConn().CancelRequest`) first so PostgreSQL interrupts the active statement with SQLSTATE 57014
@@ -274,38 +248,17 @@ func (e *TicketExecutor) executeSingleTx(
 			_ = conn.PgConn().CancelRequest(cancelReqCtx)
 		}
 	}()
-	_ = backendPID
 
 	for idx, stmt := range plan.Statements {
 		stmtNo := idx + 1
 		if errors.Is(ctx.Err(), context.Canceled) {
-			for i := range results {
-				results[i].Uncommitted = true
-			}
-			rbCtx, rbCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			rbErr := tx.Rollback(rbCtx)
-			rbCancel()
-			if rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
-				return TicketExecutionOutcome{
-					Outcome:       "needs_reconciliation",
-					DurationMs:    time.Since(start).Milliseconds(),
-					FailedStage:   fmt.Sprintf("statement_%d_rollback", stmtNo),
-					ErrorCode:     "rollback_unconfirmed",
-					ErrorMessage:  fmt.Sprintf("Cancelled before statement #%d, and rollback confirmation failed: %v", stmtNo, rbErr),
-					Statements:    results,
-					ObservedDBOID: liveDBOID,
-				}
-			}
-			return TicketExecutionOutcome{
-				Outcome:           "cancelled",
-				DurationMs:        time.Since(start).Milliseconds(),
-				FailedStage:       fmt.Sprintf("statement_%d", stmtNo),
-				ErrorCode:         "57014",
-				ErrorMessage:      fmt.Sprintf("Cancelled before statement #%d; transaction rolled back cleanly.", stmtNo),
-				Statements:        results,
-				ObservedDBOID:     liveDBOID,
-				ConfirmedRollback: true,
-			}
+			return rollbackCancelledTx(
+				tx, start, results, liveDBOID,
+				fmt.Sprintf("statement_%d", stmtNo),
+				fmt.Sprintf("statement_%d_rollback", stmtNo),
+				fmt.Sprintf("Cancelled before statement #%d; transaction rolled back cleanly.", stmtNo),
+				fmt.Sprintf("Cancelled before statement #%d, and rollback confirmation failed", stmtNo),
+			)
 		}
 
 		// Use an independent timeout context (not directly bound to ctx) so CancelRequest interrupts
@@ -315,7 +268,6 @@ func (e *TicketExecutor) executeSingleTx(
 		stmtCancel()
 
 		if execErr != nil {
-			// Mark all previously executed statements in this single transaction as Uncommitted!
 			for i := range results {
 				results[i].Uncommitted = true
 			}
@@ -327,35 +279,19 @@ func (e *TicketExecutor) executeSingleTx(
 				ErrorMessage: msg,
 			})
 
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return rollbackCancelledTx(
+					tx, start, results, liveDBOID,
+					fmt.Sprintf("statement_%d", stmtNo),
+					fmt.Sprintf("statement_%d_rollback", stmtNo),
+					fmt.Sprintf("Cancelled at statement #%d; transaction rolled back cleanly.", stmtNo),
+					fmt.Sprintf("Cancellation requested during statement #%d, and rollback confirmation failed", stmtNo),
+				)
+			}
+
 			rbCtx, rbCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			rbErr := tx.Rollback(rbCtx)
 			rbCancel()
-
-			wasCancel := errors.Is(ctx.Err(), context.Canceled) || code == "57014" && errors.Is(ctx.Err(), context.Canceled)
-			if wasCancel {
-				if rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
-					return TicketExecutionOutcome{
-						Outcome:       "needs_reconciliation",
-						DurationMs:    time.Since(start).Milliseconds(),
-						FailedStage:   fmt.Sprintf("statement_%d_rollback", stmtNo),
-						ErrorCode:     "rollback_unconfirmed",
-						ErrorMessage:  fmt.Sprintf("Cancellation requested during statement #%d, and rollback confirmation failed: %v", stmtNo, rbErr),
-						Statements:    results,
-						ObservedDBOID: liveDBOID,
-					}
-				}
-				return TicketExecutionOutcome{
-					Outcome:           "cancelled",
-					DurationMs:        time.Since(start).Milliseconds(),
-					FailedStage:       fmt.Sprintf("statement_%d", stmtNo),
-					ErrorCode:         "57014",
-					ErrorMessage:      fmt.Sprintf("Cancelled at statement #%d; transaction rolled back cleanly.", stmtNo),
-					Statements:        results,
-					ObservedDBOID:     liveDBOID,
-					ConfirmedRollback: true,
-				}
-			}
-
 			return TicketExecutionOutcome{
 				Outcome:           "failed",
 				DurationMs:        time.Since(start).Milliseconds(),
@@ -382,33 +318,13 @@ func (e *TicketExecutor) executeSingleTx(
 
 	// If cancel was requested right before COMMIT, roll back cleanly instead of committing!
 	if errors.Is(ctx.Err(), context.Canceled) {
-		for i := range results {
-			results[i].Uncommitted = true
-		}
-		rbCtx, rbCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		rbErr := tx.Rollback(rbCtx)
-		rbCancel()
-		if rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
-			return TicketExecutionOutcome{
-				Outcome:       "needs_reconciliation",
-				DurationMs:    time.Since(start).Milliseconds(),
-				FailedStage:   "pre_commit_cancel",
-				ErrorCode:     "rollback_unconfirmed",
-				ErrorMessage:  fmt.Sprintf("Cancel requested before commit, but rollback confirmation failed: %v", rbErr),
-				Statements:    results,
-				ObservedDBOID: liveDBOID,
-			}
-		}
-		return TicketExecutionOutcome{
-			Outcome:           "cancelled",
-			DurationMs:        time.Since(start).Milliseconds(),
-			FailedStage:       "pre_commit_cancel",
-			ErrorCode:         "57014",
-			ErrorMessage:      "Cancelled before transaction commit; all statements rolled back.",
-			Statements:        results,
-			ObservedDBOID:     liveDBOID,
-			ConfirmedRollback: true,
-		}
+		return rollbackCancelledTx(
+			tx, start, results, liveDBOID,
+			"pre_commit_cancel",
+			"pre_commit_cancel",
+			"Cancelled before transaction commit; all statements rolled back.",
+			"Cancel requested before commit, but rollback confirmation failed",
+		)
 	}
 
 	// Commit with an independent short context so a network/commit error is properly classified
@@ -416,9 +332,6 @@ func (e *TicketExecutor) executeSingleTx(
 	commitErr := tx.Commit(commitCtx)
 	commitCancel()
 
-	if commitErr == nil && plan.CommitFailureHook != nil {
-		commitErr = plan.CommitFailureHook()
-	}
 	if commitErr == nil && e.TestCommitHook != nil {
 		commitErr = e.TestCommitHook(dbName)
 	}
@@ -590,6 +503,42 @@ func (e *TicketExecutor) executeAutocommit(
 		DurationMs:    time.Since(start).Milliseconds(),
 		Statements:    results,
 		ObservedDBOID: liveDBOID,
+	}
+}
+
+func rollbackCancelledTx(
+	tx pgx.Tx,
+	start time.Time,
+	results []TicketStatementResult,
+	liveDBOID int64,
+	cancelStage, rollbackFailStage, okMsg, failPrefix string,
+) TicketExecutionOutcome {
+	for i := range results {
+		results[i].Uncommitted = true
+	}
+	rbCtx, rbCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	rbErr := tx.Rollback(rbCtx)
+	rbCancel()
+	if rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
+		return TicketExecutionOutcome{
+			Outcome:       "needs_reconciliation",
+			DurationMs:    time.Since(start).Milliseconds(),
+			FailedStage:   rollbackFailStage,
+			ErrorCode:     "rollback_unconfirmed",
+			ErrorMessage:  fmt.Sprintf("%s: %v", failPrefix, rbErr),
+			Statements:    results,
+			ObservedDBOID: liveDBOID,
+		}
+	}
+	return TicketExecutionOutcome{
+		Outcome:           "cancelled",
+		DurationMs:        time.Since(start).Milliseconds(),
+		FailedStage:       cancelStage,
+		ErrorCode:         "57014",
+		ErrorMessage:      okMsg,
+		Statements:        results,
+		ObservedDBOID:     liveDBOID,
+		ConfirmedRollback: true,
 	}
 }
 

@@ -47,28 +47,8 @@ func TestTicketsTransactionalRolloutIdempotencyRollbackCancelAndReconciliationIn
 	cookie := bootstrapSignedInAdmin(t, ts)
 
 	// Register Server 1 & Server 2 to verify cross-server and cross-database isolation
-	registerSrv := func(name string) biz.Server {
-		resp, body := ts.RequestJSON(http.MethodPost, "/api/v1/servers", map[string]any{
-			"name":                   name,
-			"host":                   pg.Host,
-			"port":                   pg.Port,
-			"maintenanceDatabase":    pg.Database,
-			"tlsMode":                "prefer",
-			"adminUsername":          pg.AdminUser,
-			"adminPassword":          pg.AdminPassword,
-			"queryConnectionEnabled": false,
-		}, cookie)
-		if resp.StatusCode != http.StatusCreated {
-			t.Fatalf("register server %s = %d: %s", name, resp.StatusCode, string(body))
-		}
-		var srv biz.Server
-		if err := json.Unmarshal(body, &srv); err != nil {
-			t.Fatal(err)
-		}
-		return srv
-	}
-	srv1 := registerSrv("Tickets PG Primary")
-	srv2 := registerSrv("Tickets PG Secondary")
+	srv1 := registerTestServer(t, ts, pg, cookie, "Tickets PG Primary", false)
+	srv2 := registerTestServer(t, ts, pg, cookie, "Tickets PG Secondary", false)
 
 	// Create target database on srv1
 	dbName := fmt.Sprintf("tickets_db_%d", time.Now().UnixNano()%100000)

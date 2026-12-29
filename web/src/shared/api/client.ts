@@ -1,3 +1,5 @@
+import i18n from "@/i18n";
+
 interface RequestOptions {
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   data?: unknown;
@@ -45,7 +47,7 @@ export async function request<T>(
   if (!response.ok) {
     const error: unknown = await response.json().catch(() => null);
     const obj = error && typeof error === "object" ? (error as Record<string, unknown>) : null;
-    const message = typeof obj?.message === "string" ? obj.message : "PGOne could not complete the request.";
+    const message = typeof obj?.message === "string" ? obj.message : i18n.t("common.errors.requestFailed");
     const code = typeof obj?.code === "string" ? obj.code : undefined;
     const fieldErrors =
       obj?.fieldErrors && typeof obj.fieldErrors === "object"
@@ -59,5 +61,5 @@ export async function request<T>(
 }
 
 export function errorMessage(error: unknown) {
-  return error instanceof APIError ? error.message : "Could not reach PGOne. Try again.";
+  return error instanceof APIError ? error.message : i18n.t("common.errors.unreachable");
 }

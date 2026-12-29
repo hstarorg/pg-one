@@ -122,6 +122,19 @@ func TestRolesMembershipsSCRAMPasswordsAndGrantTemplatesIntegration(t *testing.T
 		t.Fatalf("unexpected created role attributes: %+v", appRole)
 	}
 
+	// Verify GET /roles/:oid returns full role detail, and invalid/missing OIDs return 404
+	var fetchedRole postgres.RoleDetail
+	ts.MustJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/roles/%d", srv.ID, appRole.OID), nil, cookie, http.StatusOK, &fetchedRole)
+	if fetchedRole.OID != appRole.OID || fetchedRole.Name != appRoleName {
+		t.Fatalf("GET /roles/%d = %+v, want %s", appRole.OID, fetchedRole, appRoleName)
+	}
+	for _, badOID := range []string{"0", "-1", "notanumber", "999999999"} {
+		badResp, _ := ts.RequestJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/roles/%s", srv.ID, badOID), nil, cookie)
+		if badResp.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET /roles/%s status = %d, want 404", badOID, badResp.StatusCode)
+		}
+	}
+
 	// Verify the SCRAM-SHA-256 pre-hashed verifier actually authenticates a real pgx connection to PostgreSQL!
 	if err := tryDirectRoleConnect(t, pg, dbName, appRoleName, initialSecret); err != nil {
 		t.Fatalf("SCRAM-SHA-256 verifier failed real PostgreSQL login for %s: %v", appRoleName, err)
@@ -232,7 +245,40 @@ func TestRolesMembershipsSCRAMPasswordsAndGrantTemplatesIntegration(t *testing.T
 		t.Fatalf("expected readwrite role to INSERT+SELECT on invoices: %v", err)
 	}
 
-	// 7. Revoke direct TABLE grant -> verify direct grant removed while PUBLIC DATABASE CONNECT remains visible
+	// 7. Revoke direct grants across all supported scopes (TABLE, VIEW, SEQUENCE, DEFAULT PRIVILEGES TABLES/SEQUENCES, SCHEMA, DATABASE, SCHEMA_PUBLIC, DATABASE_PUBLIC)
+	// First test validation errors & superuser protection on revocations
+	for _, badRevoke := range []struct {
+		name string
+		oid  int64
+		body map[string]any
+		want int
+	}{
+		{name: "unsupported scope", oid: appRole.OID, body: map[string]any{"scope": "FUNCTION", "databaseName": dbName}, want: http.StatusBadRequest},
+		{name: "missing database", oid: appRole.OID, body: map[string]any{"scope": "DATABASE"}, want: http.StatusBadRequest},
+		{name: "missing schema for SCHEMA", oid: appRole.OID, body: map[string]any{"scope": "SCHEMA", "databaseName": dbName}, want: http.StatusBadRequest},
+		{name: "missing object for TABLE", oid: appRole.OID, body: map[string]any{"scope": "TABLE", "databaseName": dbName, "schemaName": "public"}, want: http.StatusBadRequest},
+		{name: "superuser immutable", oid: superOID, body: map[string]any{"scope": "DATABASE", "databaseName": dbName}, want: http.StatusForbidden},
+	} {
+		rResp, rBody := ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/roles/%d/revocations", srv.ID, badRevoke.oid), badRevoke.body, cookie)
+		if rResp.StatusCode != badRevoke.want {
+			t.Fatalf("revoke validation %s = %d, want %d: %s", badRevoke.name, rResp.StatusCode, badRevoke.want, string(rBody))
+		}
+	}
+
+	// Custom password reset (plus short password rejection)
+	resp, _ = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/roles/%d/password-reset", srv.ID, appRole.OID), map[string]any{"password": "short"}, cookie)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("short custom password reset = %d, want 400", resp.StatusCode)
+	}
+	customResetSecret := "CustomRoleSecret99!"
+	resp, body = ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/roles/%d/password-reset", srv.ID, appRole.OID), map[string]any{"password": customResetSecret}, cookie)
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(body), customResetSecret) {
+		t.Fatalf("custom password reset = %d (leaked=%v): %s", resp.StatusCode, strings.Contains(string(body), customResetSecret), string(body))
+	}
+	if err := tryDirectRoleConnect(t, pg, dbName, appRoleName, customResetSecret); err != nil {
+		t.Fatalf("custom reset password failed login: %v", err)
+	}
+
 	resp, body = ts.RequestJSON(
 		http.MethodPost,
 		fmt.Sprintf("/api/v1/servers/%s/roles/%d/revocations", srv.ID, appRole.OID),
@@ -254,6 +300,23 @@ func TestRolesMembershipsSCRAMPasswordsAndGrantTemplatesIntegration(t *testing.T
 	for _, g := range appRole.Grants {
 		if g.Scope == "TABLE" && g.ObjectName == "invoices" && g.Source == "direct" {
 			t.Fatalf("expected direct TABLE grant on invoices to be revoked, still present: %+v", g)
+		}
+	}
+
+	// Revoke SEQUENCE, VIEW, DEFAULT PRIVILEGES (TABLES & SEQUENCES), SCHEMA, DATABASE, SCHEMA_PUBLIC, DATABASE_PUBLIC
+	for _, rev := range []map[string]any{
+		{"scope": "SEQUENCE", "databaseName": dbName, "schemaName": "public", "objectName": "invoices_seq", "privileges": []string{}},
+		{"scope": "VIEW", "databaseName": dbName, "schemaName": "public", "objectName": "invoices", "privileges": []string{}},
+		{"scope": "DEFAULT PRIVILEGES", "databaseName": dbName, "schemaName": "public", "creatorRole": pg.AdminUser, "objectKind": "TABLES", "privileges": []string{}},
+		{"scope": "DEFAULT PRIVILEGES", "databaseName": dbName, "schemaName": "public", "creatorRole": pg.AdminUser, "objectKind": "SEQUENCES", "privileges": []string{}},
+		{"scope": "SCHEMA", "databaseName": dbName, "schemaName": "public", "privileges": []string{}},
+		{"scope": "DATABASE", "databaseName": dbName, "privileges": []string{}},
+		{"scope": "SCHEMA_PUBLIC", "databaseName": dbName, "schemaName": "public"},
+		{"scope": "DATABASE_PUBLIC", "databaseName": dbName},
+	} {
+		rResp, rBody := ts.RequestJSON(http.MethodPost, fmt.Sprintf("/api/v1/servers/%s/roles/%d/revocations", srv.ID, appRole.OID), rev, cookie)
+		if rResp.StatusCode != http.StatusOK {
+			t.Fatalf("revoke scope %v = %d: %s", rev["scope"], rResp.StatusCode, string(rBody))
 		}
 	}
 
@@ -370,7 +433,7 @@ func TestRolesMembershipsSCRAMPasswordsAndGrantTemplatesIntegration(t *testing.T
 	}
 
 	// 9. Verify audit log contains role lifecycle actions and ZERO password leaks
-	resp, body = ts.RequestJSON(http.MethodGet, "/api/v1/servers/"+srv.ID+"/audit-events?limit=30", nil, cookie)
+	resp, body = ts.RequestJSON(http.MethodGet, "/api/v1/servers/"+srv.ID+"/audit-events?limit=100", nil, cookie)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /audit-events = %d", resp.StatusCode)
 	}

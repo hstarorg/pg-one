@@ -18,6 +18,26 @@ test("onboard outbound pg-one agent, verify Disk repository, schedule backups, r
   const tokenMatch = /--token=(pga_[a-f0-9]+)/.exec(cmdText);
   expect(tokenMatch).not.toBeNull();
   const agentToken = tokenMatch![1]!;
+
+  // Simulate non-HTTPS LAN access (`isSecureContext === false`, `navigator.clipboard === undefined`) inside open Dialog
+  await page.evaluate(() => {
+    Object.defineProperty(window, "isSecureContext", { value: false, configurable: true });
+    Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+    (window as unknown as { __httpCopied?: string }).__httpCopied = "";
+    document.addEventListener(
+      "copy",
+      () => {
+        const el = document.activeElement as HTMLTextAreaElement | null;
+        (window as unknown as { __httpCopied?: string }).__httpCopied =
+          el && "selectionStart" in el ? el.value.slice(el.selectionStart ?? 0, el.selectionEnd ?? 0) : "";
+      },
+      { once: true },
+    );
+  });
+  await page.getByRole("button", { name: "Copy startup command" }).click();
+  await expect(page.getByRole("button", { name: "Copied!" })).toBeVisible();
+  expect(await page.evaluate(() => (window as unknown as { __httpCopied?: string }).__httpCopied)).toBe(cmdText);
+
   await page.getByRole("button", { name: "Done" }).click();
 
   // 2. Launch real compiled `pg-one agent` subprocess against this isolated control plane

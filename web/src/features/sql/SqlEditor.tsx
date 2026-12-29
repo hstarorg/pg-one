@@ -3,6 +3,7 @@ import { Compartment, EditorState, Prec, Transaction } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 import { basicSetup } from "codemirror";
 import { useEffect, useLayoutEffect, useRef, type RefObject } from "react";
+import { useTranslation } from "react-i18next";
 
 const editorTheme = EditorView.theme({
   "&": { fontSize: "0.75rem" },
@@ -19,8 +20,10 @@ export function SqlEditor({ value, schema, editorRef, onChange, onRun }: {
   onChange: (value: string) => void;
   onRun: () => void;
 }) {
+  const { t } = useTranslation();
   const mount = useRef<HTMLDivElement>(null);
   const language = useRef(new Compartment());
+  const contentAttrs = useRef(new Compartment());
   const latest = useRef({ value, onChange, onRun });
   useLayoutEffect(() => {
     latest.current = { value, onChange, onRun };
@@ -36,7 +39,9 @@ export function SqlEditor({ value, schema, editorRef, onChange, onRun }: {
           basicSetup,
           editorTheme,
           language.current.of(sql({ dialect: PostgreSQL })),
-          EditorView.contentAttributes.of({ "aria-label": "SQL query editor", spellcheck: "false" }),
+          contentAttrs.current.of(
+            EditorView.contentAttributes.of({ "aria-label": t("sql.editorAria"), spellcheck: "false" }),
+          ),
           Prec.high(keymap.of([{
             key: "Mod-Enter",
             run: () => {
@@ -65,6 +70,15 @@ export function SqlEditor({ value, schema, editorRef, onChange, onRun }: {
       effects: language.current.reconfigure(sql({ dialect: PostgreSQL, schema, defaultSchema: "public" })),
     });
   }, [editorRef, schema]);
+
+  const editorAriaLabel = t("sql.editorAria");
+  useEffect(() => {
+    editorRef.current?.dispatch({
+      effects: contentAttrs.current.reconfigure(
+        EditorView.contentAttributes.of({ "aria-label": editorAriaLabel, spellcheck: "false" }),
+      ),
+    });
+  }, [editorRef, editorAriaLabel]);
 
   useLayoutEffect(() => {
     const view = editorRef.current;

@@ -1,10 +1,12 @@
 import type { EditorView } from "@codemirror/view";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router";
 import { APIError, errorMessage } from "@/shared/api/client";
 import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
+import { copyToClipboard } from "@/shared/ui/clipboard";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/select";
 import { CellInspectorDialog, VirtualDataGrid } from "@/shared/ui/VirtualDataGrid";
 import { listDatabaseRelations, listServerDatabases, quoteIdent } from "../catalog/api";
@@ -30,6 +32,7 @@ function isBoilerplateOrEmptySql(raw: string): boolean {
 }
 
 export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; servers: ManagedServer[] }) {
+  const { t } = useTranslation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { sqlDraft, setSqlDraft, setTicketSeed, tabs, setTabs, activeTabId, setActiveTabId,
@@ -48,13 +51,13 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
 
   const initialTab = useMemo<SqlTab>(() => ({
     id: "tab_1",
-    title: "Query 1",
+    title: t("sql.tabTitle", { num: 1 }),
     serverId: server.id,
     serverName: server.name,
     databaseId: defaultDb?.id ?? "",
     databaseName: defaultDb?.name ?? server.maintenanceDatabase,
     sql: INITIAL_TAB_BOILERPLATE_SQL,
-  }), [server.id, server.name, server.maintenanceDatabase, defaultDb]);
+  }), [server.id, server.name, server.maintenanceDatabase, defaultDb, t]);
 
   useEffect(() => {
     if (dbsQuery.isPending) return;
@@ -90,7 +93,7 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
     const newId = makeClientId("tab");
     const tab: SqlTab = {
       id: newId,
-      title: "Preview · " + sqlDraft.databaseName,
+      title: t("sql.previewTabTitle", { db: sqlDraft.databaseName }),
       serverId: sqlDraft.serverId,
       serverName: server.name,
       databaseId: sqlDraft.databaseId,
@@ -100,7 +103,7 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
     setTabs((current) => [...current, tab]);
     setActiveTabId(newId);
     setSqlDraft(null);
-  }, [sqlDraft, setSqlDraft, setTabs, setActiveTabId, server.id, server.name]);
+  }, [sqlDraft, setSqlDraft, setTabs, setActiveTabId, server.id, server.name, t]);
 
   // 2. Live Relations in active tab's target database for Schema Quick Reference
   const relationsQuery = useQuery({
@@ -179,8 +182,8 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
     const id = makeClientId("tab");
     setTabs((prev) => {
       let maxNum = nextTabSeqRef.current;
-      for (const t of prev) {
-        const m = /^Query (\d+)$/.exec(t.title);
+      for (const tab of prev) {
+        const m = /(\d+)$/.exec(tab.title);
         if (m) maxNum = Math.max(maxNum, Number(m[1]));
       }
       const nextNum = maxNum + 1;
@@ -189,7 +192,7 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
         ...prev,
         {
           id,
-          title: `Query ${nextNum}`,
+          title: t("sql.tabTitle", { num: nextNum }),
           serverId: server.id,
           serverName: server.name,
           databaseId: defaultDb?.id ?? "",
@@ -244,7 +247,7 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
         result: {
           status: "failed",
           durationMs: 0,
-          error: { code: "empty_query", message: "Enter a read-only SELECT query to run." },
+          error: { code: "empty_query", message: t("sql.emptyQueryError") },
         },
       });
       return;
@@ -289,7 +292,7 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
           result: {
             status: "cancelled",
             durationMs: 0,
-            error: { code: "57014", message: "Query cancelled by user." },
+            error: { code: "57014", message: t("sql.cancelledByUser") },
           },
         });
       } else {
@@ -325,7 +328,9 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
     setTicketSeed({
       databaseId: effectiveDatabaseId,
       kind: isDdl ? "DDL" : "DML",
-      title: `${isDdl ? "Schema change" : "Data update"} on ${effectiveDatabaseName}`,
+      title: isDdl
+        ? t("sql.ticketSeedDdl", { db: effectiveDatabaseName })
+        : t("sql.ticketSeedDml", { db: effectiveDatabaseName }),
       sqlText,
     });
     navigate(`${serverPath(activeTab.serverId)}/tickets/new`);
@@ -338,10 +343,12 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
         : typeof raw === "object"
           ? JSON.stringify(raw, null, 2)
           : String(raw);
-    void navigator.clipboard?.writeText(text);
-    setCopiedNotice("Copied cell");
-    window.setTimeout(() => setCopiedNotice(""), 1500);
-  }, []);
+    void copyToClipboard(text).then((ok) => {
+      if (!ok) return;
+      setCopiedNotice(t("sql.copiedCell"));
+      window.setTimeout(() => setCopiedNotice(""), 1500);
+    });
+  }, [t]);
 
   const handleExpandCell = useCallback((title: string, content: string) => {
     setExpandedCell({ title, content });
@@ -355,16 +362,17 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
       <div className="mb-5 flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 id="sql-heading" className="text-3xl font-bold tracking-tight">
-            SQL workbench
+            {t("sql.title")}
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Read-only query console · Enforces <code className="font-mono text-xs">SET TRANSACTION READ ONLY</code> ·
-            Limits: 30s timeout, 1,000 rows, 10 MiB.
+            {t("sql.subtitlePrefix")}
+            <code className="font-mono text-xs">SET TRANSACTION READ ONLY</code>
+            {t("sql.subtitleSuffix")}
           </p>
         </div>
 
         <div className="flex items-center gap-2 text-xs">
-          <span className="text-muted-foreground">Query session:</span>
+          <span className="text-muted-foreground">{t("sql.querySession")}</span>
           {hasDedicatedQueryRole ? (
             <Select
               value={effectiveSessionMode}
@@ -372,28 +380,28 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                 if (v) setSessionMode(v as QuerySessionMode);
               }}
             >
-              <SelectTrigger className="h-8 w-72 bg-card font-mono text-xs" aria-label="Query session mode">
+              <SelectTrigger className="h-8 w-72 bg-card font-mono text-xs" aria-label={t("sql.sessionModeAria")}>
                 <SelectValue>
                   {(v: QuerySessionMode | null) =>
                     v === "query_role"
-                      ? `${targetServer?.queryUsername} · Dedicated query role`
-                      : `${targetServer?.adminUsername} · READ ONLY tx (Recommended)`
+                      ? `${targetServer?.queryUsername} · ${t("sql.dedicatedQueryRole")}`
+                      : `${targetServer?.adminUsername} · ${t("sql.readOnlyTxRecommended")}`
                   }
                 </SelectValue>
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="admin_ro">
                   <span className="font-mono font-semibold">{targetServer?.adminUsername}</span>
-                  <span className="ml-2 text-xs text-muted-foreground">READ ONLY tx (Recommended)</span>
+                  <span className="ml-2 text-xs text-muted-foreground">{t("sql.readOnlyTxRecommended")}</span>
                 </SelectItem>
                 <SelectItem value="query_role">
                   <span className="font-mono font-semibold">{targetServer?.queryUsername}</span>
-                  <span className="ml-2 text-xs text-muted-foreground">Dedicated query role</span>
+                  <span className="ml-2 text-xs text-muted-foreground">{t("sql.dedicatedQueryRole")}</span>
                 </SelectItem>
               </SelectContent>
             </Select>
           ) : (
-            <Badge variant="ok">{targetServer?.adminUsername} · READ ONLY tx</Badge>
+            <Badge variant="ok">{t("sql.readOnlyTxBadge", { admin: targetServer?.adminUsername ?? "" })}</Badge>
           )}
         </div>
       </div>
@@ -425,7 +433,7 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                     {tabs.length > 1 && (
                       <button
                         type="button"
-                        aria-label={`Close ${tab.title}`}
+                        aria-label={t("sql.closeTabAria", { title: tab.title })}
                         onClick={() => closeTab(tab.id)}
                         className="ml-0.5 text-muted-foreground hover:text-foreground"
                       >
@@ -436,13 +444,13 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                 );
               })}
               <Button type="button" variant="ghost" size="xs" onClick={addTab}>
-                + New tab
+                {t("sql.newTab")}
               </Button>
             </div>
 
             {/* Explicit target selector per tab */}
             <div className="flex items-center gap-2 text-xs">
-              <span className="text-muted-foreground">Target:</span>
+              <span className="text-muted-foreground">{t("sql.targetLabel")}</span>
               <Badge variant="mono">{activeTab.serverName}</Badge>
               {targetDatabases.length > 0 ? (
                 <Select
@@ -453,8 +461,8 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                     if (found) updateActiveTab({ databaseId: found.id, databaseName: found.name, result: undefined });
                   }}
                 >
-                  <SelectTrigger className="h-7 w-40 bg-card font-mono text-xs" aria-label="Target database">
-                    <SelectValue>{() => resolvedDatabase?.name ?? "Select database"}</SelectValue>
+                  <SelectTrigger className="h-7 w-40 bg-card font-mono text-xs" aria-label={t("sql.targetDbAria")}>
+                    <SelectValue>{() => resolvedDatabase?.name ?? t("sql.selectDatabase")}</SelectValue>
                   </SelectTrigger>
                   <SelectContent>
                     {targetDatabases.map((d) => (
@@ -475,14 +483,14 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
             {!targetAvailable && (!targetServer || !targetDatabasesQuery.isPending) && (
               <p role="alert" className="mb-3 text-xs text-destructive">
                 {targetDatabasesQuery.isError
-                  ? "Could not verify the target database. Refresh the database list to continue."
-                  : `Database ${activeTab.serverName} / ${activeTab.databaseName} is unavailable. Select a database to continue.`}
+                  ? t("sql.targetError")
+                  : t("sql.targetUnavailable", { server: activeTab.serverName, db: activeTab.databaseName })}
               </p>
             )}
             {targetDatabasesQuery.isError && (
               <Button type="button" variant="outline" size="xs" className="mb-3"
                 onClick={() => void targetDatabasesQuery.refetch()}>
-                Refresh databases
+                {t("sql.refreshDatabases")}
               </Button>
             )}
             <SqlEditor
@@ -502,7 +510,7 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                   disabled={isAnyRunning || !targetAvailable}
                   className="min-h-9 px-4"
                 >
-                  {isRunningActiveTab ? "Running query…" : "Run read-only query"}
+                  {isRunningActiveTab ? t("sql.runningQuery") : t("sql.runQuery")}
                 </Button>
                 <Button
                   type="button"
@@ -511,7 +519,7 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                   disabled={isAnyRunning || !targetAvailable}
                   onClick={() => void executeQuery(true)}
                 >
-                  Explain query
+                  {t("sql.explainQuery")}
                 </Button>
                 {isRunningActiveTab && (
                   <Button
@@ -520,7 +528,7 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                     className="min-h-9"
                     onClick={() => void handleCancelRunning()}
                   >
-                    Cancel query
+                    {t("sql.cancelQuery")}
                   </Button>
                 )}
                 <Button
@@ -530,12 +538,13 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                   onClick={() => convertToTicket(getSelectedOrFullSql())}
                   disabled={!targetAvailable}
                 >
-                  Send to DDL/DML ticket
+                  {t("sql.sendToTicket")}
                 </Button>
               </div>
               <span className="text-xs text-muted-foreground">
-                Shortcut: <kbd className="rounded border border-border bg-muted px-1 font-mono text-[10px]">⌘/Ctrl+Enter</kbd>{" "}
-                · Runs selection when highlighted
+                {t("sql.shortcutPrefix")}{" "}
+                <kbd className="rounded border border-border bg-muted px-1 font-mono text-[10px]">⌘/Ctrl+Enter</kbd>{" "}
+                {t("sql.shortcutSuffix")}
               </span>
             </div>
           </div>
@@ -544,28 +553,29 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
           <div className="border-t border-border p-4">
             {!activeTab.result ? (
               <p className="text-xs text-muted-foreground">
-                Press <strong>Run read-only query</strong> to inspect results. Results stay in page memory and are never
-                persisted to browser storage.
+                {t("sql.emptyResultPrefix")}
+                <strong>{t("sql.emptyResultAction")}</strong>
+                {t("sql.emptyResultSuffix")}
               </p>
             ) : activeTab.result.status === "rejected" ? (
               <div className="rounded-r-md border-l-[3px] border-destructive bg-[#fcf0f1] p-3.5 text-xs text-[#812231]">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="font-semibold">Write or non-SELECT statement blocked in read-only workbench</p>
+                  <p className="font-semibold">{t("sql.rejectedTitle")}</p>
                   <Button
                     type="button"
                     size="xs"
                     onClick={() => convertToTicket(activeTab.result?.rejectedSql ?? activeTab.sql)}
                     disabled={!targetAvailable}
                   >
-                    Carry into new Ticket
+                    {t("sql.carryIntoTicket")}
                   </Button>
                 </div>
                 <p className="mt-1.5 leading-relaxed">{activeTab.result.error?.message}</p>
               </div>
             ) : activeTab.result.status === "cancelled" ? (
               <div className="rounded-md border border-[#d9c99e] bg-[#fdf9ec] p-3.5 text-xs text-[#6e5314]">
-                <p className="font-semibold">Query cancelled ({activeTab.result.durationMs} ms)</p>
-                <p className="mt-1">{activeTab.result.error?.message ?? "Execution stopped by user cancellation."}</p>
+                <p className="font-semibold">{t("sql.cancelledTitle", { ms: activeTab.result.durationMs })}</p>
+                <p className="mt-1">{activeTab.result.error?.message ?? t("sql.cancelledFallback")}</p>
               </div>
             ) : activeTab.result.status === "failed" ? (
               <div
@@ -573,12 +583,12 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                 role="alert"
               >
                 <div className="flex flex-wrap items-center gap-2">
-                  <p className="font-semibold">Query execution failed</p>
+                  <p className="font-semibold">{t("sql.failedTitle")}</p>
                   {activeTab.result.error?.code && (
                     <Badge variant="mono">SQLSTATE {activeTab.result.error.code}</Badge>
                   )}
                   {Boolean(activeTab.result.error?.position) && (
-                    <Badge variant="mono">char {activeTab.result.error?.position}</Badge>
+                    <Badge variant="mono">{t("sql.charPosition", { pos: activeTab.result.error?.position })}</Badge>
                   )}
                 </div>
                 <p className="mt-1.5 font-mono leading-relaxed wrap-anywhere">
@@ -588,12 +598,12 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                   <p className="mt-1 font-mono text-[11px] opacity-90">{activeTab.result.error.detail}</p>
                 )}
                 {activeTab.result.error?.hint && (
-                  <p className="mt-1 text-[11px]">Hint: {activeTab.result.error.hint}</p>
+                  <p className="mt-1 text-[11px]">{t("sql.hint", { hint: activeTab.result.error.hint })}</p>
                 )}
               </div>
             ) : activeTab.result.explained ? (
-              <section aria-label="Execution plan">
-                <h2 className="mb-2 text-sm font-semibold">Estimated execution plan</h2>
+              <section aria-label={t("sql.executionPlanAria")}>
+                <h2 className="mb-2 text-sm font-semibold">{t("sql.executionPlanTitle")}</h2>
                 <pre className="max-h-96 overflow-auto rounded border border-border bg-muted/50 p-3 text-xs">
                   {JSON.stringify(activeTab.result.rows?.[0]?.[0] ?? null, null, 2)}
                 </pre>
@@ -602,14 +612,14 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
               <div className="grid gap-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="flex flex-wrap items-center gap-2">
-                    <Badge variant="ok">{activeTab.result.rows?.length ?? 0} row(s)</Badge>
+                    <Badge variant="ok">{t("sql.rowCount", { count: activeTab.result.rows?.length ?? 0 })}</Badge>
                     <span className="font-mono text-muted-foreground">{activeTab.result.durationMs} ms</span>
                     <span className="text-muted-foreground">
-                      source: <span className="font-mono">{activeTab.serverName}/{activeTab.databaseName}</span>
+                      {t("sql.sourceLabel")} <span className="font-mono">{activeTab.serverName}/{activeTab.databaseName}</span>
                     </span>
                     {activeTab.result.executedRole && (
                       <span className="text-muted-foreground">
-                        role: <span className="font-mono">{activeTab.result.executedRole}</span>
+                        {t("sql.roleLabel")} <span className="font-mono">{activeTab.result.executedRole}</span>
                       </span>
                     )}
                     {copiedNotice && <span className="font-medium text-[#1b6539]">{copiedNotice}</span>}
@@ -617,8 +627,8 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                   {activeTab.result.truncated && (
                     <Badge variant="warn">
                       {activeTab.result.truncatedReason === "byte_limit"
-                        ? "Truncated at 10 MiB safety limit"
-                        : "Truncated at 1,000-row safety limit"}
+                        ? t("sql.truncatedByteLimit")
+                        : t("sql.truncatedRowLimit")}
                     </Badge>
                   )}
                   {Boolean(activeTab.result.columns?.length) && (
@@ -627,7 +637,7 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                       activeTab.result?.rows ?? [],
                       activeTab.databaseName,
                     )}>
-                      Export CSV
+                      {t("sql.exportCsv")}
                     </Button>
                   )}
                 </div>
@@ -636,7 +646,7 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                   columns={activeTab.result.columns ?? []}
                   rows={activeTab.result.rows ?? []}
                   getCellValue={(row, _colName, colIdx) => row[colIdx]}
-                  emptyMessage="Query succeeded and returned 0 rows."
+                  emptyMessage={t("sql.zeroRows")}
                   maxHeightPx={560}
                   onCopyCell={copyCellText}
                   onExpandCell={handleExpandCell}
@@ -672,12 +682,13 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
           )}
           <section className="rounded-lg border border-border bg-card p-4">
             <h2 className="text-xs font-semibold text-muted-foreground">
-              Schema objects in <span className="font-mono text-foreground">{activeTab.databaseName}</span>
+              {t("sql.schemaObjectsPrefix")}
+              <span className="font-mono text-foreground">{activeTab.databaseName}</span>
             </h2>
             {relationsQuery.isLoading ? (
-              <p className="mt-2.5 text-xs text-muted-foreground">Loading tables &amp; views…</p>
+              <p className="mt-2.5 text-xs text-muted-foreground">{t("sql.loadingTables")}</p>
             ) : dbRelations.length === 0 ? (
-              <p className="mt-2.5 text-xs text-muted-foreground">No user tables or views in this database yet.</p>
+              <p className="mt-2.5 text-xs text-muted-foreground">{t("sql.noTables")}</p>
             ) : (
               <ul className="mt-2.5 max-h-56 grid gap-1.5 overflow-y-auto text-xs">
                 {dbRelations.map((rel) => (
@@ -712,7 +723,9 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                     >
                       {rel.schema}.{rel.name}
                     </button>
-                    <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{rel.columnCount} cols</span>
+                    <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                      {t("sql.colsShort", { count: rel.columnCount })}
+                    </span>
                   </li>
                 ))}
               </ul>
@@ -721,23 +734,23 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
 
           <section className="rounded-lg border border-border bg-card p-4">
             <div className="flex items-center justify-between gap-2">
-              <h2 className="text-xs font-semibold text-muted-foreground">Query history (30d)</h2>
+              <h2 className="text-xs font-semibold text-muted-foreground">{t("sql.historyTitle")}</h2>
               <Select
                 value={historyDbFilter}
                 onValueChange={(v) => {
                   if (v) setHistoryDbFilter(v);
                 }}
               >
-                <SelectTrigger className="h-6 w-28 bg-card font-mono text-[11px]" aria-label="Filter history by database">
+                <SelectTrigger className="h-6 w-28 bg-card font-mono text-[11px]" aria-label={t("sql.filterHistoryAria")}>
                   <SelectValue>
                     {(val: string | null) => {
-                      if (!val || val === "__all__") return "All DBs";
-                      return userDbs.find((d) => d.id === val)?.name ?? "DB";
+                      if (!val || val === "__all__") return t("sql.allDbs");
+                      return userDbs.find((d) => d.id === val)?.name ?? t("sql.dbFallback");
                     }}
                   </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="__all__">All DBs</SelectItem>
+                  <SelectItem value="__all__">{t("sql.allDbs")}</SelectItem>
                   {userDbs.map((d) => (
                     <SelectItem key={d.id} value={d.id}>
                       <span className="font-mono">{d.name}</span>
@@ -748,9 +761,9 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
             </div>
 
             {historyQuery.isLoading ? (
-              <p className="mt-2.5 text-xs text-muted-foreground">Loading query history…</p>
+              <p className="mt-2.5 text-xs text-muted-foreground">{t("sql.loadingHistory")}</p>
             ) : historyItems.length === 0 ? (
-              <p className="mt-2.5 text-xs text-muted-foreground">No queries recorded on this server yet.</p>
+              <p className="mt-2.5 text-xs text-muted-foreground">{t("sql.noHistory")}</p>
             ) : (
               <>
                 <ul className="mt-2.5 max-h-80 divide-y divide-border overflow-y-auto text-xs">
@@ -769,8 +782,8 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                           >
                             {item.status}
                           </Badge>
-                          {item.kind === "preview" && <Badge variant="mono">preview</Badge>}
-                          {item.explained && <Badge variant="mono">explain</Badge>}
+                          {item.kind === "preview" && <Badge variant="mono">{t("sql.previewBadge")}</Badge>}
+                          {item.explained && <Badge variant="mono">{t("sql.explainBadge")}</Badge>}
                         </div>
                         <span className="font-mono text-[10px] text-muted-foreground">
                           {item.databaseName} · {item.durationMs}ms
@@ -784,7 +797,7 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                           const id = makeClientId("tab");
                           setTabs((current) => [...current, {
                             id,
-                            title: "History · " + item.databaseName,
+                            title: t("sql.historyTabTitle", { db: item.databaseName }),
                             serverId: server.id,
                             serverName: server.name,
                             databaseId: item.databaseId,
@@ -795,7 +808,7 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                         }}
                         className="mt-1 text-[11px] font-semibold text-primary hover:underline"
                       >
-                        Load into editor
+                        {t("sql.loadIntoEditor")}
                       </button>
                     </li>
                   ))}
@@ -810,7 +823,7 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
                       disabled={historyQuery.isFetchingNextPage}
                       onClick={() => void historyQuery.fetchNextPage()}
                     >
-                      {historyQuery.isFetchingNextPage ? "Loading…" : "Load older queries"}
+                      {historyQuery.isFetchingNextPage ? t("common.loading") : t("sql.loadOlderQueries")}
                     </Button>
                   </div>
                 )}

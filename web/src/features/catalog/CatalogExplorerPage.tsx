@@ -9,11 +9,14 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
+import { formatNumber } from "@/i18n";
 import { errorMessage } from "@/shared/api/client";
 import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
 import { Checkbox } from "@/shared/ui/checkbox";
+import { copyToClipboard } from "@/shared/ui/clipboard";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@/shared/ui/dialog";
 import { Input } from "@/shared/ui/input";
 import { Label } from "@/shared/ui/label";
@@ -39,6 +42,7 @@ import {
 } from "./api";
 
 export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
+  const { t, i18n } = useTranslation();
   const { databaseId, relationOid } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
@@ -300,7 +304,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
     event.preventDefault();
     const trimmed = newDbName.trim();
     if (!trimmed) {
-      setDbError("Enter a database name.");
+      setDbError(t("catalog.modals.dbNameRequired"));
       return;
     }
     setDbError("");
@@ -355,10 +359,12 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
   }
 
   function handleCopyQualified(rel: CatalogRelationDetail) {
-    const qualified = `\"${rel.schema.replace(/\"/g, '\"\"')}\".\"${rel.name.replace(/\"/g, '\"\"')}\"`;
-    void navigator.clipboard?.writeText(qualified);
-    setCopiedNotice(`Copied ${qualified}`);
-    window.setTimeout(() => setCopiedNotice(""), 1800);
+    const qualified = `"${rel.schema.replace(/"/g, '""')}"."${rel.name.replace(/"/g, '""')}"`;
+    void copyToClipboard(qualified).then((ok) => {
+      if (!ok) return;
+      setCopiedNotice(t("catalog.relation.copiedNotice", { identifier: qualified }));
+      window.setTimeout(() => setCopiedNotice(""), 1800);
+    });
   }
 
   function openRelationInSqlWorkbench(db: CatalogDatabase, rel: CatalogRelationDetail) {
@@ -381,7 +387,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
     setTicketSeed({
       databaseId: db.id,
       kind: "DDL",
-      title: `Alter ${rel.schema}.${rel.name}`,
+      title: t("catalog.seeds.alterTitle", { schema: rel.schema, name: rel.name }),
       sqlText: `ALTER TABLE ${quoteIdent(rel.schema)}.${quoteIdent(rel.name)}\n  ADD COLUMN updated_at timestamptz DEFAULT now();`,
     });
     navigate(`${base}/tickets/new`);
@@ -391,7 +397,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
     setTicketSeed({
       databaseId: db.id,
       kind: "DDL",
-      title: `Create table in ${db.name}.${schemaName}`,
+      title: t("catalog.seeds.createTableTitle", { db: db.name, schema: schemaName }),
       sqlText: `CREATE TABLE ${quoteIdent(schemaName)}.example_events (\n  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,\n  payload jsonb NOT NULL,\n  created_at timestamptz NOT NULL DEFAULT now()\n);`,
     });
     navigate(`${base}/tickets/new`);
@@ -403,12 +409,12 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
   const safeDbOwner = `"${newDbOwner.replace(/"/g, '""')}"`;
 
   return (
-    <section className="w-full min-w-0" aria-label="Database object explorer">
+    <section className="w-full min-w-0" aria-label={t("catalog.explorerAria")}>
       {/* Top Breadcrumb & Quick Actions */}
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2 text-sm">
           <Link to={`${base}/databases`} className={!activeDb ? "font-bold text-foreground" : "text-link"}>
-            Cluster Catalog
+            {t("catalog.clusterCatalog")}
           </Link>
           {activeDb && (
             <>
@@ -444,7 +450,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
             onClick={() => void refreshAllCatalog()}
             disabled={dbsQuery.isFetching}
           >
-            {dbsQuery.isFetching ? "Refreshing…" : "Refresh"}
+            {dbsQuery.isFetching ? t("common.refreshing") : t("common.refresh")}
           </Button>
           <Button
             type="button"
@@ -455,7 +461,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
               setDbModalOpen(true);
             }}
           >
-            + New database
+            {t("catalog.newDatabase")}
           </Button>
           {activeDb && activeDb.connectable && (
             <Button
@@ -467,7 +473,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                 setSchemaModalDb(activeDb);
               }}
             >
-              + New schema
+              {t("catalog.newSchema")}
             </Button>
           )}
           {activeDb && selectedRelation ? (
@@ -478,14 +484,14 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                 size="sm"
                 onClick={() => openRelationInSqlWorkbench(activeDb, selectedRelation)}
               >
-                Open in SQL workbench
+                {t("catalog.openInSqlWorkbench")}
               </Button>
               <Button
                 type="button"
                 size="sm"
                 onClick={() => openDdlTicketForRelation(activeDb, selectedRelation)}
               >
-                Change via ticket
+                {t("catalog.changeViaTicket")}
               </Button>
             </>
           ) : activeDb && activeDb.connectable ? (
@@ -496,10 +502,10 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                 size="sm"
                 onClick={() => openDatabaseInSqlWorkbench(activeDb)}
               >
-                Query database
+                {t("catalog.queryDatabase")}
               </Button>
               <Button type="button" size="sm" onClick={() => openDdlTicketForDatabase(activeDb)}>
-                DDL ticket
+                {t("catalog.ddlTicket")}
               </Button>
             </>
           ) : null}
@@ -526,27 +532,27 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
         {/* =================================================================== */}
         <aside
           className="relative rounded-lg border border-border bg-card lg:sticky lg:top-[116px]"
-          aria-label="Cluster object tree"
+          aria-label={t("catalog.tree.asideAria")}
         >
           <div
             role="separator"
             aria-orientation="vertical"
-            aria-label="Resize object tree"
+            aria-label={t("catalog.tree.resizeAria")}
             onMouseDown={startTreeResize}
-            title="Drag to resize object tree"
+            title={t("catalog.tree.resizeTitle")}
             className="absolute top-2 -right-2.5 bottom-2 hidden w-2 cursor-col-resize rounded hover:bg-primary/20 lg:block"
           />
           {/* Tree Header & Search */}
           <div className="border-b border-border p-3">
             <div className="mb-2 flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-muted-foreground">Object Explorer</span>
+              <span className="text-xs font-semibold text-muted-foreground">{t("catalog.tree.title")}</span>
               <div className="flex items-center gap-1.5 text-[11px]">
                 <button type="button" onClick={expandAll} className="text-primary hover:underline">
-                  Expand all
+                  {t("catalog.tree.expandAll")}
                 </button>
                 <span className="text-muted-foreground">·</span>
                 <button type="button" onClick={collapseAll} className="text-primary hover:underline">
-                  Collapse
+                  {t("catalog.tree.collapse")}
                 </button>
               </div>
             </div>
@@ -554,9 +560,9 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
             <Input
               value={treeFilter}
               onChange={(e) => setTreeFilter(e.target.value)}
-              placeholder="Search databases and expanded objects…"
+              placeholder={t("catalog.tree.searchPlaceholder")}
               className="h-8 bg-[#fcfcfa] font-mono text-xs"
-              aria-label="Search databases and expanded objects"
+              aria-label={t("catalog.tree.searchAria")}
             />
 
             <div className="mt-2.5 flex flex-wrap items-center gap-x-3.5 gap-y-1.5">
@@ -566,7 +572,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                   checked={showSystemSchemas}
                   onCheckedChange={(c) => setShowSystemSchemas(Boolean(c))}
                 />
-                System schemas
+                {t("catalog.tree.systemSchemas")}
               </Label>
               <Label htmlFor="tree-templates" className="cursor-pointer text-[11px] text-muted-foreground">
                 <Checkbox
@@ -574,7 +580,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                   checked={showTemplates}
                   onCheckedChange={(c) => setShowTemplates(Boolean(c))}
                 />
-                Templates
+                {t("catalog.tree.templates")}
               </Label>
             </div>
           </div>
@@ -582,7 +588,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
           {/* Hierarchical Tree Body */}
           <div className="max-h-[calc(100svh-245px)] overflow-y-auto p-2 text-xs" role="tree">
             {dbsQuery.isLoading ? (
-              <p className="px-2 py-4 text-xs text-muted-foreground">Discovering cluster databases…</p>
+              <p className="px-2 py-4 text-xs text-muted-foreground">{t("catalog.tree.discovering")}</p>
             ) : (
               visibleDatabases.map((db) => {
                 const allDbRels = relationsByDb[db.id] ?? [];
@@ -626,7 +632,11 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                           <button
                             type="button"
                             onClick={() => toggleDbExpand(db.id)}
-                            aria-label={`${isDbOpen ? "Collapse" : "Expand"} database ${db.name}`}
+                            aria-label={
+                              isDbOpen
+                                ? t("catalog.tree.collapseDatabaseAria", { name: db.name })
+                                : t("catalog.tree.expandDatabaseAria", { name: db.name })
+                            }
                             className="flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
                           >
                             <ChevronIcon open={isDbOpen} />
@@ -671,7 +681,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                         {db.connectable && (
                           <button
                             type="button"
-                            title={`New schema in ${db.name}`}
+                            title={t("catalog.tree.newSchemaTitle", { name: db.name })}
                             onClick={() => {
                               setSchemaError("");
                               setSchemaModalDb(db);
@@ -688,7 +698,9 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                     {db.connectable && isDbOpen && (
                       <div className="ml-3.5 border-l border-border pl-2 pt-0.5">
                         {(schemaQuery?.isPending || relationQuery?.isPending) && (
-                          <p role="status" className="px-2 py-1 text-muted-foreground">Loading database objects…</p>
+                          <p role="status" className="px-2 py-1 text-muted-foreground">
+                            {t("catalog.tree.loadingObjects")}
+                          </p>
                         )}
                         {(schemaQuery?.isError || relationQuery?.isError) && (
                           <button type="button" className="px-2 py-1 text-destructive hover:underline"
@@ -696,7 +708,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                               void schemaQuery?.refetch();
                               void relationQuery?.refetch();
                             }}>
-                            Retry loading database objects
+                            {t("catalog.tree.retryObjects")}
                           </button>
                         )}
                         {dbSchemas.map((schema) => {
@@ -738,7 +750,9 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                               {schemaOpen && (
                                 <div className="ml-3.5 border-l border-border/70 pl-2">
                                   {schemaRels.length === 0 ? (
-                                    <p className="px-2 py-1 text-[11px] text-muted-foreground/70">Empty schema</p>
+                                    <p className="px-2 py-1 text-[11px] text-muted-foreground/70">
+                                      {t("catalog.tree.emptySchema")}
+                                    </p>
                                   ) : (
                                     <ul className="grid gap-0.5 py-0.5">
                                       {[...tables, ...views].map((rel) => {
@@ -758,7 +772,9 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                                                 <span className="truncate font-mono">{rel.name}</span>
                                               </span>
                                               <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                                                {rel.kind === "view" ? "view" : `${rel.columnCount}c`}
+                                                {rel.kind === "view"
+                                                  ? t("catalog.tree.viewBadge")
+                                                  : t("catalog.tree.colCountShort", { count: rel.columnCount })}
                                               </span>
                                             </Link>
                                           </li>
@@ -787,19 +803,19 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
           {relationOid && activeDb ? (
             relationDetailQuery.isLoading ? (
               <div className="rounded-lg border border-border bg-card p-6 text-sm text-muted-foreground">
-                Loading relation metadata…
+                {t("catalog.relation.loading")}
               </div>
             ) : relationDetailQuery.isError || !selectedRelation ? (
               <div className="rounded-lg border border-border bg-card p-6">
-                <h1 className="text-lg font-bold">Object unavailable</h1>
+                <h1 className="text-lg font-bold">{t("catalog.relation.unavailableTitle")}</h1>
                 <p className="mt-1.5 text-sm text-muted-foreground">
                   {relationDetailQuery.isError
                     ? errorMessage(relationDetailQuery.error)
-                    : "This table or view may have been dropped or you lack privileges to inspect it."}
+                    : t("catalog.relation.unavailableDescription")}
                 </p>
                 <div className="mt-4">
                   <Button render={<Link to={`${base}/databases/${activeDb.id}`} />} variant="outline" size="sm">
-                    Back to {activeDb.name}
+                    {t("catalog.relation.backToDb", { name: activeDb.name })}
                   </Button>
                 </div>
               </div>
@@ -812,18 +828,26 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                       <h1 className="font-mono text-xl font-bold">
                         {selectedRelation.schema}.{selectedRelation.name}
                       </h1>
-                      <Badge variant="default">{selectedRelation.kind === "view" ? "View" : "Table"}</Badge>
+                      <Badge variant="default">
+                        {selectedRelation.kind === "view"
+                          ? t("catalog.relation.kindView")
+                          : t("catalog.relation.kindTable")}
+                      </Badge>
                       <Badge variant="mono">OID {selectedRelation.oid}</Badge>
                     </div>
                     <p className="mt-1 text-xs text-muted-foreground">
-                      Database: <span className="font-mono font-semibold text-foreground">{activeDb.name}</span> ·
-                      Owner: <span className="font-mono">{selectedRelation.owner}</span> · Size:{" "}
+                      {t("catalog.relation.databaseLabel")}{" "}
+                      <span className="font-mono font-semibold text-foreground">{activeDb.name}</span> ·{" "}
+                      {t("catalog.relation.ownerLabel")} <span className="font-mono">{selectedRelation.owner}</span> ·{" "}
+                      {t("catalog.relation.sizeLabel")}{" "}
                       <span className="font-mono">{selectedRelation.sizeLabel}</span>
                       {selectedRelation.kind === "table" && (
                         <>
                           {" "}
-                          · Est. rows:{" "}
-                          <span className="font-mono">~{selectedRelation.estimatedRows.toLocaleString()}</span>
+                          · {t("catalog.relation.estRowsLabel")}{" "}
+                          <span className="font-mono">
+                            ~{formatNumber(selectedRelation.estimatedRows, i18n.language)}
+                          </span>
                         </>
                       )}
                     </p>
@@ -836,7 +860,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                       size="sm"
                       onClick={() => handleCopyQualified(selectedRelation)}
                     >
-                      Copy identifier
+                      {t("catalog.relation.copyIdentifier")}
                     </Button>
                   </div>
                 </div>
@@ -848,24 +872,26 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                   }}
                 >
                   <TabsList>
-                    <TabsTrigger value="structure">Structure ({selectedRelation.columns.length} columns)</TabsTrigger>
-                    <TabsTrigger value="data">Data preview</TabsTrigger>
+                    <TabsTrigger value="structure">
+                      {t("catalog.relation.tabStructure", { count: selectedRelation.columns.length })}
+                    </TabsTrigger>
+                    <TabsTrigger value="data">{t("catalog.relation.tabData")}</TabsTrigger>
                   </TabsList>
 
                   {/* TAB 1: STRUCTURE */}
                   <TabsContent value="structure" className="grid gap-6">
                     <div>
-                      <h2 className="mb-2.5 text-sm font-semibold">Columns</h2>
+                      <h2 className="mb-2.5 text-sm font-semibold">{t("catalog.relation.columnsHeading")}</h2>
                       <div className="overflow-x-auto rounded-md border border-border">
                         <table className="w-full border-collapse text-left text-xs">
                           <thead>
                             <tr className="border-b border-border bg-[#fbfbf9] text-muted-foreground">
                               <th className="px-3 py-2.5">#</th>
-                              <th className="px-3 py-2.5">Column</th>
-                              <th className="px-3 py-2.5">Data type</th>
-                              <th className="px-3 py-2.5">Nullable</th>
-                              <th className="px-3 py-2.5">Default</th>
-                              <th className="px-3 py-2.5">Comment</th>
+                              <th className="px-3 py-2.5">{t("catalog.relation.colColumn")}</th>
+                              <th className="px-3 py-2.5">{t("catalog.relation.colDataType")}</th>
+                              <th className="px-3 py-2.5">{t("catalog.relation.colNullable")}</th>
+                              <th className="px-3 py-2.5">{t("catalog.relation.colDefault")}</th>
+                              <th className="px-3 py-2.5">{t("catalog.relation.colComment")}</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-border">
@@ -901,7 +927,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
 
                     {selectedRelation.constraints.length > 0 && (
                       <div>
-                        <h2 className="mb-2.5 text-sm font-semibold">Constraints &amp; foreign keys</h2>
+                        <h2 className="mb-2.5 text-sm font-semibold">{t("catalog.relation.constraintsHeading")}</h2>
                         <ul className="grid gap-2 text-xs">
                           {selectedRelation.constraints.map((c) => (
                             <li
@@ -925,7 +951,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                                   variant="outline"
                                   size="xs"
                                 >
-                                  Jump to {c.referencedLabel}
+                                  {t("catalog.relation.jumpTo", { target: c.referencedLabel ?? "" })}
                                 </Button>
                               )}
                             </li>
@@ -936,7 +962,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
 
                     {selectedRelation.indexes.length > 0 && (
                       <div>
-                        <h2 className="mb-2.5 text-sm font-semibold">Indexes</h2>
+                        <h2 className="mb-2.5 text-sm font-semibold">{t("catalog.relation.indexesHeading")}</h2>
                         <ul className="grid gap-2 text-xs">
                           {selectedRelation.indexes.map((idx) => (
                             <li key={idx.name} className="rounded-md border border-border bg-[#fbfbf9] px-3.5 py-2.5">
@@ -954,7 +980,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
 
                     {selectedRelation.viewDefinition && (
                       <div>
-                        <h2 className="mb-2.5 text-sm font-semibold">View definition</h2>
+                        <h2 className="mb-2.5 text-sm font-semibold">{t("catalog.relation.viewDefinitionHeading")}</h2>
                         <pre className="overflow-x-auto rounded-md border border-border bg-[#fbfbf9] p-3.5 font-mono text-xs leading-relaxed">
                           {selectedRelation.viewDefinition}
                         </pre>
@@ -966,37 +992,36 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                   <TabsContent value="data" className="grid gap-4">
                     {!server.queryConnectionEnabled && (
                       <div className="rounded-md border border-[#d9c99e] bg-[#fdf9ec] px-3.5 py-2.5 text-xs text-[#6e5314]">
-                        No dedicated query role is configured on this server. Configure a read-only query role in{" "}
+                        {t("catalog.preview.noQueryRolePrefix")}
                         <Link to={`${base}/settings`} className="font-semibold underline">
-                          Server Settings
-                        </Link>{" "}
-                        to isolate data browsing from the admin pool.
+                          {t("catalog.preview.noQueryRoleLink")}
+                        </Link>
+                        {t("catalog.preview.noQueryRoleSuffix")}
                       </div>
                     )}
 
                     {!hasPrimaryKey && (
                       <div className="rounded-md border border-border bg-muted/50 px-3.5 py-2 text-xs text-muted-foreground">
-                        This relation has no primary key. Pagination across large batches may repeat or skip rows if
-                        concurrent writes occur.
+                        {t("catalog.preview.noPrimaryKeyNotice")}
                       </div>
                     )}
 
                     {/* Filter & Sort Toolbar */}
                     <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-[#fbfbf9] p-2.5 text-xs">
-                      <span className="font-semibold text-muted-foreground">Filter:</span>
+                      <span className="font-semibold text-muted-foreground">{t("catalog.preview.filterLabel")}</span>
                       <Select
                         value={filterCol}
                         onValueChange={(v) => {
                           if (v) setFilterCol(v);
                         }}
                       >
-                        <SelectTrigger className="h-7 w-36 bg-card font-mono text-xs" aria-label="Filter column">
+                        <SelectTrigger className="h-7 w-36 bg-card font-mono text-xs" aria-label={t("catalog.preview.filterColAria")}>
                           <SelectValue>
-                            {(val: string | null) => (!val || val === "__all__" ? "All columns" : val)}
+                            {(val: string | null) => (!val || val === "__all__" ? t("catalog.preview.allColumns") : val)}
                           </SelectValue>
                         </SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="__all__">All columns</SelectItem>
+                          <SelectItem value="__all__">{t("catalog.preview.allColumns")}</SelectItem>
                           {selectedRelation.columns.map((c) => (
                             <SelectItem key={c.name} value={c.name}>
                               <span className="font-mono">{c.name}</span>
@@ -1013,19 +1038,19 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                               if (v) setFilterOp(v as typeof filterOp);
                             }}
                           >
-                            <SelectTrigger className="h-7 w-28 bg-card font-mono text-xs" aria-label="Filter operator">
+                            <SelectTrigger className="h-7 w-28 bg-card font-mono text-xs" aria-label={t("catalog.preview.filterOpAria")}>
                               <SelectValue />
                             </SelectTrigger>
                             <SelectContent>
-                              <SelectItem value="contains">ILIKE %…%</SelectItem>
-                              <SelectItem value="eq">= equals</SelectItem>
-                              <SelectItem value="neq">&lt;&gt; not eq</SelectItem>
-                              <SelectItem value="gt">&gt; greater</SelectItem>
-                              <SelectItem value="gte">&gt;= at least</SelectItem>
-                              <SelectItem value="lt">&lt; less</SelectItem>
-                              <SelectItem value="lte">&lt;= at most</SelectItem>
-                              <SelectItem value="is_null">IS NULL</SelectItem>
-                              <SelectItem value="not_null">IS NOT NULL</SelectItem>
+                              <SelectItem value="contains">{t("catalog.preview.opContains")}</SelectItem>
+                              <SelectItem value="eq">{t("catalog.preview.opEq")}</SelectItem>
+                              <SelectItem value="neq">{t("catalog.preview.opNeq")}</SelectItem>
+                              <SelectItem value="gt">{t("catalog.preview.opGt")}</SelectItem>
+                              <SelectItem value="gte">{t("catalog.preview.opGte")}</SelectItem>
+                              <SelectItem value="lt">{t("catalog.preview.opLt")}</SelectItem>
+                              <SelectItem value="lte">{t("catalog.preview.opLte")}</SelectItem>
+                              <SelectItem value="is_null">{t("catalog.preview.opIsNull")}</SelectItem>
+                              <SelectItem value="not_null">{t("catalog.preview.opNotNull")}</SelectItem>
                             </SelectContent>
                           </Select>
 
@@ -1033,27 +1058,27 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                             <Input
                               value={filterVal}
                               onChange={(e) => setFilterVal(e.target.value)}
-                              placeholder="Parameter value…"
+                              placeholder={t("catalog.preview.valuePlaceholder")}
                               className="h-7 w-40 bg-card font-mono text-xs"
                             />
                           )}
                         </>
                       )}
 
-                      <span className="ml-auto font-semibold text-muted-foreground">Sort:</span>
+                      <span className="ml-auto font-semibold text-muted-foreground">{t("catalog.preview.sortLabel")}</span>
                       <Select
                         value={sortCol}
                         onValueChange={(v) => {
                           if (v) setSortCol(v);
                         }}
                       >
-                        <SelectTrigger className="h-7 w-36 bg-card font-mono text-xs" aria-label="Sort column">
+                        <SelectTrigger className="h-7 w-36 bg-card font-mono text-xs" aria-label={t("catalog.preview.sortColAria")}>
                           <SelectValue>
-                            {(val: string | null) => (!val || val === "__pk__" ? "Primary key" : val)}
+                            {(val: string | null) => (!val || val === "__pk__" ? t("catalog.preview.primaryKey") : val)}
                           </SelectValue>
                         </SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="__pk__">Primary key</SelectItem>
+                          <SelectItem value="__pk__">{t("catalog.preview.primaryKey")}</SelectItem>
                           {selectedRelation.columns.map((c) => (
                             <SelectItem key={c.name} value={c.name}>
                               <span className="font-mono">{c.name}</span>
@@ -1078,13 +1103,13 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                           if (v) setPageSize(v as typeof pageSize);
                         }}
                       >
-                        <SelectTrigger className="h-7 w-24 bg-card font-mono text-xs" aria-label="Batch size">
-                          <SelectValue>{(v: string | null) => `${v ?? "50"} rows`}</SelectValue>
+                        <SelectTrigger className="h-7 w-24 bg-card font-mono text-xs" aria-label={t("catalog.preview.batchSizeAria")}>
+                          <SelectValue>{(v: string | null) => t("catalog.preview.rowsOption", { count: v ?? "50" })}</SelectValue>
                         </SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="50">50 rows</SelectItem>
-                          <SelectItem value="100">100 rows</SelectItem>
-                          <SelectItem value="200">200 rows</SelectItem>
+                          <SelectItem value="50">{t("catalog.preview.rowsOption", { count: 50 })}</SelectItem>
+                          <SelectItem value="100">{t("catalog.preview.rowsOption", { count: 100 })}</SelectItem>
+                          <SelectItem value="200">{t("catalog.preview.rowsOption", { count: 200 })}</SelectItem>
                         </SelectContent>
                       </Select>
                     </div>
@@ -1104,19 +1129,22 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                       rows={previewRows}
                       getCellValue={(row, colName) => row[colName]}
                       isLoading={previewQuery.isLoading}
-                      loadingMessage="Running READ ONLY preview query…"
-                      emptyMessage="0 rows matched the current filter criteria."
+                      loadingMessage={t("catalog.preview.loadingMessage")}
+                      emptyMessage={t("catalog.preview.emptyMessage")}
                       onExpandCell={handleExpandPreviewCell}
                     />
 
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
                       <span>
-                        Showing {previewRows.length} row(s)
-                        {pageIndex > 0 ? ` (offset ${pageIndex * numericLimit})` : ""}
+                        {t("catalog.preview.showingRows", { count: previewRows.length })}
+                        {pageIndex > 0 ? t("catalog.preview.offset", { offset: pageIndex * numericLimit }) : ""}
                         {previewQuery.data
-                          ? ` · role="${previewQuery.data.executedRole}" · ${previewQuery.data.durationMs} ms`
+                          ? t("catalog.preview.roleAndDuration", {
+                              role: previewQuery.data.executedRole,
+                              ms: previewQuery.data.durationMs,
+                            })
                           : ""}{" "}
-                        · <code className="font-mono">READ ONLY</code> transaction
+                        · <code className="font-mono">READ ONLY</code> {t("catalog.preview.txSuffix")}
                       </span>
                       <div className="flex items-center gap-2">
                         {pageIndex > 0 && (
@@ -1126,7 +1154,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                             size="xs"
                             onClick={() => setPageIndex((p) => Math.max(0, p - 1))}
                           >
-                            Previous
+                            {t("common.previous")}
                           </Button>
                         )}
                         {previewQuery.data?.hasMore && (
@@ -1136,7 +1164,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                             size="xs"
                             onClick={() => setPageIndex((p) => p + 1)}
                           >
-                            Next batch
+                            {t("catalog.preview.nextBatch")}
                           </Button>
                         )}
                         <Button
@@ -1145,7 +1173,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
                           size="xs"
                           onClick={() => openRelationInSqlWorkbench(activeDb, selectedRelation)}
                         >
-                          Edit generated SELECT in SQL workbench
+                          {t("catalog.preview.editInSqlWorkbench")}
                         </Button>
                       </div>
                     </div>
@@ -1155,13 +1183,15 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
             )
           ) : databaseId && !dbsQuery.isLoading && !activeDb ? (
             <div className="rounded-lg border border-border bg-card p-6">
-              <h1 className="text-lg font-bold">Database not found</h1>
+              <h1 className="text-lg font-bold">{t("catalog.dbNotFound.title")}</h1>
               <p className="mt-1 text-sm text-muted-foreground">
-                The requested database does not exist on <strong>{server.name}</strong> or was dropped.
+                {t("catalog.dbNotFound.descriptionPrefix")}
+                <strong>{server.name}</strong>
+                {t("catalog.dbNotFound.descriptionSuffix")}
               </p>
               <div className="mt-4">
                 <Button render={<Link to={`${base}/databases`} />} variant="outline" size="sm">
-                  Back to Cluster Catalog
+                  {t("catalog.dbNotFound.back")}
                 </Button>
               </div>
             </div>
@@ -1204,14 +1234,15 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
       <Dialog open={dbModalOpen} onOpenChange={setDbModalOpen}>
         <DialogContent>
           <div>
-            <DialogTitle>Create database</DialogTitle>
+            <DialogTitle>{t("catalog.modals.createDbTitle")}</DialogTitle>
             <DialogDescription className="mt-1">
-              Runs as a dedicated non-transactional admin action on <strong>{server.name}</strong>.
+              {t("catalog.modals.createDbDescPrefix")}
+              <strong>{server.name}</strong>.
             </DialogDescription>
           </div>
           <form onSubmit={(e) => void handleCreateDatabase(e)} className="grid gap-4">
             <div className="field">
-              <Label htmlFor="new-db-name">Database name</Label>
+              <Label htmlFor="new-db-name">{t("catalog.modals.dbNameLabel")}</Label>
               <Input
                 id="new-db-name"
                 value={newDbName}
@@ -1223,7 +1254,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
               />
             </div>
             <div className="field">
-              <Label htmlFor="new-db-owner">Owner role</Label>
+              <Label htmlFor="new-db-owner">{t("catalog.modals.ownerRoleLabel")}</Label>
               <Select
                 value={newDbOwner}
                 onValueChange={(val) => {
@@ -1243,7 +1274,9 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
               </Select>
             </div>
             <div className="rounded-md border border-border bg-[#fbfbf9] p-3 text-xs">
-              <p className="font-semibold text-muted-foreground">SQL preview (target: {server.name})</p>
+              <p className="font-semibold text-muted-foreground">
+                {t("catalog.modals.sqlPreviewTitle", { server: server.name })}
+              </p>
               <pre className="mt-1.5 overflow-x-auto font-mono text-foreground">
                 {`CREATE DATABASE ${safeDbIdent} OWNER ${safeDbOwner} ENCODING 'UTF8';`}
               </pre>
@@ -1257,9 +1290,9 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
               </p>
             )}
             <div className="flex justify-end gap-2 pt-2">
-              <DialogClose render={<Button type="button" variant="ghost" />}>Cancel</DialogClose>
+              <DialogClose render={<Button type="button" variant="ghost" />}>{t("common.cancel")}</DialogClose>
               <Button type="submit" disabled={creatingDb}>
-                {creatingDb ? "Creating…" : "Create database"}
+                {creatingDb ? t("common.creating") : t("catalog.modals.createDbSubmit")}
               </Button>
             </div>
           </form>
@@ -1270,14 +1303,15 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
       <Dialog open={schemaModalDb !== null} onOpenChange={(open) => !open && setSchemaModalDb(null)}>
         <DialogContent>
           <div>
-            <DialogTitle>Create schema in {schemaModalDb?.name}</DialogTitle>
+            <DialogTitle>{t("catalog.modals.createSchemaTitle", { db: schemaModalDb?.name ?? "" })}</DialogTitle>
             <DialogDescription className="mt-1">
-              Creates a new namespace inside database <strong className="font-mono">{schemaModalDb?.name}</strong>.
+              {t("catalog.modals.createSchemaDescPrefix")}
+              <strong className="font-mono">{schemaModalDb?.name}</strong>.
             </DialogDescription>
           </div>
           <form onSubmit={(e) => void handleCreateSchema(e)} className="grid gap-4">
             <div className="field">
-              <Label htmlFor="schema-name">Schema name</Label>
+              <Label htmlFor="schema-name">{t("catalog.modals.schemaNameLabel")}</Label>
               <Input
                 id="schema-name"
                 value={newSchemaName}
@@ -1289,7 +1323,7 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
               />
             </div>
             <div className="field">
-              <Label htmlFor="schema-owner">Owner role</Label>
+              <Label htmlFor="schema-owner">{t("catalog.modals.ownerRoleLabel")}</Label>
               <Select
                 value={newSchemaOwner}
                 onValueChange={(v) => {
@@ -1317,16 +1351,26 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
               </p>
             )}
             <div className="flex justify-end gap-2 pt-2">
-              <DialogClose render={<Button type="button" variant="ghost" />}>Cancel</DialogClose>
+              <DialogClose render={<Button type="button" variant="ghost" />}>{t("common.cancel")}</DialogClose>
               <Button type="submit" disabled={creatingSchema}>
-                {creatingSchema ? "Creating…" : "Create schema"}
+                {creatingSchema ? t("common.creating") : t("catalog.modals.createSchemaSubmit")}
               </Button>
             </div>
           </form>
         </DialogContent>
       </Dialog>
 
-      <CellInspectorDialog cell={expandedCell} onClose={() => setExpandedCell(null)} />
+      <CellInspectorDialog
+        cell={expandedCell}
+        onClose={() => setExpandedCell(null)}
+        onCopy={(content) => {
+          void copyToClipboard(content).then((ok) => {
+            if (!ok) return;
+            setCopiedNotice(t("sql.copiedCell"));
+            window.setTimeout(() => setCopiedNotice(""), 1800);
+          });
+        }}
+      />
     </section>
   );
 }
@@ -1351,6 +1395,7 @@ function DatabaseOverviewPanel({
   onNewSchema: () => void;
   onNewTable: (schemaName: string) => void;
 }) {
+  const { t, i18n } = useTranslation();
   const schemas = allSchemas.filter((s) => showSystemSchemas || !s.isSystem);
   const tableCount = relations.filter((r) => r.kind === "table").length;
   const viewCount = relations.filter((r) => r.kind === "view").length;
@@ -1362,15 +1407,15 @@ function DatabaseOverviewPanel({
           <div className="flex flex-wrap items-center gap-2">
             <h1 className="font-mono text-2xl font-bold">{db.name}</h1>
             <Badge variant={db.connectable ? "ok" : "warn"}>
-              {db.connectable ? "Connectable" : "Restricted"}
+              {db.connectable ? t("catalog.dbOverview.connectable") : t("catalog.dbOverview.restricted")}
             </Badge>
             <Badge variant="mono">OID {db.oid}</Badge>
           </div>
           <p className="mt-1 text-xs text-muted-foreground">
-            Owner: <span className="font-mono text-foreground">{db.owner}</span> · Encoding:{" "}
-            <span className="font-mono">{db.encoding}</span> · Size:{" "}
-            <span className="font-mono">{db.sizeLabel}</span> · {schemas.length} schemas · {tableCount} tables ·{" "}
-            {viewCount} views
+            {t("catalog.dbOverview.ownerLabel")} <span className="font-mono text-foreground">{db.owner}</span> ·{" "}
+            {t("catalog.dbOverview.encodingLabel")} <span className="font-mono">{db.encoding}</span> ·{" "}
+            {t("catalog.dbOverview.sizeLabel")} <span className="font-mono">{db.sizeLabel}</span> ·{" "}
+            {t("catalog.dbOverview.counts", { schemas: schemas.length, tables: tableCount, views: viewCount })}
           </p>
         </div>
       </div>
@@ -1385,31 +1430,34 @@ function DatabaseOverviewPanel({
                 <div className="flex items-center gap-2">
                   <SchemaIcon />
                   <h2 className="font-mono text-sm font-bold">{schema.name}</h2>
-                  <span className="text-xs text-muted-foreground">owner: {schema.owner}</span>
-                  {schema.isSystem && <Badge variant="neutral">System</Badge>}
+                  <span className="text-xs text-muted-foreground">
+                    {t("catalog.dbOverview.schemaOwner", { owner: schema.owner })}
+                  </span>
+                  {schema.isSystem && <Badge variant="neutral">{t("catalog.dbOverview.systemBadge")}</Badge>}
                 </div>
                 {!schema.isSystem && (
                   <Button type="button" variant="ghost" size="xs" onClick={() => onNewTable(schema.name)}>
-                    + Create table via ticket
+                    {t("catalog.dbOverview.createTableViaTicket")}
                   </Button>
                 )}
               </div>
 
               {schemaRels.length === 0 ? (
                 <p className="mt-2.5 text-xs text-muted-foreground">
-                  No tables or views in <code className="font-mono">{schema.name}</code>.
+                  {t("catalog.dbOverview.noObjectsPrefix")}
+                  <code className="font-mono">{schema.name}</code>.
                 </p>
               ) : (
                 <div className="mt-3 overflow-x-auto rounded-md border border-border bg-card">
                   <table className="w-full border-collapse text-left text-xs">
                     <thead>
                       <tr className="border-b border-border bg-[#fbfbf9] text-muted-foreground">
-                        <th className="px-3.5 py-2">Relation</th>
-                        <th className="px-3 py-2">Kind</th>
-                        <th className="px-3 py-2">Columns</th>
-                        <th className="px-3 py-2">Est. rows</th>
-                        <th className="px-3 py-2">Size</th>
-                        <th className="px-3.5 py-2 text-right">Inspect</th>
+                        <th className="px-3.5 py-2">{t("catalog.dbOverview.colRelation")}</th>
+                        <th className="px-3 py-2">{t("catalog.dbOverview.colKind")}</th>
+                        <th className="px-3 py-2">{t("catalog.dbOverview.colColumns")}</th>
+                        <th className="px-3 py-2">{t("catalog.dbOverview.colEstRows")}</th>
+                        <th className="px-3 py-2">{t("catalog.dbOverview.colSize")}</th>
+                        <th className="px-3.5 py-2 text-right">{t("catalog.dbOverview.colInspect")}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-border">
@@ -1428,7 +1476,7 @@ function DatabaseOverviewPanel({
                           </td>
                           <td className="px-3 py-2.5 font-mono">{rel.columnCount}</td>
                           <td className="px-3 py-2.5 font-mono text-muted-foreground">
-                            {rel.kind === "view" ? "—" : `~${rel.estimatedRows.toLocaleString()}`}
+                            {rel.kind === "view" ? "—" : `~${formatNumber(rel.estimatedRows, i18n.language)}`}
                           </td>
                           <td className="px-3 py-2.5 font-mono">{rel.sizeLabel}</td>
                           <td className="px-3.5 py-2.5 text-right">
@@ -1437,14 +1485,14 @@ function DatabaseOverviewPanel({
                                 to={`${base}/databases/${db.id}/relations/${rel.oid}?tab=structure`}
                                 className="font-semibold text-primary hover:underline"
                               >
-                                Structure
+                                {t("catalog.dbOverview.structure")}
                               </Link>
                               <span className="text-muted-foreground">·</span>
                               <Link
                                 to={`${base}/databases/${db.id}/relations/${rel.oid}?tab=data`}
                                 className="font-semibold text-primary hover:underline"
                               >
-                                Data
+                                {t("catalog.dbOverview.data")}
                               </Link>
                             </div>
                           </td>
@@ -1460,9 +1508,9 @@ function DatabaseOverviewPanel({
       </div>
 
       <div className="flex items-center justify-between border-t border-border pt-3 text-xs text-muted-foreground">
-        <span>Select any table or view in the left tree to inspect columns, constraints, indexes, and live rows.</span>
+        <span>{t("catalog.dbOverview.footerHint")}</span>
         <Button type="button" variant="outline" size="xs" onClick={onNewSchema}>
-          + Add schema
+          {t("catalog.dbOverview.addSchema")}
         </Button>
       </div>
     </div>
@@ -1489,19 +1537,20 @@ function ClusterCatalogPanel({
   onNewDatabase: () => void;
   onNewSchema: (db: CatalogDatabase) => void;
 }) {
+  const { t } = useTranslation();
   return (
     <div className="grid gap-5">
       {/* Database Cards with Quick Schema & Object Chips */}
       <div className="rounded-lg border border-border bg-card">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-5 py-4">
           <div>
-            <h1 className="text-lg font-bold">Databases on {serverName}</h1>
+            <h1 className="text-lg font-bold">{t("catalog.clusterOverview.title", { server: serverName })}</h1>
             <p className="text-xs text-muted-foreground">
-              Expand a database in the object tree to load its schemas, tables, and views.
+              {t("catalog.clusterOverview.subtitle")}
             </p>
           </div>
           <Button type="button" size="sm" onClick={onNewDatabase}>
-            Create database
+            {t("catalog.clusterOverview.createDatabase")}
           </Button>
         </div>
 
@@ -1532,12 +1581,13 @@ function ClusterCatalogPanel({
                       )}
                       <Badge variant="mono">{db.sizeLabel}</Badge>
                       <Badge variant="mono">{db.encoding}</Badge>
-                      {db.isTemplate && <Badge variant="neutral">Template</Badge>}
-                      {!db.connectable && <Badge variant="warn">Restricted</Badge>}
+                      {db.isTemplate && <Badge variant="neutral">{t("catalog.clusterOverview.templateBadge")}</Badge>}
+                      {!db.connectable && <Badge variant="warn">{t("catalog.clusterOverview.restrictedBadge")}</Badge>}
                     </div>
                     <p className="mt-1 text-xs text-muted-foreground">
-                      Owner: <span className="font-mono text-foreground">{db.owner}</span>
-                      {schemasByDb[db.id] && ` · ${userSchemas.length} user schemas`}
+                      {t("catalog.clusterOverview.ownerLabel")}{" "}
+                      <span className="font-mono text-foreground">{db.owner}</span>
+                      {schemasByDb[db.id] && ` · ${t("catalog.clusterOverview.userSchemasCount", { count: userSchemas.length })}`}
                       {db.restrictedReason ? ` · ${db.restrictedReason}` : ""}
                     </p>
                   </div>
@@ -1545,10 +1595,10 @@ function ClusterCatalogPanel({
                   {db.connectable && (
                     <div className="flex items-center gap-2">
                       <Button type="button" variant="ghost" size="xs" onClick={() => onNewSchema(db)}>
-                        + Schema
+                        {t("catalog.clusterOverview.addSchemaShort")}
                       </Button>
                       <Button render={<Link to={`${base}/databases/${db.id}`} />} variant="outline" size="xs">
-                        Open database
+                        {t("catalog.clusterOverview.openDatabase")}
                       </Button>
                     </div>
                   )}
@@ -1574,7 +1624,7 @@ function ClusterCatalogPanel({
                         to={`${base}/databases/${db.id}`}
                         className="inline-flex items-center rounded-md border border-dashed border-border px-2.5 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
                       >
-                        +{dbRels.length - 16} more
+                        {t("catalog.clusterOverview.moreCount", { count: dbRels.length - 16 })}
                       </Link>
                     )}
                   </div>

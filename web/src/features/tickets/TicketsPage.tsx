@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useParams } from "react-router";
+import { formatDateTime } from "@/i18n";
 import { errorMessage } from "@/shared/api/client";
 import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
@@ -44,6 +46,7 @@ function makeIdempotencyKey(prefix = "tkt_req") {
 }
 
 export function TicketsPage({ server, createMode = false }: { server: ManagedServer; createMode?: boolean }) {
+  const { t, i18n } = useTranslation();
   const { ticketId } = useParams();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -228,7 +231,9 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
   const selectableRoles = useMemo(() => {
     const raw = rolesQuery.data ?? [];
     const seen = new Set<string>([server.adminUsername]);
-    const list: { name: string; label: string }[] = [{ name: server.adminUsername, label: "Server Admin" }];
+    const list: { name: string; label: string }[] = [
+      { name: server.adminUsername, label: t("tickets.editor.serverAdminLabel") },
+    ];
 
     const schemaOwners = new Map<string, string[]>();
     for (const sch of schemasQuery.data ?? []) {
@@ -249,16 +254,16 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
       const ownedSchemas = schemaOwners.get(r.name);
       const isDbOwner = targetDb?.owner === r.name;
       const tags: string[] = [];
-      if (isDbOwner) tags.push(`${targetDb.name} DB owner`);
-      if (ownedSchemas?.length) tags.push(`owns schema ${ownedSchemas.join(", ")}`);
+      if (isDbOwner) tags.push(t("tickets.editor.dbOwnerTag", { db: targetDb.name }));
+      if (ownedSchemas?.length) tags.push(t("tickets.editor.ownsSchemaTag", { schemas: ownedSchemas.join(", ") }));
       list.push({
         name: r.name,
-        label: tags.join(" · ") || (r.canLogin ? "login role" : "nologin role"),
+        label: tags.join(" · ") || (r.canLogin ? t("roles.loginRole") : t("roles.nologinRole")),
       });
     }
 
     if (executionRole && !seen.has(executionRole)) {
-      list.push({ name: executionRole, label: "selected role" });
+      list.push({ name: executionRole, label: t("tickets.editor.selectedRoleTag") });
     }
     return list;
   }, [
@@ -269,6 +274,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
     server.queryConnectionEnabled,
     server.queryUsername,
     targetDb,
+    t,
   ]);
 
   const suggestedOwnerRole = useMemo(() => {
@@ -283,7 +289,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
     const schemaName = match?.[1];
     if (!schemaName) {
       if (targetDb?.owner && targetDb.owner !== server.adminUsername && kind === "DDL") {
-        return { role: targetDb.owner, reason: `database "${targetDb.name}" owner` };
+        return { role: targetDb.owner, reason: t("tickets.editor.suggestedDbOwner", { db: targetDb.name }) };
       }
       return null;
     }
@@ -291,11 +297,11 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
     if (matchedSchema?.owner && matchedSchema.owner !== server.adminUsername) {
       return {
         role: matchedSchema.owner,
-        reason: `owner of schema "${matchedSchema.name}"`,
+        reason: t("tickets.editor.suggestedSchemaOwner", { schema: matchedSchema.name }),
       };
     }
     return null;
-  }, [executionRole, kind, schemasQuery.data, server.adminUsername, sqlText, targetDb]);
+  }, [executionRole, kind, schemasQuery.data, server.adminUsername, sqlText, targetDb, t]);
 
   useEffect(() => {
     if (!sqlText.trim()) {
@@ -423,24 +429,27 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
     setFormError("");
 
     if (!targetDb) {
-      setFormError("Select a target PostgreSQL database.");
+      setFormError(t("tickets.editor.validation.dbRequired"));
       return;
     }
     if (!title.trim()) {
-      setFormError("Enter a concise ticket title.");
+      setFormError(t("tickets.editor.validation.titleRequired"));
       return;
     }
     if (!reason.trim()) {
-      setFormError("Enter the business or incident reason for audit traceability.");
+      setFormError(t("tickets.editor.validation.reasonRequired"));
       return;
     }
     if (!sqlText.trim()) {
-      setFormError("Enter at least one SQL statement.");
+      setFormError(t("tickets.editor.validation.sqlRequired"));
       return;
     }
     if (blockingErrors.length > 0) {
       setFormError(
-        `SQL Review blocked saving (${blockingErrors.length} policy error): ${blockingErrors[0]!.title}. Fix the SQL error first.`,
+        t("tickets.editor.validation.blockedByReview", {
+          count: blockingErrors.length,
+          title: blockingErrors[0]!.title,
+        }),
       );
       return;
     }
@@ -501,11 +510,11 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
       return;
     }
     if (execTiming === "scheduled" && !execScheduledAt.trim()) {
-      setExecError("Choose a scheduled execution date and time.");
+      setExecError(t("tickets.executeModal.scheduleTimeRequired"));
       return;
     }
     if (execModalWarnings.length > 0 && !execRiskConfirmed) {
-      setExecError("Please acknowledge the SQL Review warning(s) before executing.");
+      setExecError(t("tickets.executeModal.ackWarningsRequired"));
       return;
     }
 
@@ -598,17 +607,16 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                 onClick={() => setEditingDraftId(null)}
                 className="text-link"
               >
-                Tickets
+                {t("tickets.editor.breadcrumbTickets")}
               </Link>
               <span>/</span>
-              <span>{editingDraftId ? "Edit ticket" : "Create change ticket"}</span>
+              <span>{editingDraftId ? t("tickets.editor.breadcrumbEdit") : t("tickets.editor.breadcrumbCreate")}</span>
             </div>
             <h1 id="new-ticket-heading" className="text-3xl font-bold tracking-tight">
-              {editingDraftId ? "Edit database change ticket" : "Create database change ticket"}
+              {editingDraftId ? t("tickets.editor.editTitle") : t("tickets.editor.createTitle")}
             </h1>
             <p className="mt-1 text-sm text-muted-foreground">
-              Draft and verify your SQL against target database &amp; execution role first. Nothing executes until you
-              confirm on the ticket page.
+              {t("tickets.editor.subtitle")}
             </p>
           </div>
         </div>
@@ -618,7 +626,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
           <div className="grid gap-5 rounded-lg border border-border border-t-[3px] border-t-primary bg-card p-6">
             {/* 1. Change Type Cards */}
             <div className="grid gap-2">
-              <span className="text-sm font-semibold">Change workflow</span>
+              <span className="text-sm font-semibold">{t("tickets.editor.changeWorkflow")}</span>
               <div className="grid gap-3 sm:grid-cols-2">
                 <button
                   type="button"
@@ -630,11 +638,11 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                   }`}
                 >
                   <div className="flex items-center justify-between">
-                    <span className="text-sm font-bold">Data Change (DML)</span>
+                    <span className="text-sm font-bold">{t("tickets.editor.dmlTitle")}</span>
                     <Badge variant={kind === "DML" ? "default" : "mono"}>INSERT / UPDATE / DELETE</Badge>
                   </div>
                   <p className="mt-1 text-xs text-muted-foreground">
-                    Insert, update, or delete business rows with affected-row tracking and audit traceability.
+                    {t("tickets.editor.dmlDesc")}
                   </p>
                 </button>
 
@@ -648,11 +656,11 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                   }`}
                 >
                   <div className="flex items-center justify-between">
-                    <span className="text-sm font-bold">Schema Migration (DDL)</span>
+                    <span className="text-sm font-bold">{t("tickets.editor.ddlTitle")}</span>
                     <Badge variant={kind === "DDL" ? "default" : "mono"}>CREATE / ALTER / INDEX</Badge>
                   </div>
                   <p className="mt-1 text-xs text-muted-foreground">
-                    Create or evolve tables, columns, constraints, and indexes with lock-safety linting.
+                    {t("tickets.editor.ddlDesc")}
                   </p>
                 </button>
               </div>
@@ -661,26 +669,26 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
             {/* 2. Title & Reason */}
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="field">
-                <Label htmlFor="tkt-title">Ticket title</Label>
+                <Label htmlFor="tkt-title">{t("tickets.editor.titleLabel")}</Label>
                 <Input
                   id="tkt-title"
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
                   placeholder={
                     kind === "DDL"
-                      ? "Add index on public.orders(customer_id)"
-                      : "Upgrade customer plan to pro"
+                      ? t("tickets.editor.titlePlaceholderDdl")
+                      : t("tickets.editor.titlePlaceholderDml")
                   }
                   required
                 />
               </div>
               <div className="field">
-                <Label htmlFor="tkt-reason">Change reason / issue reference</Label>
+                <Label htmlFor="tkt-reason">{t("tickets.editor.reasonLabel")}</Label>
                 <Input
                   id="tkt-reason"
                   value={reason}
                   onChange={(e) => setReason(e.target.value)}
-                  placeholder="INC-2041 / billing reconciliation"
+                  placeholder={t("tickets.editor.reasonPlaceholder")}
                   required
                 />
               </div>
@@ -689,9 +697,9 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
             {/* 3. Single Clean Change SQL Editor */}
             <div className="field">
               <div className="flex items-center justify-between gap-2">
-                <Label htmlFor="tkt-sql">Change SQL</Label>
+                <Label htmlFor="tkt-sql">{t("tickets.editor.changeSqlLabel")}</Label>
                 <span className="font-mono text-xs text-muted-foreground">
-                  {statementCount} {statementCount === 1 ? "statement" : "statements"}
+                  {t("tickets.statementCount", { count: statementCount })}
                 </span>
               </div>
               <Textarea
@@ -700,11 +708,11 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                 value={sqlText}
                 onChange={(e) => setSqlText(e.target.value)}
                 className="font-mono text-xs leading-relaxed"
-                aria-label="Change SQL statements"
+                aria-label={t("tickets.editor.changeSqlAria")}
                 placeholder={
                   defaultSchema && defaultSchema !== DB_DEFAULT_SCHEMA_VALUE
-                    ? `Enter DDL or DML statements (default search_path = "${defaultSchema}", pg_catalog)…`
-                    : "Enter schema-qualified DDL or DML statements separated by semicolons…"
+                    ? t("tickets.editor.sqlPlaceholderWithSchema", { schema: defaultSchema })
+                    : t("tickets.editor.sqlPlaceholderDefault")
                 }
                 required
               />
@@ -718,16 +726,18 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <h2 id="sql-review-heading" className="text-sm font-semibold">
-                    Automated SQL Review
+                    {t("tickets.editor.reviewTitle")}
                   </h2>
                   {blockingErrors.length > 0 ? (
-                    <Badge variant="error">{blockingErrors.length} blocking error</Badge>
+                    <Badge variant="error">{t("tickets.editor.blockingErrorCount", { count: blockingErrors.length })}</Badge>
                   ) : warnings.length > 0 ? (
-                    <Badge variant="warn">{warnings.length} warning</Badge>
+                    <Badge variant="warn">{t("tickets.editor.warningCount", { count: warnings.length })}</Badge>
                   ) : (
-                    <Badge variant="ok">All policy checks passed</Badge>
+                    <Badge variant="ok">{t("tickets.editor.allChecksPassed")}</Badge>
                   )}
-                  {infos.length > 0 && <Badge variant="neutral">{infos.length} advisory</Badge>}
+                  {infos.length > 0 && (
+                    <Badge variant="neutral">{t("tickets.editor.advisoryCount", { count: infos.length })}</Badge>
+                  )}
                 </div>
                 <Button
                   type="button"
@@ -739,14 +749,13 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                     void draftReviewQuery.refetch();
                   }}
                 >
-                  {draftReviewQuery.isFetching ? "Reviewing…" : "Run SQL Review"}
+                  {draftReviewQuery.isFetching ? t("tickets.editor.reviewing") : t("tickets.editor.runReview")}
                 </Button>
               </div>
 
               {findings.length === 0 ? (
                 <p className="mt-2 text-xs text-muted-foreground">
-                  Checked PostgreSQL transaction safety, lock impact, unscoped DML, destructive DDL, and NOT NULL
-                  defaults. No policy violations detected.
+                  {t("tickets.editor.noFindings")}
                 </p>
               ) : (
                 <ul className="mt-3 grid gap-2 text-xs">
@@ -788,19 +797,23 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                   className="min-h-10 px-5"
                   disabled={savingDraft || blockingErrors.length > 0 || !targetDb}
                 >
-                  {savingDraft ? "Saving…" : editingDraftId ? "Save changes" : "Create ticket"}
+                  {savingDraft
+                    ? t("common.saving")
+                    : editingDraftId
+                      ? t("tickets.editor.saveChanges")
+                      : t("tickets.editor.createTicket")}
                 </Button>
                 <span className="text-xs text-muted-foreground">
-                  Next step: review target snapshot and choose when to execute.
+                  {t("tickets.editor.nextStepHint")}
                 </span>
               </div>
               {editingDraftId ? (
                 <Button type="button" variant="ghost" className="min-h-10" onClick={() => setEditingDraftId(null)}>
-                  Cancel
+                  {t("common.cancel")}
                 </Button>
               ) : (
                 <Button render={<Link to={`${base}/tickets`} />} variant="ghost" className="min-h-10">
-                  Cancel
+                  {t("common.cancel")}
                 </Button>
               )}
             </div>
@@ -809,15 +822,15 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
           {/* RIGHT SIDEBAR: Strictly Target Database & Execution Identity */}
           <aside className="grid gap-4 rounded-lg border border-border bg-card p-5 lg:sticky lg:top-[116px]">
             <div className="border-b border-border pb-3">
-              <h2 className="font-semibold">Target &amp; execution identity</h2>
+              <h2 className="font-semibold">{t("tickets.editor.targetIdentityTitle")}</h2>
               <p className="mt-0.5 text-xs text-muted-foreground">
-                Choose which database and PostgreSQL role will own or run these statements.
+                {t("tickets.editor.targetIdentitySubtitle")}
               </p>
             </div>
 
             {/* 1. Target Database */}
             <div className="field">
-              <Label htmlFor="cfg-db">Target database</Label>
+              <Label htmlFor="cfg-db">{t("tickets.editor.targetDbLabel")}</Label>
               <Select
                 value={targetDb?.id ?? ""}
                 onValueChange={(v) => {
@@ -826,7 +839,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
               >
                 <SelectTrigger id="cfg-db">
                   <SelectValue>
-                    {() => (targetDb ? `${server.name} / ${targetDb.name}` : "Loading databases…")}
+                    {() => (targetDb ? `${server.name} / ${targetDb.name}` : t("tickets.editor.loadingDbs"))}
                   </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
@@ -842,7 +855,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
 
             {/* 2. Default Schema (search_path) */}
             <div className="field">
-              <Label htmlFor="cfg-schema">Default schema (search_path)</Label>
+              <Label htmlFor="cfg-schema">{t("tickets.editor.defaultSchemaLabel")}</Label>
               <Select
                 value={defaultSchema}
                 onValueChange={(v) => {
@@ -852,7 +865,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                 <SelectTrigger id="cfg-schema">
                   <SelectValue>
                     {(v: string | null) =>
-                      !v || v === DB_DEFAULT_SCHEMA_VALUE ? "Database default (require schema prefix)" : v
+                      !v || v === DB_DEFAULT_SCHEMA_VALUE ? t("tickets.editor.dbDefaultValue") : v
                     }
                   </SelectValue>
                 </SelectTrigger>
@@ -860,29 +873,33 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                   {userSchemas.map((s) => (
                     <SelectItem key={s.name} value={s.name}>
                       <span className="font-mono font-semibold">{s.name}</span>
-                      <span className="ml-2 text-xs text-muted-foreground">owner: {s.owner}</span>
+                      <span className="ml-2 text-xs text-muted-foreground">
+                        {t("tickets.editor.schemaOwner", { owner: s.owner })}
+                      </span>
                     </SelectItem>
                   ))}
                   <SelectItem value={DB_DEFAULT_SCHEMA_VALUE}>
-                    <span className="text-muted-foreground">Database default (multi-schema SQL)</span>
+                    <span className="text-muted-foreground">{t("tickets.editor.dbDefaultOption")}</span>
                   </SelectItem>
                 </SelectContent>
               </Select>
               <small>
                 {defaultSchema !== DB_DEFAULT_SCHEMA_VALUE ? (
                   <>
-                    Sets <code className="font-mono">search_path = &quot;{defaultSchema}&quot;, pg_catalog</code> so
-                    unqualified SQL resolves inside <code className="font-mono">{defaultSchema}</code>.
+                    {t("tickets.editor.schemaHintSetPrefix")}
+                    <code className="font-mono">search_path = &quot;{defaultSchema}&quot;, pg_catalog</code>
+                    {t("tickets.editor.schemaHintSetMid")}
+                    <code className="font-mono">{defaultSchema}</code>.
                   </>
                 ) : (
-                  "Uses PostgreSQL default search_path; qualify table names as schema.table."
+                  t("tickets.editor.schemaHintDefault")
                 )}
               </small>
             </div>
 
             {/* 3. Execution Role (PostgreSQL identity / SET ROLE) */}
             <div className="field">
-              <Label htmlFor="cfg-exec-role">Execution role (PostgreSQL)</Label>
+              <Label htmlFor="cfg-exec-role">{t("tickets.editor.execRoleLabel")}</Label>
               <Select
                 value={executionRole}
                 onValueChange={(v) => {
@@ -892,7 +909,9 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                 <SelectTrigger id="cfg-exec-role">
                   <SelectValue>
                     {(v: string | null) =>
-                      !v || v === server.adminUsername ? `${server.adminUsername} (Server Admin)` : v
+                      !v || v === server.adminUsername
+                        ? t("tickets.editor.serverAdminRoleValue", { name: server.adminUsername })
+                        : v
                     }
                   </SelectValue>
                 </SelectTrigger>
@@ -908,12 +927,15 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
               <small>
                 {executionRole === server.adminUsername ? (
                   <>
-                    Runs directly as server admin <code className="font-mono">{server.adminUsername}</code>.
+                    {t("tickets.editor.execRoleAdminHint")}
+                    <code className="font-mono">{server.adminUsername}</code>.
                   </>
                 ) : (
                   <>
-                    Switches session identity via <code className="font-mono">SET ROLE &quot;{executionRole}&quot;</code>{" "}
-                    so new tables &amp; default privileges bind to <code className="font-mono">{executionRole}</code>.
+                    {t("tickets.editor.execRoleSetHint1")}
+                    <code className="font-mono">SET ROLE &quot;{executionRole}&quot;</code>
+                    {t("tickets.editor.execRoleSetHint2")}
+                    <code className="font-mono">{executionRole}</code>.
                   </>
                 )}
               </small>
@@ -921,7 +943,9 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
               {suggestedOwnerRole && (
                 <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#d9c99e] bg-[#fdf9ec] px-2.5 py-2 text-[11px] text-[#6e5314]">
                   <span>
-                    Tip: <code className="font-mono font-semibold">{suggestedOwnerRole.role}</code> is{" "}
+                    {t("tickets.editor.tipPrefix")}
+                    <code className="font-mono font-semibold">{suggestedOwnerRole.role}</code>
+                    {t("tickets.editor.tipIs")}
                     {suggestedOwnerRole.reason}.
                   </span>
                   <button
@@ -929,16 +953,21 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                     onClick={() => setExecutionRole(suggestedOwnerRole.role)}
                     className="font-semibold underline hover:opacity-80"
                   >
-                    Use {suggestedOwnerRole.role}
+                    {t("tickets.editor.useRole", { role: suggestedOwnerRole.role })}
                   </button>
                 </div>
               )}
             </div>
 
             <div className="rounded-md border border-border bg-[#fbfbf9] p-3 text-xs text-muted-foreground leading-relaxed">
-              <strong className="text-foreground">Two-step safety:</strong> Saving this ticket will <strong>not</strong>{" "}
-              modify PostgreSQL yet. You will review the ticket summary and choose <em>Execute now</em> or{" "}
-              <em>Schedule</em> on the next screen.
+              <strong className="text-foreground">{t("tickets.editor.twoStepTitle")}</strong>
+              {t("tickets.editor.twoStep1")}
+              <strong>{t("tickets.editor.twoStepNot")}</strong>
+              {t("tickets.editor.twoStep2")}
+              <em>{t("tickets.editor.twoStepNow")}</em>
+              {t("tickets.editor.twoStepOr")}
+              <em>{t("tickets.editor.twoStepSchedule")}</em>
+              {t("tickets.editor.twoStep3")}
             </div>
           </aside>
         </form>
@@ -953,7 +982,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
     if (ticketDetailQuery.isLoading) {
       return (
         <section className="mx-auto w-full max-w-6xl py-6 text-sm text-muted-foreground">
-          Loading change ticket…
+          {t("tickets.detail.loading")}
         </section>
       );
     }
@@ -961,11 +990,11 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
     if (ticketDetailQuery.isError || !selectedTicket) {
       return (
         <section className="mx-auto w-full max-w-4xl rounded-lg border border-border bg-card p-6">
-          <h1 className="text-lg font-bold">Ticket not found</h1>
+          <h1 className="text-lg font-bold">{t("tickets.detail.notFoundTitle")}</h1>
           <p className="mt-1 text-xs text-muted-foreground">{errorMessage(ticketDetailQuery.error)}</p>
           <div className="mt-4">
             <Button render={<Link to={`${base}/tickets`} />} variant="outline" size="sm">
-              Back to Tickets
+              {t("tickets.detail.backToTickets")}
             </Button>
           </div>
         </section>
@@ -986,7 +1015,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
           <div>
             <div className="mb-2 flex items-center gap-2 text-sm text-muted-foreground">
               <Link to={`${base}/tickets`} className="text-link">
-                Tickets
+                {t("tickets.editor.breadcrumbTickets")}
               </Link>
               <span>/</span>
               <span className="font-mono">#{selectedTicket.number}</span>
@@ -1010,10 +1039,10 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                   size="sm"
                   onClick={() => loadDraftIntoEditor(selectedTicket)}
                 >
-                  Edit ticket
+                  {t("tickets.detail.editTicket")}
                 </Button>
                 <Button type="button" size="sm" onClick={() => openExecuteDialog(selectedTicket)}>
-                  Execute ticket…
+                  {t("tickets.detail.executeTicket")}
                 </Button>
               </>
             )}
@@ -1027,7 +1056,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                     disabled={actionBusy}
                     onClick={() => void handlePromoteScheduledNow(selectedTicket)}
                   >
-                    Run now instead
+                    {t("tickets.detail.runNowInstead")}
                   </Button>
                 )}
                 <Button
@@ -1037,7 +1066,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                   disabled={actionBusy}
                   onClick={() => void handleCancelTicketJob(selectedTicket)}
                 >
-                  Cancel queued run
+                  {t("tickets.detail.cancelQueuedRun")}
                 </Button>
               </>
             )}
@@ -1050,7 +1079,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                 disabled={actionBusy}
                 onClick={() => void handleCancelTicketJob(selectedTicket)}
               >
-                {actionBusy ? "Cancelling…" : "Cancel running job"}
+                {actionBusy ? t("common.cancelling") : t("tickets.detail.cancelRunningJob")}
               </Button>
             )}
 
@@ -1065,14 +1094,14 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                     defaultSchema: selectedTicket.config.defaultSchema,
                     executionRole: selectedTicket.executionRole,
                     kind: selectedTicket.kind,
-                    title: `${selectedTicket.title} (copy)`,
+                    title: t("tickets.detail.copyTitle", { title: selectedTicket.title }),
                     reason: selectedTicket.reason,
                     sqlText: selectedTicket.sqlText,
                   });
                   navigate(`${base}/tickets/new`);
                 }}
               >
-                Clone into new ticket
+                {t("tickets.detail.cloneTicket")}
               </Button>
             )}
           </div>
@@ -1092,17 +1121,22 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
           <div className="mb-5 flex flex-wrap items-center justify-between gap-4 rounded-lg border border-primary/30 bg-accent/55 px-5 py-4">
             <div className="min-w-0">
               <p className="text-sm font-bold text-foreground">
-                Ticket #{selectedTicket.number} is saved and ready for execution
+                {t("tickets.detail.readyBannerTitle", { number: selectedTicket.number })}
               </p>
               <p className="mt-0.5 text-xs text-muted-foreground">
-                Verify the target database (<code className="font-mono font-semibold">{selectedTicket.databaseName}</code>
-                ), execution role (<code className="font-mono font-semibold">{selectedTicket.executionRole}</code>), and{" "}
-                {detailStmtCount} SQL {detailStmtCount === 1 ? "statement" : "statements"} below, then click{" "}
-                <strong>Execute ticket…</strong> to run now or schedule.
+                {t("tickets.detail.readyBanner1")}
+                <code className="font-mono font-semibold">{selectedTicket.databaseName}</code>
+                {t("tickets.detail.readyBanner2")}
+                <code className="font-mono font-semibold">{selectedTicket.executionRole}</code>
+                {t("tickets.detail.readyBanner3", {
+                  statements: t("tickets.statementCount", { count: detailStmtCount }),
+                })}
+                <strong>{t("tickets.detail.executeTicket")}</strong>
+                {t("tickets.detail.readyBanner4")}
               </p>
             </div>
             <Button type="button" onClick={() => openExecuteDialog(selectedTicket)}>
-              Execute ticket…
+              {t("tickets.detail.executeTicket")}
             </Button>
           </div>
         )}
@@ -1111,12 +1145,15 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
           {/* Manual Reconciliation Box when outcome is uncertain */}
           {selectedTicket.status === "needs_reconciliation" && (
             <section className="rounded-lg border border-[#d9c99e] bg-[#fdf9ec] p-5 text-xs text-[#6e5314]">
-              <h2 className="text-sm font-bold">Manual database outcome verification required</h2>
+              <h2 className="text-sm font-bold">{t("tickets.detail.reconcile.title")}</h2>
               <p className="mt-1 leading-relaxed">
-                Execution was interrupted or the PostgreSQL <code className="font-mono">COMMIT</code> acknowledgement was
-                lost. PGOne <strong>never automatically replays</strong> uncertain write operations. Inspect{" "}
-                <code className="font-mono">{selectedTicket.databaseName}</code> in the SQL Workbench or Catalog first,
-                then record your verification conclusion below.
+                {t("tickets.detail.reconcile.desc1")}
+                <code className="font-mono">COMMIT</code>
+                {t("tickets.detail.reconcile.desc2")}
+                <strong>{t("tickets.detail.reconcile.descStrong")}</strong>
+                {t("tickets.detail.reconcile.desc3")}
+                <code className="font-mono">{selectedTicket.databaseName}</code>
+                {t("tickets.detail.reconcile.desc4")}
               </p>
               {selectedTicket.errorMessage && (
                 <p className="mt-2 rounded border border-[#e6d9b8] bg-card px-3 py-2 font-mono text-[11px]">
@@ -1134,30 +1171,32 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                     if (v) setReconcileOutcome(v as "succeeded" | "failed");
                   }}
                 >
-                  <SelectTrigger className="bg-card text-foreground" aria-label="Verified outcome">
+                  <SelectTrigger className="bg-card text-foreground" aria-label={t("tickets.detail.reconcile.outcomeAria")}>
                     <SelectValue>
                       {(v: string | null) =>
-                        v === "failed" ? "Confirmed NOT committed" : "Confirmed committed"
+                        v === "failed"
+                          ? t("tickets.detail.reconcile.confirmedNotCommitted")
+                          : t("tickets.detail.reconcile.confirmedCommitted")
                       }
                     </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="succeeded">Confirmed committed in DB</SelectItem>
-                    <SelectItem value="failed">Confirmed rolled back / not applied</SelectItem>
+                    <SelectItem value="succeeded">{t("tickets.detail.reconcile.optionCommitted")}</SelectItem>
+                    <SelectItem value="failed">{t("tickets.detail.reconcile.optionRolledBack")}</SelectItem>
                   </SelectContent>
                 </Select>
 
                 <Input
                   value={reconcileNote}
                   onChange={(e) => setReconcileNote(e.target.value)}
-                  placeholder="Verification note (e.g. Checked customer row in SQL workbench — plan is pro)"
+                  placeholder={t("tickets.detail.reconcile.notePlaceholder")}
                   className="bg-card text-foreground"
-                  aria-label="Reconciliation verification note"
+                  aria-label={t("tickets.detail.reconcile.noteAria")}
                   required
                 />
 
                 <Button type="submit" disabled={actionBusy || !reconcileNote.trim()}>
-                  {actionBusy ? "Saving…" : "Record verification"}
+                  {actionBusy ? t("common.saving") : t("tickets.detail.reconcile.recordVerification")}
                 </Button>
               </form>
             </section>
@@ -1166,11 +1205,11 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
           {/* Target Snapshot & Execution Metadata */}
           <section className="rounded-lg border border-border bg-card p-5">
             <h2 className="mb-3 text-sm font-semibold">
-              {isDraft ? "Target & execution identity" : "Immutable target snapshot & execution policy"}
+              {isDraft ? t("tickets.detail.snapshotTitleDraft") : t("tickets.detail.snapshotTitleImmutable")}
             </h2>
             <dl className="grid gap-3.5 text-xs sm:grid-cols-4">
               <div>
-                <dt className="text-muted-foreground">Target &amp; schema</dt>
+                <dt className="text-muted-foreground">{t("tickets.detail.targetAndSchema")}</dt>
                 <dd className="mt-0.5 font-mono font-semibold">
                   {selectedTicket.targetSnapshot?.serverName ?? server.name} / {selectedTicket.databaseName}
                   {(selectedTicket.targetSnapshot?.defaultSchema || cfg?.defaultSchema) && (
@@ -1181,44 +1220,50 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                 </dd>
               </div>
               <div>
-                <dt className="text-muted-foreground">Execution role</dt>
+                <dt className="text-muted-foreground">{t("tickets.detail.executionRole")}</dt>
                 <dd className="mt-0.5 font-mono">
-                  <span className="font-semibold">{selectedTicket.executionRole}</span>
-                  {selectedTicket.executionRole !== server.adminUsername ? " (SET ROLE)" : " (Admin)"} · by{" "}
-                  {selectedTicket.createdBy}
+                  <span className="font-semibold">{selectedTicket.executionRole}</span>{" "}
+                  {selectedTicket.executionRole !== server.adminUsername
+                    ? t("tickets.detail.roleSetTag")
+                    : t("tickets.detail.roleAdminTag")}{" "}
+                  · {t("tickets.detail.byActor", { actor: selectedTicket.createdBy })}
                 </dd>
               </div>
               <div>
-                <dt className="text-muted-foreground">Transaction mode</dt>
+                <dt className="text-muted-foreground">{t("tickets.detail.transactionMode")}</dt>
                 <dd className="mt-0.5 font-mono">
                   {isDraft
-                    ? "Selected on execute"
-                    : `${cfg?.transactionMode === "autocommit" ? "autocommit" : "single_tx"} · stmt ${
-                        cfg?.statementTimeoutSec ?? 300
-                      }s / lock ${cfg?.lockTimeoutSec ?? 5}s`}
+                    ? t("tickets.detail.selectedOnExecute")
+                    : t("tickets.detail.txModeSummary", {
+                        mode: cfg?.transactionMode === "autocommit" ? "autocommit" : "single_tx",
+                        stmt: cfg?.statementTimeoutSec ?? 300,
+                        lock: cfg?.lockTimeoutSec ?? 5,
+                      })}
                 </dd>
               </div>
               <div>
-                <dt className="text-muted-foreground">Execution status</dt>
+                <dt className="text-muted-foreground">{t("tickets.detail.executionStatus")}</dt>
                 <dd className="mt-0.5 font-mono">
                   {selectedTicket.durationMs !== undefined
                     ? `${selectedTicket.durationMs} ms`
                     : selectedTicket.status === "queued" && cfg?.scheduledAt
-                      ? `Scheduled ${cfg.scheduledAt}`
+                      ? t("tickets.detail.scheduledAt", { at: cfg.scheduledAt })
                       : isDraft
-                        ? "Not executed yet"
+                        ? t("tickets.detail.notExecutedYet")
                         : selectedTicket.status}
                   {selectedTicket.jobId ? ` · ${selectedTicket.jobId}` : ""}
                 </dd>
               </div>
               {selectedTicket.reconciliationNote && (
                 <div className="sm:col-span-4 rounded-md border border-border bg-[#fbfbf9] px-3 py-2">
-                  <span className="font-semibold">Manual reconciliation ({selectedTicket.reconciledBy}): </span>
+                  <span className="font-semibold">
+                    {t("tickets.detail.manualReconciliation", { actor: selectedTicket.reconciledBy ?? "" })}{" "}
+                  </span>
                   <span>{selectedTicket.reconciliationNote}</span>
                 </div>
               )}
               <div className="sm:col-span-4 border-t border-border pt-3">
-                <dt className="text-muted-foreground">Reason</dt>
+                <dt className="text-muted-foreground">{t("tickets.detail.reason")}</dt>
                 <dd className="mt-1 text-sm text-foreground">{selectedTicket.reason}</dd>
               </div>
             </dl>
@@ -1227,7 +1272,8 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
           {selectedTicket.status === "failed" && selectedTicket.errorMessage && (
             <div className="rounded-r-md border-l-[3px] border-destructive bg-[#fcf0f1] p-4 text-xs text-[#812231]">
               <p className="font-semibold">
-                Execution failed{selectedTicket.failedStage ? ` (stage: ${selectedTicket.failedStage})` : ""}
+                {t("tickets.detail.executionFailed")}
+                {selectedTicket.failedStage ? t("tickets.detail.failedStage", { stage: selectedTicket.failedStage }) : ""}
                 {selectedTicket.errorCode ? ` · ${selectedTicket.errorCode}` : ""}
               </p>
               <p className="mt-1 font-mono">{selectedTicket.errorMessage}</p>
@@ -1236,7 +1282,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
 
           {selectedTicket.status === "cancelled" && selectedTicket.errorMessage && (
             <div className="rounded-md border border-border bg-[#fbfbf9] p-4 text-xs text-muted-foreground">
-              <p className="font-semibold text-foreground">Execution cancelled</p>
+              <p className="font-semibold text-foreground">{t("tickets.detail.executionCancelled")}</p>
               <p className="mt-1 font-mono">{selectedTicket.errorMessage}</p>
             </div>
           )}
@@ -1245,11 +1291,13 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
           {selectedTicket.reviewFindings && selectedTicket.reviewFindings.length > 0 && (
             <section className="rounded-lg border border-border bg-card p-5">
               <div className="mb-2.5 flex items-center gap-2">
-                <h2 className="text-sm font-semibold">SQL Policy Review</h2>
+                <h2 className="text-sm font-semibold">{t("tickets.detail.policyReviewTitle")}</h2>
                 {detailWarnings.length > 0 ? (
-                  <Badge variant="warn">{detailWarnings.length} warning</Badge>
+                  <Badge variant="warn">{t("tickets.editor.warningCount", { count: detailWarnings.length })}</Badge>
                 ) : (
-                  <Badge variant="neutral">{selectedTicket.reviewFindings.length} advisory</Badge>
+                  <Badge variant="neutral">
+                    {t("tickets.editor.advisoryCount", { count: selectedTicket.reviewFindings.length })}
+                  </Badge>
                 )}
               </div>
               <ul className="grid gap-2 text-xs">
@@ -1272,9 +1320,9 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
           {/* Change SQL */}
           <section className="rounded-lg border border-border bg-card p-5">
             <div className="mb-2.5 flex items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold">Change SQL</h2>
+              <h2 className="text-sm font-semibold">{t("tickets.detail.changeSqlTitle")}</h2>
               <span className="font-mono text-xs text-muted-foreground">
-                {detailStmtCount} {detailStmtCount === 1 ? "statement" : "statements"}
+                {t("tickets.statementCount", { count: detailStmtCount })}
               </span>
             </div>
             <pre className="overflow-x-auto rounded-md border border-border bg-[#fbfbf9] p-3.5 font-mono text-xs leading-relaxed">
@@ -1285,26 +1333,28 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
           {/* Per-statement Execution & Affected Rows */}
           {selectedTicket.statements && selectedTicket.statements.length > 0 && (
             <section className="rounded-lg border border-border bg-card p-5">
-              <h2 className="mb-2.5 text-sm font-semibold">Statement execution log</h2>
+              <h2 className="mb-2.5 text-sm font-semibold">{t("tickets.detail.statementLogTitle")}</h2>
               <ul className="divide-y divide-border rounded-md border border-border text-xs">
                 {selectedTicket.statements.map((st) => (
                   <li key={st.index} className="px-3.5 py-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-mono">
-                        Statement #{st.index} · <strong>{st.tag}</strong>
+                        {t("tickets.detail.statementIndex", { index: st.index })} · <strong>{st.tag}</strong>
                       </span>
                       <div className="flex items-center gap-2">
                         {st.affectedRows !== undefined && (
-                          <span className="font-mono text-muted-foreground">{st.affectedRows} row(s)</span>
+                          <span className="font-mono text-muted-foreground">
+                            {t("tickets.detail.affectedRows", { count: st.affectedRows })}
+                          </span>
                         )}
                         {selectedTicket.status === "needs_reconciliation" ? (
-                          <Badge variant="warn">Outcome uncertain</Badge>
+                          <Badge variant="warn">{t("tickets.detail.outcomeUncertain")}</Badge>
                         ) : st.uncommitted ? (
-                          <Badge variant="warn">Uncommitted (rolled back)</Badge>
+                          <Badge variant="warn">{t("tickets.detail.uncommitted")}</Badge>
                         ) : st.tag.startsWith("FAILED") ? (
-                          <Badge variant="error">Aborted</Badge>
+                          <Badge variant="error">{t("tickets.detail.aborted")}</Badge>
                         ) : (
-                          <Badge variant="ok">Committed</Badge>
+                          <Badge variant="ok">{t("tickets.detail.committed")}</Badge>
                         )}
                       </div>
                     </div>
@@ -1320,17 +1370,19 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
           {/* Persisted Status & Audit Timeline */}
           {selectedTicket.timeline && selectedTicket.timeline.length > 0 && (
             <section className="rounded-lg border border-border bg-card p-5">
-              <h2 className="mb-2.5 text-sm font-semibold">Status &amp; audit timeline</h2>
+              <h2 className="mb-2.5 text-sm font-semibold">{t("tickets.detail.timelineTitle")}</h2>
               <ul className="divide-y divide-border rounded-md border border-border text-xs">
                 {selectedTicket.timeline.map((evt) => (
                   <li key={evt.id} className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
                     <div className="min-w-0">
                       <span className="font-mono font-semibold">{evt.action}</span>
-                      <span className="ml-2 text-muted-foreground">by {evt.actor}</span>
+                      <span className="ml-2 text-muted-foreground">
+                        {t("tickets.detail.byActor", { actor: evt.actor })}
+                      </span>
                       <p className="mt-0.5 text-muted-foreground">{evt.detail}</p>
                     </div>
                     <span className="font-mono text-[11px] text-muted-foreground">
-                      {new Date(evt.createdAt).toLocaleString()}
+                      {formatDateTime(evt.createdAt, i18n.language)}
                     </span>
                   </li>
                 ))}
@@ -1344,10 +1396,11 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
           <DialogContent size="lg">
             <div>
               <DialogTitle>
-                Execute ticket <span className="font-mono">#{selectedTicket.number}</span>
+                {t("tickets.executeModal.titlePrefix")}
+                <span className="font-mono">#{selectedTicket.number}</span>
               </DialogTitle>
               <DialogDescription className="mt-1">
-                Confirm the target database, execution role, and choose when and how PostgreSQL should run this change.
+                {t("tickets.executeModal.description")}
               </DialogDescription>
             </div>
 
@@ -1355,32 +1408,34 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
               {/* Target, Schema & Role Summary Box */}
               <div className="grid gap-2 rounded-md border border-border bg-[#fbfbf9] p-3.5 text-xs sm:grid-cols-3">
                 <div>
-                  <span className="text-muted-foreground">Target &amp; default schema</span>
+                  <span className="text-muted-foreground">{t("tickets.executeModal.targetAndDefaultSchema")}</span>
                   <p className="mt-0.5 font-mono font-bold text-foreground">
                     {server.name} / {selectedTicket.databaseName}
                     {cfg?.defaultSchema ? `.${cfg.defaultSchema}` : ""}
                   </p>
                 </div>
                 <div>
-                  <span className="text-muted-foreground">Execution role</span>
+                  <span className="text-muted-foreground">{t("tickets.executeModal.executionRole")}</span>
                   <p className="mt-0.5 font-mono font-bold text-foreground">
                     {selectedTicket.executionRole}
                     <span className="ml-1 font-normal text-muted-foreground">
-                      {selectedTicket.executionRole !== server.adminUsername ? "(SET ROLE)" : "(Admin)"}
+                      {selectedTicket.executionRole !== server.adminUsername
+                        ? t("tickets.detail.roleSetTag")
+                        : t("tickets.detail.roleAdminTag")}
                     </span>
                   </p>
                 </div>
                 <div>
-                  <span className="text-muted-foreground">Statements</span>
+                  <span className="text-muted-foreground">{t("tickets.executeModal.statementsLabel")}</span>
                   <p className="mt-0.5 font-mono font-bold text-foreground">
-                    {detailStmtCount} {selectedTicket.kind} {detailStmtCount === 1 ? "statement" : "statements"}
+                    {t("tickets.executeModal.statementsSummary", { count: detailStmtCount, kind: selectedTicket.kind })}
                   </p>
                 </div>
               </div>
 
               {/* 1. When to execute: Execute now vs Schedule */}
               <div className="grid gap-2">
-                <span className="text-xs font-semibold text-muted-foreground">1. When to run</span>
+                <span className="text-xs font-semibold text-muted-foreground">{t("tickets.executeModal.step1When")}</span>
                 <div className="grid gap-2.5 sm:grid-cols-2">
                   <button
                     type="button"
@@ -1392,11 +1447,13 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                     }`}
                   >
                     <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold">Execute now</span>
-                      <Badge variant={execTiming === "immediate" ? "default" : "mono"}>Immediate</Badge>
+                      <span className="text-xs font-bold">{t("tickets.executeModal.executeNow")}</span>
+                      <Badge variant={execTiming === "immediate" ? "default" : "mono"}>
+                        {t("tickets.executeModal.immediateBadge")}
+                      </Badge>
                     </div>
                     <p className="mt-1 text-[11px] text-muted-foreground">
-                      Enqueue and start execution immediately in the background worker.
+                      {t("tickets.executeModal.executeNowDesc")}
                     </p>
                   </button>
 
@@ -1410,18 +1467,20 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                     }`}
                   >
                     <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold">Schedule maintenance window</span>
-                      <Badge variant={execTiming === "scheduled" ? "default" : "mono"}>Scheduled</Badge>
+                      <span className="text-xs font-bold">{t("tickets.executeModal.scheduleWindow")}</span>
+                      <Badge variant={execTiming === "scheduled" ? "default" : "mono"}>
+                        {t("tickets.executeModal.scheduledBadge")}
+                      </Badge>
                     </div>
                     <p className="mt-1 text-[11px] text-muted-foreground">
-                      Lock the ticket now and run automatically at the specified time.
+                      {t("tickets.executeModal.scheduleWindowDesc")}
                     </p>
                   </button>
                 </div>
 
                 {execTiming === "scheduled" && (
                   <div className="field mt-1">
-                    <Label htmlFor="exec-schedule-time">Scheduled execution time (local)</Label>
+                    <Label htmlFor="exec-schedule-time">{t("tickets.executeModal.scheduledTimeLabel")}</Label>
                     <Input
                       id="exec-schedule-time"
                       type="datetime-local"
@@ -1436,7 +1495,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
 
               {/* 2. Transaction Mode */}
               <div className="field">
-                <Label htmlFor="exec-tx-mode">2. Transaction mode</Label>
+                <Label htmlFor="exec-tx-mode">{t("tickets.executeModal.step2TxMode")}</Label>
                 <Select
                   value={execTxMode}
                   onValueChange={(v) => {
@@ -1447,14 +1506,14 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                     <SelectValue>
                       {(v: TicketTransactionMode | null) =>
                         v === "autocommit"
-                          ? "Autocommit per statement (required for CONCURRENTLY)"
-                          : "Single atomic transaction (BEGIN … COMMIT)"
+                          ? t("tickets.executeModal.txAutocommitValue")
+                          : t("tickets.executeModal.txSingleValue")
                       }
                     </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="single_tx">Single atomic transaction (all succeed or full rollback)</SelectItem>
-                    <SelectItem value="autocommit">Autocommit per statement (for CREATE INDEX CONCURRENTLY)</SelectItem>
+                    <SelectItem value="single_tx">{t("tickets.executeModal.txSingleOption")}</SelectItem>
+                    <SelectItem value="autocommit">{t("tickets.executeModal.txAutocommitOption")}</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -1466,14 +1525,16 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                   onClick={() => setShowAdvancedTimeouts((prev) => !prev)}
                   className="text-xs font-semibold text-primary hover:underline"
                 >
-                  {showAdvancedTimeouts ? "▾ Hide timeout settings" : "▸ Timeout settings"} (statement{" "}
-                  {execStmtTimeoutSec}s, lock {execLockTimeoutSec}s)
+                  {showAdvancedTimeouts
+                    ? t("tickets.executeModal.hideTimeouts")
+                    : t("tickets.executeModal.showTimeouts")}{" "}
+                  {t("tickets.executeModal.timeoutSummary", { stmt: execStmtTimeoutSec, lock: execLockTimeoutSec })}
                 </button>
 
                 {showAdvancedTimeouts && (
                   <div className="mt-2.5 grid grid-cols-2 gap-3">
                     <div className="field">
-                      <Label htmlFor="exec-stmt-timeout">Statement timeout (s)</Label>
+                      <Label htmlFor="exec-stmt-timeout">{t("tickets.executeModal.stmtTimeoutLabel")}</Label>
                       <Input
                         id="exec-stmt-timeout"
                         type="number"
@@ -1485,7 +1546,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                       />
                     </div>
                     <div className="field">
-                      <Label htmlFor="exec-lock-timeout">Lock wait timeout (s)</Label>
+                      <Label htmlFor="exec-lock-timeout">{t("tickets.executeModal.lockTimeoutLabel")}</Label>
                       <Input
                         id="exec-lock-timeout"
                         type="number"
@@ -1512,8 +1573,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
               {execModalWarnings.length > 0 && execModalErrors.length === 0 && (
                 <div className="rounded-md border border-[#d9c99e] bg-[#fdf9ec] p-3.5 text-xs text-[#6e5314]">
                   <p className="font-semibold">
-                    {execModalWarnings.length} SQL Review {execModalWarnings.length === 1 ? "warning" : "warnings"}{" "}
-                    require confirmation:
+                    {t("tickets.executeModal.warningsRequireConfirm", { count: execModalWarnings.length })}
                   </p>
                   <ul className="mt-1.5 list-disc space-y-1 pl-4">
                     {execModalWarnings.map((w, i) => (
@@ -1526,8 +1586,10 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                       checked={execRiskConfirmed}
                       onCheckedChange={(c) => setExecRiskConfirmed(Boolean(c))}
                     />
-                    I have reviewed the warning(s) and confirm execution on {server.name} /{" "}
-                    {selectedTicket.databaseName}
+                    {t("tickets.executeModal.confirmWarningsLabel", {
+                      server: server.name,
+                      db: selectedTicket.databaseName,
+                    })}
                   </Label>
                 </div>
               )}
@@ -1542,13 +1604,13 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
               )}
 
               <div className="flex justify-end gap-2 pt-2">
-                <DialogClose render={<Button type="button" variant="ghost" />}>Cancel</DialogClose>
+                <DialogClose render={<Button type="button" variant="ghost" />}>{t("common.cancel")}</DialogClose>
                 <Button type="submit" disabled={actionBusy || execModalErrors.length > 0}>
                   {actionBusy
-                    ? "Starting…"
+                    ? t("tickets.executeModal.starting")
                     : execTiming === "scheduled"
-                      ? "Confirm & schedule"
-                      : "Confirm & execute now"}
+                      ? t("tickets.executeModal.confirmSchedule")
+                      : t("tickets.executeModal.confirmExecute")}
                 </Button>
               </div>
             </form>
@@ -1568,20 +1630,41 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
   const rangeStart = tickets.length === 0 ? 0 : (currentPageNumber - 1) * pageSize + 1;
   const rangeEnd = tickets.length === 0 ? 0 : rangeStart + tickets.length - 1;
 
+  function statusLabel(status: string): string {
+    switch (status) {
+      case "draft":
+        return t("common.status.draft");
+      case "succeeded":
+        return t("common.status.succeeded");
+      case "running":
+        return t("common.status.running");
+      case "queued":
+        return t("tickets.list.statusQueuedScheduled");
+      case "failed":
+        return t("common.status.failed");
+      case "needs_reconciliation":
+        return t("common.status.needsReconciliation");
+      case "cancelled":
+        return t("common.status.cancelled");
+      default:
+        return status;
+    }
+  }
+
   return (
     <section className="w-full min-w-0" aria-labelledby="tickets-heading">
       <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 id="tickets-heading" className="text-3xl font-bold tracking-tight">
-            Change tickets
+            {t("tickets.list.title")}
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Audited DDL migrations &amp; DML data changes with SQL policy review and two-step execution control on{" "}
+            {t("tickets.list.subtitlePrefix")}
             <strong>{server.name}</strong>.
           </p>
         </div>
         <Button render={<Link to={`${base}/tickets/new`} />} className="min-h-10 px-4">
-          Create ticket
+          {t("tickets.list.createTicket")}
         </Button>
       </div>
 
@@ -1597,17 +1680,17 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
               }
             }}
           >
-            <SelectTrigger className="h-8 w-44 bg-card" aria-label="Filter by database">
+            <SelectTrigger className="h-8 w-44 bg-card" aria-label={t("tickets.list.filterDbAria")}>
               <SelectValue>
                 {(v: string | null) => {
-                  if (!v || v === "all") return "All databases";
+                  if (!v || v === "all") return t("tickets.list.allDatabases");
                   const match = userDbs.find((d) => d.id === v);
-                  return match ? `DB: ${match.name}` : "Database";
+                  return match ? t("tickets.list.dbValue", { name: match.name }) : t("tickets.list.dbFallback");
                 }}
               </SelectValue>
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">All databases</SelectItem>
+              <SelectItem value="all">{t("tickets.list.allDatabases")}</SelectItem>
               {userDbs.map((d) => (
                 <SelectItem key={d.id} value={d.id}>
                   <span className="font-mono">{d.name}</span>
@@ -1625,22 +1708,24 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
               }
             }}
           >
-            <SelectTrigger className="h-8 w-44 bg-card" aria-label="Filter by status">
+            <SelectTrigger className="h-8 w-44 bg-card" aria-label={t("tickets.list.filterStatusAria")}>
               <SelectValue>
                 {(v: string | null) =>
-                  !v || v === "all" ? "All statuses" : v === "draft" ? "Status: Ready to execute" : `Status: ${v}`
+                  !v || v === "all"
+                    ? t("tickets.list.allStatuses")
+                    : t("tickets.list.statusValue", { status: statusLabel(v) })
                 }
               </SelectValue>
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">All statuses</SelectItem>
-              <SelectItem value="draft">Ready to execute</SelectItem>
-              <SelectItem value="succeeded">Succeeded</SelectItem>
-              <SelectItem value="running">Running</SelectItem>
-              <SelectItem value="queued">Queued / Scheduled</SelectItem>
-              <SelectItem value="failed">Failed</SelectItem>
-              <SelectItem value="needs_reconciliation">Needs check</SelectItem>
-              <SelectItem value="cancelled">Cancelled</SelectItem>
+              <SelectItem value="all">{t("tickets.list.allStatuses")}</SelectItem>
+              <SelectItem value="draft">{t("common.status.draft")}</SelectItem>
+              <SelectItem value="succeeded">{t("common.status.succeeded")}</SelectItem>
+              <SelectItem value="running">{t("common.status.running")}</SelectItem>
+              <SelectItem value="queued">{t("tickets.list.statusQueuedScheduled")}</SelectItem>
+              <SelectItem value="failed">{t("common.status.failed")}</SelectItem>
+              <SelectItem value="needs_reconciliation">{t("common.status.needsReconciliation")}</SelectItem>
+              <SelectItem value="cancelled">{t("common.status.cancelled")}</SelectItem>
             </SelectContent>
           </Select>
 
@@ -1653,13 +1738,13 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
               }
             }}
           >
-            <SelectTrigger className="h-8 w-40 bg-card" aria-label="Filter by kind">
-              <SelectValue>{(v: string | null) => (!v || v === "all" ? "All workflows" : v)}</SelectValue>
+            <SelectTrigger className="h-8 w-40 bg-card" aria-label={t("tickets.list.filterKindAria")}>
+              <SelectValue>{(v: string | null) => (!v || v === "all" ? t("tickets.list.allWorkflows") : v)}</SelectValue>
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">All workflows</SelectItem>
-              <SelectItem value="DML">DML (Data Change)</SelectItem>
-              <SelectItem value="DDL">DDL (Schema Migration)</SelectItem>
+              <SelectItem value="all">{t("tickets.list.allWorkflows")}</SelectItem>
+              <SelectItem value="DML">{t("tickets.list.kindDmlOption")}</SelectItem>
+              <SelectItem value="DDL">{t("tickets.list.kindDdlOption")}</SelectItem>
             </SelectContent>
           </Select>
 
@@ -1672,22 +1757,22 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
               }
             }}
           >
-            <SelectTrigger className="h-8 w-44 bg-card" aria-label="Filter by origin">
+            <SelectTrigger className="h-8 w-44 bg-card" aria-label={t("tickets.list.filterOriginAria")}>
               <SelectValue>
                 {(v: string | null) => {
-                  if (!v || v === "all") return "All origins";
-                  if (v === "manual") return "Origin: SQL Ticket";
-                  if (v === "ui_role") return "Origin: Role & Grant";
-                  if (v === "ui_catalog") return "Origin: Catalog UI";
+                  if (!v || v === "all") return t("tickets.list.allOrigins");
+                  if (v === "manual") return t("tickets.list.originManualValue");
+                  if (v === "ui_role") return t("tickets.list.originRoleValue");
+                  if (v === "ui_catalog") return t("tickets.list.originCatalogValue");
                   return v;
                 }}
               </SelectValue>
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">All origins</SelectItem>
-              <SelectItem value="manual">SQL Ticket (Manual)</SelectItem>
-              <SelectItem value="ui_role">Role &amp; Grant UI</SelectItem>
-              <SelectItem value="ui_catalog">Catalog UI</SelectItem>
+              <SelectItem value="all">{t("tickets.list.allOrigins")}</SelectItem>
+              <SelectItem value="manual">{t("tickets.list.originManualOption")}</SelectItem>
+              <SelectItem value="ui_role">{t("tickets.list.originRoleOption")}</SelectItem>
+              <SelectItem value="ui_catalog">{t("tickets.list.originCatalogOption")}</SelectItem>
             </SelectContent>
           </Select>
 
@@ -1697,14 +1782,14 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
               setSearchQuery(e.target.value);
               resetToFirstPage();
             }}
-            placeholder="Search #number, title, or reason…"
-            aria-label="Search tickets"
+            placeholder={t("tickets.list.searchPlaceholder")}
+            aria-label={t("tickets.list.searchAria")}
             className="h-8 w-60 bg-card text-xs"
           />
         </div>
 
         <div className="flex items-center gap-2 text-muted-foreground">
-          <span>Rows per page:</span>
+          <span>{t("tickets.list.rowsPerPage")}</span>
           <Select
             value={String(pageSize)}
             onValueChange={(v) => {
@@ -1714,7 +1799,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
               }
             }}
           >
-            <SelectTrigger className="h-8 w-20 bg-card font-mono" aria-label="Tickets per page">
+            <SelectTrigger className="h-8 w-20 bg-card font-mono" aria-label={t("tickets.list.ticketsPerPageAria")}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -1727,49 +1812,46 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
 
       <div className="overflow-hidden rounded-lg border border-border bg-card">
         {ticketsListQuery.isLoading ? (
-          <p className="px-5 py-6 text-xs text-muted-foreground">Loading change tickets…</p>
+          <p className="px-5 py-6 text-xs text-muted-foreground">{t("tickets.list.loading")}</p>
         ) : tickets.length === 0 ? (
           <div className="px-5 py-8 text-center text-xs text-muted-foreground">
-            <p className="font-semibold text-foreground">No matching change tickets</p>
-            <p className="mt-1">
-              Create a new DDL or DML ticket, or carry a write statement from the SQL Workbench to review and execute it
-              here.
-            </p>
+            <p className="font-semibold text-foreground">{t("tickets.list.emptyTitle")}</p>
+            <p className="mt-1">{t("tickets.list.emptyDesc")}</p>
           </div>
         ) : (
           <>
             <ul className="divide-y divide-border">
-              {tickets.map((t) => (
-                <li key={t.id}>
+              {tickets.map((ticket) => (
+                <li key={ticket.id}>
                   <Link
-                    to={`${base}/tickets/${t.id}`}
+                    to={`${base}/tickets/${ticket.id}`}
                     className="flex flex-wrap items-center justify-between gap-4 px-5 py-4 hover:bg-accent/50"
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono text-xs text-muted-foreground">#{t.number}</span>
-                        <Badge variant="mono">{t.kind}</Badge>
-                        <TicketSourceBadge source={t.source} />
-                        <span className="font-semibold text-sm">{t.title}</span>
-                        {t.status !== "draft" && t.config?.transactionMode === "autocommit" && (
-                          <Badge variant="neutral">Autocommit</Badge>
+                        <span className="font-mono text-xs text-muted-foreground">#{ticket.number}</span>
+                        <Badge variant="mono">{ticket.kind}</Badge>
+                        <TicketSourceBadge source={ticket.source} />
+                        <span className="font-semibold text-sm">{ticket.title}</span>
+                        {ticket.status !== "draft" && ticket.config?.transactionMode === "autocommit" && (
+                          <Badge variant="neutral">{t("tickets.list.autocommitBadge")}</Badge>
                         )}
                       </div>
                       <p className="mt-1 text-xs text-muted-foreground">
-                        Database:{" "}
+                        {t("tickets.list.databaseLabel")}{" "}
                         <span className="font-mono">
-                          {t.databaseName}
-                          {t.config?.defaultSchema ? `.${t.config.defaultSchema}` : ""}
+                          {ticket.databaseName}
+                          {ticket.config?.defaultSchema ? `.${ticket.config.defaultSchema}` : ""}
                         </span>{" "}
-                        · Role: <span className="font-mono">{t.executionRole}</span> · Reason: {t.reason} ·{" "}
-                        {new Date(t.createdAt).toLocaleString()}
+                        · {t("tickets.list.roleLabel")} <span className="font-mono">{ticket.executionRole}</span> ·{" "}
+                        {t("tickets.list.reasonLabel")} {ticket.reason} · {formatDateTime(ticket.createdAt, i18n.language)}
                       </p>
                     </div>
                     <div className="flex items-center gap-3">
-                      {t.durationMs !== undefined && (
-                        <span className="font-mono text-xs text-muted-foreground">{t.durationMs} ms</span>
+                      {ticket.durationMs !== undefined && (
+                        <span className="font-mono text-xs text-muted-foreground">{ticket.durationMs} ms</span>
                       )}
-                      <TicketStatusBadge status={t.status} />
+                      <TicketStatusBadge status={ticket.status} />
                     </div>
                   </Link>
                 </li>
@@ -1779,11 +1861,13 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
             {/* Footer Pagination Bar */}
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border bg-[#fbfbf9] px-5 py-3 text-xs">
               <span className="text-muted-foreground">
-                Showing <strong className="font-mono text-foreground">{rangeStart}</strong>–
-                <strong className="font-mono text-foreground">{rangeEnd}</strong> of{" "}
-                <strong className="font-mono text-foreground">{totalCount}</strong>{" "}
-                {totalCount === 1 ? "ticket" : "tickets"} · Page{" "}
-                <span className="font-mono text-foreground">{currentPageNumber}</span>
+                {t("tickets.list.showingRange", {
+                  start: rangeStart,
+                  end: rangeEnd,
+                  total: totalCount,
+                  count: totalCount,
+                  page: currentPageNumber,
+                })}
               </span>
 
               <div className="flex items-center gap-2">
@@ -1794,7 +1878,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                   disabled={cursorStack.length <= 1 || ticketsListQuery.isFetching}
                   onClick={() => setCursorStack((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev))}
                 >
-                  ← Previous
+                  {t("tickets.list.prevPage")}
                 </Button>
                 <Button
                   type="button"
@@ -1808,7 +1892,7 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
                     }
                   }}
                 >
-                  Next →
+                  {t("tickets.list.nextPage")}
                 </Button>
               </div>
             </div>
@@ -1820,11 +1904,12 @@ export function TicketsPage({ server, createMode = false }: { server: ManagedSer
 }
 
 function TicketSourceBadge({ source }: { source?: string }) {
+  const { t } = useTranslation();
   switch (source) {
     case "ui_role":
-      return <Badge variant="neutral">Role &amp; Grant</Badge>;
+      return <Badge variant="neutral">{t("tickets.sourceRole")}</Badge>;
     case "ui_catalog":
-      return <Badge variant="neutral">Catalog UI</Badge>;
+      return <Badge variant="neutral">{t("tickets.sourceCatalog")}</Badge>;
     default:
       return null;
   }

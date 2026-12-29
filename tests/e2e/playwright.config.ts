@@ -36,6 +36,7 @@ export default defineConfig({
   reporter: "list",
   timeout: 30_000,
   use: {
+    locale: "en-US",
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
     viewport: { width: 1440, height: 900 },

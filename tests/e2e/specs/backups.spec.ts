@@ -190,6 +190,21 @@ test("copies text and runs SQL workbench on a real non-secure HTTP LAN origin", 
     hasClipboard: false,
   });
 
+  // Helper that pastes the OS/browser clipboard into a temporary textarea inside the active scope
+  const readPastedClipboard = async (insideDialog: boolean): Promise<string> => {
+    await page.evaluate((inDlg) => {
+      const root = inDlg ? document.querySelector('[role="dialog"]')! : document.body;
+      const input = document.createElement("textarea");
+      input.id = "__lan_paste_probe";
+      root.appendChild(input);
+    }, insideDialog);
+    await page.locator("#__lan_paste_probe").click();
+    await page.keyboard.press(process.platform === "darwin" ? "Meta+v" : "Control+v");
+    const val = await page.locator("#__lan_paste_probe").inputValue();
+    await page.evaluate(() => document.getElementById("__lan_paste_probe")?.remove());
+    return val;
+  };
+
   await page.getByRole("button", { name: "Connect backup agent" }).click();
   await page.getByRole("button", { name: "Generate agent token" }).click();
   const cmdPre = page.locator("pre").filter({ hasText: "./pg-one agent --server-url=" });
@@ -198,28 +213,46 @@ test("copies text and runs SQL workbench on a real non-secure HTTP LAN origin", 
 
   await page.getByRole("button", { name: "Copy startup command" }).click();
   await expect(page.getByRole("button", { name: "Copied!" })).toBeVisible();
-
-  await page.evaluate(() => {
-    const dialog = document.querySelector('[role="dialog"]')!;
-    const input = document.createElement("textarea");
-    input.id = "__lan_paste_probe";
-    dialog.appendChild(input);
-  });
-  await page.locator("#__lan_paste_probe").click();
-  await page.keyboard.press(process.platform === "darwin" ? "Meta+v" : "Control+v");
-  expect(await page.locator("#__lan_paste_probe").inputValue()).toBe(cmdText);
-  await page.evaluate(() => document.getElementById("__lan_paste_probe")?.remove());
+  expect(await readPastedClipboard(true)).toBe(cmdText);
   await page.getByRole("button", { name: "Done" }).click();
 
-  // 2. Open SQL Workbench on real plain HTTP (crypto.randomUUID is undefined) & copy JSON from CellInspectorDialog
-  await page.getByRole("link", { name: "SQL Workbench", exact: true }).click();
-  const editor = page.getByRole("textbox", { name: "SQL query editor" });
-  await editor.fill(`SELECT '{"mode":"plain-http"}'::jsonb AS info;`);
-  await page.getByRole("button", { name: "Run read-only query" }).click();
-  await page.getByRole("button", { name: /plain-http/ }).click();
+  // 2. Roles modal on real plain HTTP: Generate & copy random auto-reveals and copies exact password
+  await page.getByRole("link", { name: "Roles & Grants", exact: true }).click();
+  await page.getByRole("button", { name: "Create role", exact: true }).click();
+  const roleDialog = page.getByRole("dialog", { name: "Create PostgreSQL user role" });
+  const rolePassInput = roleDialog.getByLabel("Initial password");
+  await expect(rolePassInput).toHaveAttribute("type", "password");
+  await roleDialog.getByRole("button", { name: "Generate & copy random" }).click();
+  await expect(rolePassInput).toHaveAttribute("type", "text");
+  await expect(roleDialog.getByRole("button", { name: "Generated & copied!" })).toBeVisible();
+  const generatedPass = await rolePassInput.inputValue();
+  expect(generatedPass.length).toBeGreaterThanOrEqual(16);
+  expect(await readPastedClipboard(true)).toBe(generatedPass);
+  await roleDialog.getByRole("button", { name: "Cancel" }).click();
 
+  // 3. SQL Workbench on real plain HTTP (crypto.randomUUID is undefined): new tab, cell dblclick copy & CellInspectorDialog copy
+  await page.getByRole("link", { name: "SQL Workbench", exact: true }).click();
+  await page.getByRole("button", { name: "+ New tab" }).click();
+  const editor = page.getByRole("textbox", { name: "SQL query editor" });
+  await editor.fill(`SELECT 'http-cell-token' AS label, '{"mode":"plain-http"}'::jsonb AS info;`);
+  await page.getByRole("button", { name: "Run read-only query" }).click();
+
+  await page.getByRole("cell", { name: "http-cell-token", exact: true }).dblclick();
+  await expect(page.getByText("Copied cell")).toBeVisible();
+  expect(await readPastedClipboard(false)).toBe("http-cell-token");
+
+  await page.getByRole("button", { name: /plain-http/ }).click();
   const inspectorDialog = page.getByRole("dialog");
   await expect(inspectorDialog).toBeVisible();
   await inspectorDialog.getByRole("button", { name: "Copy", exact: true }).click();
   await expect(inspectorDialog.getByRole("button", { name: "Copied!" })).toBeVisible();
+  expect(await readPastedClipboard(true)).toContain('"mode": "plain-http"');
+  await inspectorDialog.getByRole("button", { name: "Close" }).click();
+
+  // 4. Catalog relation page on real plain HTTP: Copy qualified identifier
+  await page.getByRole("link", { name: "Databases", exact: true }).click();
+  await page.locator('[role="tree"]').getByRole("link", { name: /customers/ }).click();
+  await page.getByRole("button", { name: "Copy identifier" }).click();
+  await expect(page.getByText('Copied "public"."customers"')).toBeVisible();
+  expect(await readPastedClipboard(false)).toBe('"public"."customers"');
 });

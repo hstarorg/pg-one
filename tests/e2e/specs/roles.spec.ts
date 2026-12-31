@@ -22,7 +22,7 @@ test("create LOGIN and NOLOGIN group roles, manage memberships, apply app_ro gra
   await expect(page).toHaveURL(/\/roles\/\d+$/);
   await expect(page.getByRole("heading", { name: groupName })).toBeVisible();
 
-  // 2. Create a SCRAM-SHA-256 LOGIN role (also verify generate-random auto-reveal + show/hide toggle)
+  // 2. Create a SCRAM-SHA-256 LOGIN role (verify generate-random auto-reveal, show/hide toggle, and reset on toggle/reopen)
   await page.getByRole("button", { name: "Create role", exact: true }).click();
   await expect(createDialog).toBeVisible();
   await createDialog.getByLabel("Role name").fill(roleName);
@@ -30,11 +30,29 @@ test("create LOGIN and NOLOGIN group roles, manage memberships, apply app_ro gra
   await expect(initialPassInput).toHaveAttribute("type", "password");
   await createDialog.getByRole("button", { name: "Generate & copy random" }).click();
   await expect(initialPassInput).toHaveAttribute("type", "text");
+  expect((await initialPassInput.inputValue()).length).toBeGreaterThanOrEqual(16);
   await expect(createDialog.getByRole("button", { name: "Generated & copied!" })).toBeVisible();
   await createDialog.getByRole("button", { name: "Hide password" }).click();
   await expect(initialPassInput).toHaveAttribute("type", "password");
   await createDialog.getByRole("button", { name: "Show password" }).click();
   await expect(initialPassInput).toHaveAttribute("type", "text");
+
+  // Unchecking/rechecking LOGIN and closing/reopening the dialog must reset visibility back to hidden
+  const loginCheckbox = createDialog.getByRole("checkbox", { name: /Allow direct client login/ });
+  await loginCheckbox.click();
+  await expect(initialPassInput).not.toBeVisible();
+  await loginCheckbox.click();
+  await expect(initialPassInput).toHaveAttribute("type", "password");
+
+  await createDialog.getByRole("button", { name: "Show password" }).click();
+  await expect(initialPassInput).toHaveAttribute("type", "text");
+  await createDialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(createDialog).not.toBeVisible();
+
+  await page.getByRole("button", { name: "Create role", exact: true }).click();
+  await expect(createDialog).toBeVisible();
+  await expect(initialPassInput).toHaveAttribute("type", "password");
+  await createDialog.getByLabel("Role name").fill(roleName);
   await initialPassInput.fill(secretPass);
   await createDialog.getByRole("button", { name: "Create role", exact: true }).click();
   await expect(createDialog).not.toBeVisible();

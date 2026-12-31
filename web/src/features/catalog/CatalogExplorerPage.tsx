@@ -1363,12 +1363,12 @@ export function CatalogExplorerPage({ server }: { server: ManagedServer }) {
       <CellInspectorDialog
         cell={expandedCell}
         onClose={() => setExpandedCell(null)}
-        onCopy={(content) => {
-          void copyToClipboard(content).then((ok) => {
-            if (!ok) return;
-            setCopiedNotice(t("sql.copiedCell"));
-            window.setTimeout(() => setCopiedNotice(""), 1800);
-          });
+        onCopy={async (content) => {
+          const ok = await copyToClipboard(content);
+          if (!ok) return false;
+          setCopiedNotice(t("sql.copiedCell"));
+          window.setTimeout(() => setCopiedNotice(""), 1800);
+          return true;
         }}
       />
     </section>

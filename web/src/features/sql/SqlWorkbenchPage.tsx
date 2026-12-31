@@ -174,7 +174,15 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
   }, [activeTab.id, syncLiveEditorToTabs]);
 
   function makeClientId(prefix: string): string {
-    return `${prefix}_${crypto.randomUUID()}`;
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return `${prefix}_${crypto.randomUUID()}`;
+    }
+    if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+      const arr = new Uint8Array(12);
+      crypto.getRandomValues(arr);
+      return `${prefix}_${Array.from(arr, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+    }
+    return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
   }
 
   function addTab() {
@@ -336,18 +344,18 @@ export function SqlWorkbenchPage({ server, servers }: { server: ManagedServer; s
     navigate(`${serverPath(activeTab.serverId)}/tickets/new`);
   }
 
-  const copyCellText = useCallback((raw: unknown) => {
+  const copyCellText = useCallback(async (raw: unknown): Promise<boolean> => {
     const text =
       raw === null || raw === undefined
         ? "NULL"
         : typeof raw === "object"
           ? JSON.stringify(raw, null, 2)
           : String(raw);
-    void copyToClipboard(text).then((ok) => {
-      if (!ok) return;
-      setCopiedNotice(t("sql.copiedCell"));
-      window.setTimeout(() => setCopiedNotice(""), 1500);
-    });
+    const ok = await copyToClipboard(text);
+    if (!ok) return false;
+    setCopiedNotice(t("sql.copiedCell"));
+    window.setTimeout(() => setCopiedNotice(""), 1500);
+    return true;
   }, [t]);
 
   const handleExpandCell = useCallback((title: string, content: string) => {

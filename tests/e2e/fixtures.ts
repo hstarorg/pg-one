@@ -210,7 +210,6 @@ export const test = base.extend<{
         ...process.env,
         PGONE_ADDR: addr,
         PGONE_DATA_DIR: dataDir,
-        PGONE_PUBLIC_ORIGIN: baseURL,
       },
       stdio: ["ignore", "pipe", "pipe"],
     });

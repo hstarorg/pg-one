@@ -22,23 +22,28 @@ test("onboard outbound pg-one agent, verify Disk repository, schedule backups, r
   const agentToken = tokenMatch![1]!;
 
   // Simulate non-HTTPS LAN access (`isSecureContext === false`, `navigator.clipboard === undefined`) inside open Dialog
+  // AND macOS Safari/Firefox behavior where clicking a button does NOT move document.activeElement inside the dialog.
   await page.evaluate(() => {
     Object.defineProperty(window, "isSecureContext", { value: false, configurable: true });
     Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
-    (window as unknown as { __httpCopied?: string }).__httpCopied = "";
-    document.addEventListener(
-      "copy",
-      () => {
-        const el = document.activeElement as HTMLTextAreaElement | null;
-        (window as unknown as { __httpCopied?: string }).__httpCopied =
-          el && "selectionStart" in el ? el.value.slice(el.selectionStart ?? 0, el.selectionEnd ?? 0) : "";
-      },
-      { once: true },
-    );
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    document.addEventListener("mousedown", (e) => e.preventDefault(), { capture: true, once: true });
   });
   await page.getByRole("button", { name: "Copy startup command" }).click();
   await expect(page.getByRole("button", { name: "Copied!" })).toBeVisible();
-  expect(await page.evaluate(() => (window as unknown as { __httpCopied?: string }).__httpCopied)).toBe(cmdText);
+  // Verify the copied value is actually written into the clipboard by pasting into a real input
+  await page.evaluate(() => {
+    const dialog = document.querySelector('[role="dialog"]')!;
+    const input = document.createElement("textarea");
+    input.id = "__e2e_paste_probe";
+    dialog.appendChild(input);
+  });
+  await page.locator("#__e2e_paste_probe").click();
+  await page.keyboard.press(process.platform === "darwin" ? "Meta+v" : "Control+v");
+  expect(await page.locator("#__e2e_paste_probe").inputValue()).toBe(cmdText);
+  await page.evaluate(() => document.getElementById("__e2e_paste_probe")?.remove());
 
   await page.getByRole("button", { name: "Done" }).click();
 
@@ -162,4 +167,59 @@ test("configures S3 repository, runs automated isolated restore drill, and cance
   } finally {
     await unlink(sleepFlag).catch(() => {});
   }
+});
+
+test("copies text and runs SQL workbench on a real non-secure HTTP LAN origin", async ({
+  page,
+  appURL,
+  workspace,
+}) => {
+  const lanURL = appURL.replace("127.0.0.1", "pgone.lan");
+
+  // Sign in through Chromium so requests resolve via --host-resolver-rules (real non-secure HTTP origin)
+  await page.goto(`${lanURL}/login`);
+  await page.getByLabel("Username").fill("admin");
+  await page.getByLabel("Password").fill("admin-e2e-password");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page).toHaveURL(/\/servers/);
+
+  // 1. Open Backups on real plain HTTP (window.isSecureContext === false, navigator.clipboard === undefined)
+  await page.goto(`${lanURL}/servers/${workspace.serverId}/backups`);
+  expect(await page.evaluate(() => ({ secure: window.isSecureContext, hasClipboard: Boolean(navigator.clipboard) }))).toEqual({
+    secure: false,
+    hasClipboard: false,
+  });
+
+  await page.getByRole("button", { name: "Connect backup agent" }).click();
+  await page.getByRole("button", { name: "Generate agent token" }).click();
+  const cmdPre = page.locator("pre").filter({ hasText: "./pg-one agent --server-url=" });
+  await expect(cmdPre).toBeVisible();
+  const cmdText = (await cmdPre.textContent()) ?? "";
+
+  await page.getByRole("button", { name: "Copy startup command" }).click();
+  await expect(page.getByRole("button", { name: "Copied!" })).toBeVisible();
+
+  await page.evaluate(() => {
+    const dialog = document.querySelector('[role="dialog"]')!;
+    const input = document.createElement("textarea");
+    input.id = "__lan_paste_probe";
+    dialog.appendChild(input);
+  });
+  await page.locator("#__lan_paste_probe").click();
+  await page.keyboard.press(process.platform === "darwin" ? "Meta+v" : "Control+v");
+  expect(await page.locator("#__lan_paste_probe").inputValue()).toBe(cmdText);
+  await page.evaluate(() => document.getElementById("__lan_paste_probe")?.remove());
+  await page.getByRole("button", { name: "Done" }).click();
+
+  // 2. Open SQL Workbench on real plain HTTP (crypto.randomUUID is undefined) & copy JSON from CellInspectorDialog
+  await page.getByRole("link", { name: "SQL Workbench", exact: true }).click();
+  const editor = page.getByRole("textbox", { name: "SQL query editor" });
+  await editor.fill(`SELECT '{"mode":"plain-http"}'::jsonb AS info;`);
+  await page.getByRole("button", { name: "Run read-only query" }).click();
+  await page.getByRole("button", { name: /plain-http/ }).click();
+
+  const inspectorDialog = page.getByRole("dialog");
+  await expect(inspectorDialog).toBeVisible();
+  await inspectorDialog.getByRole("button", { name: "Copy", exact: true }).click();
+  await expect(inspectorDialog.getByRole("button", { name: "Copied!" })).toBeVisible();
 });

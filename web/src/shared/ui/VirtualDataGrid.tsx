@@ -1,4 +1,4 @@
-import { memo } from "react";
+import { memo, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "./button";
 import { Dialog, DialogClose, DialogContent, DialogTitle } from "./dialog";
@@ -167,9 +167,24 @@ export function CellInspectorDialog({
 }: {
   cell: { title: string; content: string } | null;
   onClose: () => void;
-  onCopy?: (content: string) => void;
+  onCopy?: (content: string) => boolean | Promise<boolean> | void;
 }) {
   const { t } = useTranslation();
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    setCopied(false);
+  }, [cell]);
+
+  async function handleCopy() {
+    if (!cell || !onCopy) return;
+    const res = await onCopy(cell.content);
+    if (res !== false) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    }
+  }
+
   return (
     <Dialog open={cell !== null} onOpenChange={(open) => !open && onClose()}>
       <DialogContent size="lg">
@@ -179,8 +194,8 @@ export function CellInspectorDialog({
         </pre>
         <div className="flex justify-end gap-2">
           {onCopy && (
-            <Button type="button" variant="ghost" size="sm" onClick={() => cell && onCopy(cell.content)}>
-              {t("common.copy")}
+            <Button type="button" variant="ghost" size="sm" onClick={() => void handleCopy()}>
+              {copied ? t("common.copied") : t("common.copy")}
             </Button>
           )}
           <DialogClose render={<Button type="button" variant="outline" size="sm" />}>{t("common.close")}</DialogClose>

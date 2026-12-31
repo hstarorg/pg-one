@@ -81,6 +81,8 @@ export function RolesPage({ server }: { server: ManagedServer }) {
   const [roleName, setRoleName] = useState("");
   const [newRoleCanLogin, setNewRoleCanLogin] = useState(true);
   const [initialPassword, setInitialPassword] = useState("");
+  const [showInitialPassword, setShowInitialPassword] = useState(false);
+  const [passwordCopied, setPasswordCopied] = useState(false);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState("");
 
@@ -211,6 +213,8 @@ export function RolesPage({ server }: { server: ManagedServer }) {
       setRoleName("");
       setNewRoleCanLogin(true);
       setInitialPassword("");
+      setShowInitialPassword(false);
+      setPasswordCopied(false);
       setErrorBanner("");
       setFeedbackBanner(
         newRoleCanLogin
@@ -536,6 +540,8 @@ export function RolesPage({ server }: { server: ManagedServer }) {
             className="min-h-10 px-4"
             onClick={() => {
               setCreateError("");
+              setShowInitialPassword(false);
+              setPasswordCopied(false);
               setCreateOpen(true);
             }}
           >
@@ -905,7 +911,16 @@ export function RolesPage({ server }: { server: ManagedServer }) {
       </div>
 
       {/* Create Role Modal */}
-      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
+      <Dialog
+        open={createOpen}
+        onOpenChange={(open) => {
+          setCreateOpen(open);
+          if (!open) {
+            setShowInitialPassword(false);
+            setPasswordCopied(false);
+          }
+        }}
+      >
         <DialogContent>
           <div>
             <DialogTitle>{t("roles.createModal.title")}</DialogTitle>
@@ -938,7 +953,11 @@ export function RolesPage({ server }: { server: ManagedServer }) {
                 onCheckedChange={(checked) => {
                   const next = Boolean(checked);
                   setNewRoleCanLogin(next);
-                  if (!next) setInitialPassword("");
+                  if (!next) {
+                    setInitialPassword("");
+                    setShowInitialPassword(false);
+                    setPasswordCopied(false);
+                  }
                 }}
               />
               <span>
@@ -960,21 +979,52 @@ export function RolesPage({ server }: { server: ManagedServer }) {
                     onClick={() => {
                       const generated = generateRandomClientPassword();
                       setInitialPassword(generated);
-                      void copyToClipboard(generated);
+                      setShowInitialPassword(true);
+                      void copyToClipboard(generated).then((ok) => {
+                        if (!ok) return;
+                        setPasswordCopied(true);
+                        window.setTimeout(() => setPasswordCopied(false), 1800);
+                      });
                     }}
                   >
-                    {t("roles.createModal.generateRandom")}
+                    {passwordCopied ? t("roles.createModal.generatedAndCopied") : t("roles.createModal.generateRandom")}
                   </button>
                 </div>
-                <Input
-                  id="new-role-pass"
-                  type="password"
-                  value={initialPassword}
-                  onChange={(e) => setInitialPassword(e.target.value)}
-                  placeholder={t("roles.createModal.passwordPlaceholder")}
-                  autoComplete="new-password"
-                  required
-                />
+                <div className="relative">
+                  <Input
+                    id="new-role-pass"
+                    type={showInitialPassword ? "text" : "password"}
+                    value={initialPassword}
+                    onChange={(e) => setInitialPassword(e.target.value)}
+                    placeholder={t("roles.createModal.passwordPlaceholder")}
+                    className={showInitialPassword ? "pr-10 font-mono" : "pr-10"}
+                    autoComplete="new-password"
+                    required
+                  />
+                  <button
+                    type="button"
+                    aria-label={
+                      showInitialPassword ? t("roles.createModal.hidePassword") : t("roles.createModal.showPassword")
+                    }
+                    aria-pressed={showInitialPassword}
+                    onClick={() => setShowInitialPassword((prev) => !prev)}
+                    className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded p-1 text-muted-foreground hover:text-foreground"
+                  >
+                    {showInitialPassword ? (
+                      <svg viewBox="0 0 24 24" className="size-4" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                        <path d="M17.94 17.94A10.94 10.94 0 0 1 12 20c-7 0-11-8-11-8a21.77 21.77 0 0 1 5.06-5.94" />
+                        <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a21.8 21.8 0 0 1-2.16 3.19" />
+                        <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24" />
+                        <path d="M1 1l22 22" />
+                      </svg>
+                    ) : (
+                      <svg viewBox="0 0 24 24" className="size-4" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                        <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8S1 12 1 12Z" />
+                        <circle cx="12" cy="12" r="3" />
+                      </svg>
+                    )}
+                  </button>
+                </div>
               </div>
             ) : (
               <p className="rounded-md border border-border bg-[#fbfbf9] px-3 py-2 text-xs text-muted-foreground">

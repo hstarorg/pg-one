@@ -22,11 +22,20 @@ test("create LOGIN and NOLOGIN group roles, manage memberships, apply app_ro gra
   await expect(page).toHaveURL(/\/roles\/\d+$/);
   await expect(page.getByRole("heading", { name: groupName })).toBeVisible();
 
-  // 2. Create a SCRAM-SHA-256 LOGIN role and grant + revoke membership in the NOLOGIN group role
+  // 2. Create a SCRAM-SHA-256 LOGIN role (also verify generate-random auto-reveal + show/hide toggle)
   await page.getByRole("button", { name: "Create role", exact: true }).click();
   await expect(createDialog).toBeVisible();
   await createDialog.getByLabel("Role name").fill(roleName);
-  await createDialog.getByLabel("Initial password").fill(secretPass);
+  const initialPassInput = createDialog.getByLabel("Initial password");
+  await expect(initialPassInput).toHaveAttribute("type", "password");
+  await createDialog.getByRole("button", { name: "Generate & copy random" }).click();
+  await expect(initialPassInput).toHaveAttribute("type", "text");
+  await expect(createDialog.getByRole("button", { name: "Generated & copied!" })).toBeVisible();
+  await createDialog.getByRole("button", { name: "Hide password" }).click();
+  await expect(initialPassInput).toHaveAttribute("type", "password");
+  await createDialog.getByRole("button", { name: "Show password" }).click();
+  await expect(initialPassInput).toHaveAttribute("type", "text");
+  await initialPassInput.fill(secretPass);
   await createDialog.getByRole("button", { name: "Create role", exact: true }).click();
   await expect(createDialog).not.toBeVisible();
   await expect(page).toHaveURL(/\/roles\/\d+$/);

@@ -226,7 +226,7 @@ func TestCatalogDatabasesSchemasRelationsAndPreviewIntegration(t *testing.T) {
 		t.Fatalf("expected huge int64 string '9007199254740999', got %T (%v)", preview.Rows[0]["external_ledger_id"], preview.Rows[0]["external_ledger_id"])
 	}
 
-	// Filter operators: eq, neq, gt, lte, contains, is_null, not_null (preserving typed numeric comparison without ::text cast)
+	// Filter operators: eq, neq, gt, gte, lt, lte, contains, is_null, not_null (preserving typed numeric comparison without ::text cast)
 	for _, opCase := range []struct {
 		col        string
 		op         string
@@ -236,6 +236,8 @@ func TestCatalogDatabasesSchemasRelationsAndPreviewIntegration(t *testing.T) {
 	}{
 		{col: "email", op: "eq", val: "lin.mei@acme.io", wantRows: 1, forbidText: true},
 		{col: "external_ledger_id", op: "gt", val: "100", wantRows: 2, forbidText: true},
+		{col: "external_ledger_id", op: "gte", val: "108", wantRows: 2, forbidText: true},
+		{col: "external_ledger_id", op: "lt", val: "108", wantRows: 1, forbidText: true},
 		{col: "external_ledger_id", op: "lte", val: "108", wantRows: 2, forbidText: true},
 		{col: "external_ledger_id", op: "neq", val: "42", wantRows: 2, forbidText: true},
 		{col: "full_name", op: "contains", val: "lin", wantRows: 1},
@@ -349,6 +351,12 @@ func seedTestDatabaseObjects(t *testing.T, pg pgTestTarget, dbName string) {
 			full_name text NOT NULL,
 			note text,
 			external_ledger_id bigint NOT NULL,
+			is_active boolean NOT NULL DEFAULT true,
+			tier_rank smallint NOT NULL DEFAULT 1,
+			score_f32 real NOT NULL DEFAULT 1.5,
+			score_f64 double precision NOT NULL DEFAULT 'NaN'::double precision,
+			ext_uuid uuid NOT NULL DEFAULT '550e8400-e29b-41d4-a716-446655440000',
+			whole_amount numeric(12,0) NOT NULL DEFAULT 4200,
 			profile jsonb NOT NULL DEFAULT '{}'::jsonb,
 			tags text[] NOT NULL DEFAULT '{}',
 			avatar_digest bytea,
@@ -356,11 +364,11 @@ func seedTestDatabaseObjects(t *testing.T, pg pgTestTarget, dbName string) {
 		);
 		COMMENT ON COLUMN public.customers.email IS 'Primary billing contact email';
 
-		INSERT INTO public.customers (email, full_name, note, external_ledger_id, profile, tags, avatar_digest)
+		INSERT INTO public.customers (email, full_name, note, external_ledger_id, score_f64, profile, tags, avatar_digest)
 		VALUES
-			('lin.mei@acme.io', 'Lin Mei', NULL, 9007199254740999, '{"tier":"enterprise"}'::jsonb, ARRAY['vip','apac'], decode('deadbeef', 'hex')),
-			('alex@beta.dev', 'Alex Rivera', '', 42, '{"tier":"pro"}'::jsonb, ARRAY['self-serve'], NULL),
-			('sara@gamma.io', 'Sara Chen', 'Annual contract', 108, '{"tier":"team"}'::jsonb, ARRAY['annual'], NULL);
+			('lin.mei@acme.io', 'Lin Mei', NULL, 9007199254740999, 'NaN'::float8, '{"tier":"enterprise"}'::jsonb, ARRAY['vip','apac'], decode('00112233445566778899aabbccddeeff00112233', 'hex')),
+			('alex@beta.dev', 'Alex Rivera', '', 42, 'Infinity'::float8, '[1,2,3]'::jsonb, ARRAY['self-serve'], NULL),
+			('sara@gamma.io', 'Sara Chen', 'Annual contract', 108, 99.25, '{"tier":"team"}'::jsonb, ARRAY['annual'], NULL);
 
 		CREATE TABLE "Billing Ops"."Order Items" (
 			order_id bigint NOT NULL,

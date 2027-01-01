@@ -70,3 +70,47 @@ test("register PostgreSQL server via UI, verify connection diagnostics, update s
   await page.getByRole("tab", { name: "Audit events" }).click();
   await expect(page.getByText("server.retired", { exact: true })).toBeVisible();
 });
+
+test("enables dedicated query role in settings, switches SQL session mode, and filters audit events", async ({
+  authedPage: page,
+  workspace,
+}) => {
+  const { pg } = workspace;
+
+  // 1. Server Settings: enable dedicated read-only query role & verify 4-stage probe
+  await page.getByRole("link", { name: "Settings", exact: true }).click();
+  await expect(page).toHaveURL(/\/settings$/);
+
+  await page.getByRole("checkbox", { name: /Use separate read-only query connection role/ }).click();
+  await page.getByRole("textbox", { name: "Query connection role" }).fill(pg.queryUsername);
+  await page.getByLabel("Query connection password", { exact: true }).fill(pg.queryPassword);
+
+  await page.getByRole("button", { name: "Test connection" }).click();
+  await expect(page.getByText("Verified", { exact: true })).toBeVisible();
+  await expect(page.getByText("4. Query role")).toBeVisible();
+
+  await page.getByRole("button", { name: "Save connection settings" }).click();
+  await expect(page.getByText(/Settings verified, saved/)).toBeVisible();
+
+  // 2. Filter Server operation audit events by category and outcome
+  await page.getByRole("combobox", { name: "Filter audit events by category" }).click();
+  await page.getByRole("option", { name: "Server" }).click();
+  await page.getByRole("combobox", { name: "Filter audit events by outcome" }).click();
+  await page.getByRole("option", { name: "Succeeded" }).click();
+  await expect(page.getByText("server.settings.updated")).toBeVisible();
+
+  await page.getByRole("combobox", { name: "Filter audit events by outcome" }).click();
+  await page.getByRole("option", { name: "Failed" }).click();
+  await expect(page.getByText("No audited operations matched the selected filters.")).toBeVisible();
+
+  // 3. SQL Workbench: switch Query session mode to dedicated query role and verify executed role
+  await page.getByRole("link", { name: "SQL Workbench", exact: true }).click();
+  await expect(page).toHaveURL(/\/sql$/);
+
+  await page.getByRole("combobox", { name: "Query session mode" }).click();
+  await page.getByRole("option", { name: new RegExp(pg.queryUsername) }).click();
+  await page.getByRole("textbox", { name: "SQL query editor" }).fill("SELECT current_user::text AS active_role;");
+  await page.getByRole("button", { name: "Run read-only query" }).click();
+  await expect(page.getByText(`role: ${pg.queryUsername}`)).toBeVisible();
+  await expect(page.getByRole("cell", { name: pg.queryUsername, exact: true })).toBeVisible();
+});

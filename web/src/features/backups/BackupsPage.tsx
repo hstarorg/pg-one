@@ -1,9 +1,13 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { TFunction } from "i18next";
+import { useTranslation } from "react-i18next";
+import { formatDate, formatDateTime, formatTime } from "@/i18n";
 import { errorMessage } from "@/shared/api/client";
 import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
 import { Checkbox } from "@/shared/ui/checkbox";
+import { copyToClipboard } from "@/shared/ui/clipboard";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@/shared/ui/dialog";
 import { Input } from "@/shared/ui/input";
 import { Label } from "@/shared/ui/label";
@@ -28,17 +32,18 @@ import {
   type IssueAgentTokenResponse,
 } from "./api";
 
-const WEEK_DAY_LABELS = [
-  { day: 0, short: "Sun" },
-  { day: 1, short: "Mon" },
-  { day: 2, short: "Tue" },
-  { day: 3, short: "Wed" },
-  { day: 4, short: "Thu" },
-  { day: 5, short: "Fri" },
-  { day: 6, short: "Sat" },
+const WEEK_DAY_KEYS = [
+  { day: 0, key: "common.weekDays.sun" as const },
+  { day: 1, key: "common.weekDays.mon" as const },
+  { day: 2, key: "common.weekDays.tue" as const },
+  { day: 3, key: "common.weekDays.wed" as const },
+  { day: 4, key: "common.weekDays.thu" as const },
+  { day: 5, key: "common.weekDays.fri" as const },
+  { day: 6, key: "common.weekDays.sat" as const },
 ];
 
 export function BackupsPage({ server }: { server: ManagedServer }) {
+  const { t, i18n } = useTranslation();
   const queryClient = useQueryClient();
   const queryKey = useMemo(() => ["backups", server.id, "overview"] as const, [server.id]);
 
@@ -174,12 +179,9 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
   }
 
   async function copyText(key: string, text: string) {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyToClipboard(text)) {
       setCopiedKey(key);
       setTimeout(() => setCopiedKey((prev) => (prev === key ? "" : prev)), 1800);
-    } catch {
-      // Clipboard API unavailable in non-secure contexts
     }
   }
 
@@ -381,29 +383,32 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
         <div>
           <div className="flex flex-wrap items-center gap-2.5">
             <h1 id="backups-heading" className="text-2xl font-bold tracking-tight">
-              pgBackRest Physical Backups
+              {t("backups.title")}
             </h1>
             {agent?.online ? (
-              <Badge variant="ok">Agent online</Badge>
+              <Badge variant="ok">{t("backups.agentOnline")}</Badge>
             ) : agent?.configured ? (
-              <Badge variant="warn">Agent offline</Badge>
+              <Badge variant="warn">{t("backups.agentOffline")}</Badge>
             ) : (
-              <Badge variant="neutral">Agent not bound</Badge>
+              <Badge variant="neutral">{t("backups.agentNotBound")}</Badge>
             )}
-            {repo?.isCachedView && <Badge variant="neutral">Cached repository view</Badge>}
+            {repo?.isCachedView && <Badge variant="neutral">{t("backups.cachedView")}</Badge>}
           </div>
           <p className="mt-1 text-sm text-muted-foreground">
-            Outbound <span className="font-mono">pg-one agent</span> pull execution on{" "}
-            <span className="font-semibold text-foreground">{server.name}</span> · direct local disk or S3 streaming
+            {t("backups.subtitlePrefix")}
+            <span className="font-mono">pg-one agent</span>
+            {t("backups.subtitleMid")}
+            <span className="font-semibold text-foreground">{server.name}</span>
+            {t("backups.subtitleSuffix")}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <Button type="button" variant="outline" onClick={() => setAgentOpen(true)}>
-            {agent?.configured ? "Agent setup & token" : "Connect backup agent"}
+            {agent?.configured ? t("backups.agentSetupBtn") : t("backups.connectAgentBtn")}
           </Button>
           <Button type="button" variant="outline" onClick={openRepoDialog}>
-            {repo ? "Edit repository" : "Configure repository"}
+            {repo ? t("backups.editRepoBtn") : t("backups.configureRepoBtn")}
           </Button>
           {repo && (
             <Button
@@ -412,7 +417,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
               disabled={repo.status !== "active"}
               onClick={openScheduleDialog}
             >
-              Schedule
+              {t("backups.scheduleBtn")}
             </Button>
           )}
           {repo && (
@@ -422,28 +427,28 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
               disabled={busyAction === "verify" || hasActiveRun}
               onClick={() => void handleVerifyRepo()}
             >
-              {busyAction === "verify" ? "Queueing…" : repo.status === "active" ? "Re-verify" : "Verify & init stanza"}
+              {busyAction === "verify"
+                ? t("backups.queueing")
+                : repo.status === "active"
+                  ? t("backups.reverifyBtn")
+                  : t("backups.verifyInitBtn")}
             </Button>
           )}
           <Button
             type="button"
             variant="outline"
             disabled={!canRunDiff || busyAction === "run-diff"}
-            title={
-              !overview?.hasFullBackup
-                ? "Run at least one Full backup before triggering a Differential backup"
-                : undefined
-            }
+            title={!overview?.hasFullBackup ? t("backups.diffNeedsFullTitle") : undefined}
             onClick={() => void handleTriggerRun("backup", "diff")}
           >
-            {busyAction === "run-diff" ? "Queueing…" : "Run Differential"}
+            {busyAction === "run-diff" ? t("backups.queueing") : t("backups.runDiffBtn")}
           </Button>
           <Button
             type="button"
             disabled={!canRunFull || busyAction === "run-full"}
             onClick={() => void handleTriggerRun("backup", "full")}
           >
-            {busyAction === "run-full" ? "Queueing…" : "Run Full backup"}
+            {busyAction === "run-full" ? t("backups.queueing") : t("backups.runFullBtn")}
           </Button>
         </div>
       </div>
@@ -463,11 +468,8 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
           role="alert"
         >
           <div>
-            <p className="font-semibold">Automatic &amp; new backups paused: previous run outcome awaits reconciliation</p>
-            <p className="mt-0.5">
-              The agent lease expired during an active backup. Once the agent is online, sync repository info to
-              automatically confirm whether a backup set was written, or reconcile the run manually below.
-            </p>
+            <p className="font-semibold">{t("backups.reconcileAlertTitle")}</p>
+            <p className="mt-0.5">{t("backups.reconcileAlertDesc")}</p>
           </div>
           {repo && (
             <Button
@@ -475,10 +477,10 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
               size="sm"
               variant="outline"
               disabled={busyAction === "sync" || !agent?.online || hasActiveRun}
-              title={!agent?.online ? "Bring pg-one agent online before syncing repository info" : undefined}
+              title={!agent?.online ? t("backups.bringAgentOnlineTitle") : undefined}
               onClick={() => void handleTriggerRun("sync_info")}
             >
-              {busyAction === "sync" ? "Syncing…" : "Sync repository info"}
+              {busyAction === "sync" ? t("backups.syncing") : t("backups.syncRepoInfo")}
             </Button>
           )}
         </div>
@@ -486,10 +488,12 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
 
       {repo && repo.status === "active" && !overview?.hasFullBackup && (
         <div className="mb-5 rounded-md border border-border bg-[#fbfbf9] px-4 py-3 text-xs text-muted-foreground">
-          <span className="font-semibold text-foreground">First backup guidance:</span> Stanza{" "}
-          <span className="font-mono">{repo.stanza}</span> is verified and ready. Run an initial{" "}
-          <span className="font-semibold text-foreground">Full backup</span> to establish the base chain before running
-          Differential backups.
+          <span className="font-semibold text-foreground">{t("backups.firstBackupTitle")}</span>
+          {t("backups.firstBackup1")}
+          <span className="font-mono">{repo.stanza}</span>
+          {t("backups.firstBackup2")}
+          <span className="font-semibold text-foreground">{t("backups.firstBackupStrong")}</span>
+          {t("backups.firstBackup3")}
         </div>
       )}
 
@@ -497,52 +501,54 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
       <div className="mb-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <div className="rounded-lg border border-border bg-card p-4">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-muted-foreground">Database host agent</span>
+            <span className="text-xs font-semibold text-muted-foreground">{t("backups.cards.agentTitle")}</span>
             {agent?.online ? (
-              <Badge variant="ok">Online</Badge>
+              <Badge variant="ok">{t("backups.cards.online")}</Badge>
             ) : agent?.configured ? (
-              <Badge variant="warn">Offline</Badge>
+              <Badge variant="warn">{t("backups.cards.offline")}</Badge>
             ) : (
-              <Badge variant="neutral">Unbound</Badge>
+              <Badge variant="neutral">{t("backups.cards.unbound")}</Badge>
             )}
           </div>
           {agent?.configured ? (
             <>
               <p className="mt-2 font-mono text-xs font-semibold wrap-anywhere">
-                {agent.hostname || `Token ${agent.tokenPrefix}`}
+                {agent.hostname || t("backups.cards.tokenPrefix", { prefix: agent.tokenPrefix ?? "" })}
               </p>
               <p className="mt-1 text-xs text-muted-foreground">
                 {agent.pgbackrestVersion ? `pgBackRest ${agent.pgbackrestVersion} · ` : ""}
                 {agent.lastSeenAt
-                  ? `Seen ${new Date(agent.lastSeenAt).toLocaleTimeString()}`
-                  : "Waiting for first outbound claim"}
+                  ? t("backups.cards.seenAt", { time: formatTime(agent.lastSeenAt, i18n.language) })
+                  : t("backups.cards.waitingClaim")}
               </p>
               {agent.identityMatch === false && (
                 <p className="mt-1 text-[11px] font-semibold text-destructive">
-                  Warning: PG system_identifier mismatch!
+                  {t("backups.cards.idMismatch")}
                 </p>
               )}
             </>
           ) : (
             <p className="mt-2 text-xs text-muted-foreground">
-              Issue a pull token and run <span className="font-mono">./pg-one agent</span> on the PostgreSQL host.
+              {t("backups.cards.unboundDesc1")}
+              <span className="font-mono">./pg-one agent</span>
+              {t("backups.cards.unboundDesc2")}
             </p>
           )}
         </div>
 
         <div className="rounded-lg border border-border bg-card p-4">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-muted-foreground">Repository &amp; WAL archive</span>
+            <span className="text-xs font-semibold text-muted-foreground">{t("backups.cards.repoTitle")}</span>
             {!repo ? (
-              <Badge variant="neutral">Not configured</Badge>
+              <Badge variant="neutral">{t("backups.cards.notConfigured")}</Badge>
             ) : repo.status === "active" && repo.walArchiveOk ? (
-              <Badge variant="ok">Repository readable</Badge>
+              <Badge variant="ok">{t("backups.cards.repoReadable")}</Badge>
             ) : repo.status === "verifying" ? (
-              <Badge variant="default">Verifying</Badge>
+              <Badge variant="default">{t("backups.cards.verifying")}</Badge>
             ) : repo.status === "check_failed" ? (
-              <Badge variant="error">Check failed</Badge>
+              <Badge variant="error">{t("backups.cards.checkFailed")}</Badge>
             ) : (
-              <Badge variant="warn">Pending verify</Badge>
+              <Badge variant="warn">{t("backups.cards.pendingVerify")}</Badge>
             )}
           </div>
           {repo ? (
@@ -551,8 +557,9 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                 {repo.kind.toUpperCase()} · {formatRepositoryLocation(repo)}
               </p>
               <p className="mt-1 text-xs text-muted-foreground">
-                stanza=<span className="font-mono">{repo.stanza}</span> · retention {repo.retentionFull} full
-                {repo.lastInfoAt ? ` · info ${new Date(repo.lastInfoAt).toLocaleTimeString()}` : ""}
+                stanza=<span className="font-mono">{repo.stanza}</span> ·{" "}
+                {t("backups.cards.retentionFull", { count: repo.retentionFull })}
+                {repo.lastInfoAt ? t("backups.cards.infoAt", { time: formatTime(repo.lastInfoAt, i18n.language) }) : ""}
               </p>
               {repo.lastError && (
                 <p className="mt-1 font-mono text-[11px] text-destructive wrap-anywhere">{repo.lastError}</p>
@@ -560,47 +567,53 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
             </>
           ) : (
             <p className="mt-2 text-xs text-muted-foreground">
-              Configure a local mounted Disk directory or S3 bucket for physical backups.
+              {t("backups.cards.repoUnconfiguredDesc")}
             </p>
           )}
         </div>
 
         <div className="rounded-lg border border-border bg-card p-4">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-muted-foreground">Automatic schedule</span>
+            <span className="text-xs font-semibold text-muted-foreground">{t("backups.cards.scheduleTitle")}</span>
             <Badge variant={activeSchedules.length > 0 ? "ok" : "neutral"}>
-              {activeSchedules.length > 0 ? "Active" : "Paused"}
+              {activeSchedules.length > 0 ? t("backups.cards.active") : t("backups.cards.paused")}
             </Badge>
           </div>
           {nextScheduledRun ? (
             <>
               <p className="mt-2 font-mono text-xs font-semibold">
-                Next {nextScheduledRun.type.toUpperCase()}: {nextScheduledRun.at.toLocaleString()}
+                {t("backups.cards.nextRun", {
+                  type: nextScheduledRun.type.toUpperCase(),
+                  time: formatDateTime(nextScheduledRun.at, i18n.language),
+                })}
               </p>
               <p className="mt-1 text-xs text-muted-foreground">
-                Timezone {activeSchedules[0]?.timezone} · serial per server
+                {t("backups.cards.timezoneDetail", { tz: activeSchedules[0]?.timezone ?? "" })}
               </p>
             </>
           ) : (
             <p className="mt-2 text-xs text-muted-foreground">
               {repo?.status === "active"
-                ? "Configure weekly Full and daily Differential schedules with IANA timezone."
-                : "Verify the repository first to enable automatic scheduling."}
+                ? t("backups.cards.scheduleActiveRepoDesc")
+                : t("backups.cards.scheduleInactiveRepoDesc")}
             </p>
           )}
         </div>
 
         <div className="rounded-lg border border-border bg-card p-4">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-muted-foreground">Isolated restore drill</span>
+            <span className="text-xs font-semibold text-muted-foreground">{t("backups.cards.drillTitle")}</span>
             <Badge variant={verifiedSet ? "ok" : "warn"}>
-              {verifiedSet ? "Restore verified" : "Unverified"}
+              {verifiedSet ? t("backups.cards.restoreVerified") : t("backups.cards.unverified")}
             </Badge>
           </div>
           <p className="mt-2 text-xs text-foreground">
             {verifiedSet && verifiedSet.latestDrill
-              ? `Set ${verifiedSet.label} verified on ${new Date(verifiedSet.latestDrill.verifiedAt).toLocaleDateString()}`
-              : "Backup generated ≠ recovery proven. Record an isolated restore drill."}
+              ? t("backups.cards.setVerifiedOn", {
+                  label: verifiedSet.label,
+                  date: formatDate(verifiedSet.latestDrill.verifiedAt, i18n.language),
+                })
+              : t("backups.cards.drillUnverifiedDesc")}
           </p>
           {verifiedSet?.latestDrill && (
             <p className="mt-1 truncate text-xs text-muted-foreground">{verifiedSet.latestDrill.notes}</p>
@@ -615,10 +628,11 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-5 py-3.5">
             <div>
               <h2 id="sets-heading" className="font-semibold">
-                Repository backup sets ({availableSets.length} available)
+                {t("backups.sets.title", { count: availableSets.length })}
               </h2>
               <p className="text-xs text-muted-foreground">
-                Synchronized from <span className="font-mono">pgbackrest info --output=json</span>
+                {t("backups.sets.subtitlePrefix")}
+                <span className="font-mono">pgbackrest info --output=json</span>
               </p>
             </div>
             {repo && (
@@ -629,17 +643,16 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                 disabled={busyAction === "sync" || hasActiveRun}
                 onClick={() => void handleTriggerRun("sync_info")}
               >
-                {busyAction === "sync" ? "Syncing…" : "Refresh info"}
+                {busyAction === "sync" ? t("backups.syncing") : t("backups.sets.refreshInfo")}
               </Button>
             )}
           </div>
 
           {overviewQuery.isLoading ? (
-            <p className="px-5 py-6 text-xs text-muted-foreground">Loading backup sets…</p>
+            <p className="px-5 py-6 text-xs text-muted-foreground">{t("backups.sets.loading")}</p>
           ) : sets.length === 0 ? (
             <div className="px-5 py-8 text-center text-xs text-muted-foreground">
-              No backup sets observed in the repository yet. Connect the agent, verify the stanza, and run a Full
-              backup.
+              {t("backups.sets.empty")}
             </div>
           ) : (
             <ul className="divide-y divide-border">
@@ -665,18 +678,18 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                           {set.availability !== "available" && (
                             <Badge variant="neutral">{set.availability}</Badge>
                           )}
-                          {isRetiredRepo && <Badge variant="neutral">Previous repo</Badge>}
+                          {isRetiredRepo && <Badge variant="neutral">{t("backups.sets.previousRepo")}</Badge>}
                           {set.latestDrill?.outcome === "succeeded" && (
-                            <Badge variant="ok">Drill verified</Badge>
+                            <Badge variant="ok">{t("backups.sets.drillVerified")}</Badge>
                           )}
                           {set.latestDrill?.outcome === "failed" && (
-                            <Badge variant="error">Drill failed</Badge>
+                            <Badge variant="error">{t("backups.sets.drillFailed")}</Badge>
                           )}
                         </div>
                         <p className="mt-1.5 text-xs text-muted-foreground">
-                          Repo delta <span className="font-mono">{formatBytes(set.repoSizeBytes)}</span> (DB{" "}
-                          <span className="font-mono">{formatBytes(set.sizeBytes)}</span>) ·{" "}
-                          {new Date(set.stoppedAt ?? set.startedAt).toLocaleString()}
+                          {t("backups.sets.repoDelta")} <span className="font-mono">{formatBytes(set.repoSizeBytes)}</span> (
+                          {t("backups.sets.dbSize")} <span className="font-mono">{formatBytes(set.sizeBytes)}</span>) ·{" "}
+                          {formatDateTime(set.stoppedAt ?? set.startedAt, i18n.language)}
                         </p>
                         {(set.archiveStart || set.archiveStop) && (
                           <p className="mt-0.5 font-mono text-[11px] text-muted-foreground">
@@ -685,13 +698,16 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                         )}
                         {set.parentLabel && (
                           <p className="mt-0.5 text-[11px] text-muted-foreground">
-                            Depends on base: <span className="font-mono">{set.parentLabel}</span>
+                            {t("backups.sets.dependsOnBase")} <span className="font-mono">{set.parentLabel}</span>
                           </p>
                         )}
                         {set.latestDrill && (
                           <p className="mt-1 text-[11px] text-muted-foreground">
-                            Last drill ({set.latestDrill.outcome} by {set.latestDrill.verifiedBy}):{" "}
-                            {set.latestDrill.notes}
+                            {t("backups.sets.lastDrill", {
+                              outcome: set.latestDrill.outcome,
+                              actor: set.latestDrill.verifiedBy,
+                              notes: set.latestDrill.notes,
+                            })}
                           </p>
                         )}
                       </div>
@@ -707,7 +723,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                           setDrillError("");
                         }}
                       >
-                        Restore guide &amp; drill
+                        {t("backups.sets.restoreGuideBtn")}
                       </Button>
                     </div>
                   </li>
@@ -718,7 +734,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
 
           {(overview?.retiredRepositories.length ?? 0) > 0 && (
             <div className="border-t border-border bg-[#fbfbf9] px-5 py-3 text-xs text-muted-foreground">
-              <span className="font-semibold text-foreground">Historical repositories preserved:</span>{" "}
+              <span className="font-semibold text-foreground">{t("backups.sets.historicalRepos")}</span>{" "}
               {overview?.retiredRepositories
                 .map((r) => `${r.kind.toUpperCase()} (${formatRepositoryLocation(r)})`)
                 .join(", ")}
@@ -730,38 +746,39 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
         <section className="rounded-lg border border-border bg-card" aria-labelledby="runs-heading">
           <div className="border-b border-border px-5 py-3.5">
             <h2 id="runs-heading" className="font-semibold">
-              Execution history ({runs.length}
-              {runsHasMore ? "+" : ""})
+              {t("backups.runs.title", { count: runs.length, plus: runsHasMore ? "+" : "" })}
             </h2>
             <p className="text-xs text-muted-foreground">
-              Verification, manual backups, scheduled runs, and reconciliation state
+              {t("backups.runs.subtitle")}
             </p>
           </div>
 
           {runs.length === 0 ? (
-            <p className="px-5 py-8 text-center text-xs text-muted-foreground">No backup tasks executed yet.</p>
+            <p className="px-5 py-8 text-center text-xs text-muted-foreground">{t("backups.runs.empty")}</p>
           ) : (
             <ul className="divide-y divide-border text-xs">
               {runs.map((run) => (
                 <li key={run.id} className="px-5 py-3.5">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <Badge variant="mono">{formatRunTitle(run)}</Badge>
-                      <span className="text-muted-foreground">via {run.source}</span>
+                      <Badge variant="mono">{formatRunTitle(run, t)}</Badge>
+                      <span className="text-muted-foreground">{t("backups.runs.viaSource", { source: run.source })}</span>
                     </div>
                     <TicketStatusBadge status={run.status} />
                   </div>
 
                   <p className="mt-1 font-mono text-[11px] text-muted-foreground">
-                    {new Date(run.createdAt).toLocaleString()}
+                    {formatDateTime(run.createdAt, i18n.language)}
                     {run.durationMs !== undefined ? ` · ${(run.durationMs / 1000).toFixed(1)}s` : ""}
-                    {run.backupSetLabel ? ` · set ${run.backupSetLabel}` : ""}
+                    {run.backupSetLabel ? t("backups.runs.setLabel", { label: run.backupSetLabel }) : ""}
                   </p>
 
                   {run.requestedType && run.actualType && run.requestedType !== run.actualType && (
                     <p className="mt-1 text-[11px] text-muted-foreground">
-                      Requested {run.requestedType.toUpperCase()} → promoted to {run.actualType.toUpperCase()} by
-                      pgBackRest
+                      {t("backups.runs.promoted", {
+                        requested: run.requestedType.toUpperCase(),
+                        actual: run.actualType.toUpperCase(),
+                      })}
                     </p>
                   )}
 
@@ -773,7 +790,8 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
 
                   {run.reconciliationNote && (
                     <p className="mt-1 text-[11px] text-muted-foreground">
-                      Reconciled by <span className="font-mono">{run.reconciledBy}</span>: {run.reconciliationNote}
+                      {t("backups.runs.reconciledBy")}
+                      <span className="font-mono">{run.reconciledBy}</span>: {run.reconciliationNote}
                     </p>
                   )}
 
@@ -786,7 +804,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                         disabled={busyAction === `cancel-${run.id}`}
                         onClick={() => void handleCancelRun(run)}
                       >
-                        {busyAction === `cancel-${run.id}` ? "Cancelling…" : "Cancel"}
+                        {busyAction === `cancel-${run.id}` ? t("common.cancelling") : t("common.cancel")}
                       </Button>
                     </div>
                   )}
@@ -804,7 +822,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                           setReconcileError("");
                         }}
                       >
-                        Reconcile manually
+                        {t("backups.runs.reconcileManually")}
                       </Button>
                     </div>
                   )}
@@ -822,7 +840,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                 disabled={olderRunsQuery.isFetching}
                 onClick={() => void olderRunsQuery.fetchNextPage()}
               >
-                {olderRunsQuery.isFetching ? "Loading…" : "Load older runs"}
+                {olderRunsQuery.isFetching ? t("common.loading") : t("backups.runs.loadOlderRuns")}
               </Button>
             </div>
           )}
@@ -833,11 +851,13 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
       <Dialog open={agentOpen} onOpenChange={setAgentOpen}>
         <DialogContent size="lg">
           <div>
-            <DialogTitle>Database host backup agent (Outbound Pull)</DialogTitle>
+            <DialogTitle>{t("backups.agentModal.title")}</DialogTitle>
             <DialogDescription className="mt-1">
-              Run the same <span className="font-mono">pg-one</span> binary with the <span className="font-mono">agent</span>{" "}
-              subcommand on your PostgreSQL host. The agent initiates outbound HTTPS long-polling—no inbound firewall
-              ports or mTLS certificates required on the database host.
+              {t("backups.agentModal.desc1")}
+              <span className="font-mono">pg-one</span>
+              {t("backups.agentModal.desc2")}
+              <span className="font-mono">agent</span>
+              {t("backups.agentModal.desc3")}
             </DialogDescription>
           </div>
 
@@ -847,13 +867,17 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                 <div>
                   <p className="font-semibold text-foreground">
                     {agent?.configured
-                      ? `Bound token prefix: ${agent.tokenPrefix}`
-                      : "No agent token issued for this server yet"}
+                      ? t("backups.agentModal.boundToken", { prefix: agent.tokenPrefix ?? "" })
+                      : t("backups.agentModal.noTokenYet")}
                   </p>
                   <p className="mt-0.5 text-muted-foreground">
                     {agent?.online
-                      ? `Connected from ${agent.hostname || "host"} · pgBackRest ${agent.pgbackrestVersion || "detected"} · PGDATA ${agent.pgDataPath || "—"}`
-                      : "Plaintext tokens are shown only once on generation. Rotating immediately revokes the previous token."}
+                      ? t("backups.agentModal.connectedFrom", {
+                          host: agent.hostname || t("backups.agentModal.hostFallback"),
+                          version: agent.pgbackrestVersion || t("backups.agentModal.detectedFallback"),
+                          pgdata: agent.pgDataPath || "—",
+                        })
+                      : t("backups.agentModal.tokenHint")}
                   </p>
                 </div>
                 <Button
@@ -863,10 +887,10 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                   onClick={() => void handleIssueAgentToken()}
                 >
                   {busyAction === "token"
-                    ? "Generating…"
+                    ? t("backups.agentModal.generating")
                     : agent?.configured
-                      ? "Rotate agent token"
-                      : "Generate agent token"}
+                      ? t("backups.agentModal.rotateToken")
+                      : t("backups.agentModal.generateToken")}
                 </Button>
               </div>
             </div>
@@ -875,7 +899,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
               <div className="grid gap-2 rounded-md border border-[#15803d]/40 bg-[#f0fdf4] p-3.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold text-[#166534]">
-                    One-time agent token (copy now — stored as SHA-256 hash only)
+                    {t("backups.agentModal.oneTimeToken")}
                   </span>
                   <Button
                     type="button"
@@ -883,7 +907,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                     variant="outline"
                     onClick={() => void copyText("cmd", issuedToken.startupCommand)}
                   >
-                    {copiedKey === "cmd" ? "Copied!" : "Copy startup command"}
+                    {copiedKey === "cmd" ? t("common.copied") : t("backups.agentModal.copyStartupCmd")}
                   </Button>
                 </div>
                 <pre className="overflow-x-auto rounded border border-border bg-white p-2.5 font-mono text-[11px] leading-relaxed">
@@ -895,7 +919,9 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
             <div className="grid gap-1.5">
               <div className="flex items-center justify-between">
                 <span className="font-semibold text-foreground">
-                  PostgreSQL <span className="font-mono">postgresql.conf</span> WAL archive prerequisite
+                  {t("backups.agentModal.walPrereqPrefix")}
+                  <span className="font-mono">postgresql.conf</span>
+                  {t("backups.agentModal.walPrereqSuffix")}
                 </span>
                 <Button
                   type="button"
@@ -905,7 +931,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                     void copyText("wal", issuedToken?.archiveSnippet || overview?.archiveConfigSnippet || "")
                   }
                 >
-                  {copiedKey === "wal" ? "Copied!" : "Copy snippet"}
+                  {copiedKey === "wal" ? t("common.copied") : t("backups.agentModal.copySnippet")}
                 </Button>
               </div>
               <pre className="overflow-x-auto rounded-md border border-border bg-[#fbfbf9] p-3 font-mono text-[11px] leading-relaxed">
@@ -914,7 +940,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
             </div>
 
             <div className="flex justify-end">
-              <DialogClose render={<Button type="button" variant="outline" />}>Done</DialogClose>
+              <DialogClose render={<Button type="button" variant="outline" />}>{t("common.done")}</DialogClose>
             </div>
           </div>
         </DialogContent>
@@ -924,10 +950,9 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
       <Dialog open={repoOpen} onOpenChange={setRepoOpen}>
         <DialogContent size="lg">
           <div>
-            <DialogTitle>pgBackRest repository configuration</DialogTitle>
+            <DialogTitle>{t("backups.repoModal.title")}</DialogTitle>
             <DialogDescription className="mt-1">
-              Backup streams write directly from the PostgreSQL host to mounted disk or S3. Changing the physical
-              repository target preserves historical backup metadata and requires stanza verification before scheduling.
+              {t("backups.repoModal.description")}
             </DialogDescription>
           </div>
 
@@ -940,7 +965,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
 
             <div className="grid gap-3 sm:grid-cols-3">
               <div className="field">
-                <Label htmlFor="repo-stanza">Stanza name</Label>
+                <Label htmlFor="repo-stanza">{t("backups.repoModal.stanzaName")}</Label>
                 <Input
                   id="repo-stanza"
                   value={stanza}
@@ -951,20 +976,24 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
               </div>
 
               <div className="field">
-                <Label htmlFor="repo-kind">Storage backend</Label>
+                <Label htmlFor="repo-kind">{t("backups.repoModal.storageBackend")}</Label>
                 <Select value={repoKind} onValueChange={(v) => v && setRepoKind(v as "disk" | "s3")}>
                   <SelectTrigger id="repo-kind" className="w-full">
-                    <SelectValue />
+                    <SelectValue>
+                      {(v: string | null) =>
+                        v === "s3" ? t("backups.repoModal.s3Option") : t("backups.repoModal.diskOption")
+                      }
+                    </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="disk">Mounted Disk (POSIX)</SelectItem>
-                    <SelectItem value="s3">S3 Object Storage</SelectItem>
+                    <SelectItem value="disk">{t("backups.repoModal.diskOption")}</SelectItem>
+                    <SelectItem value="s3">{t("backups.repoModal.s3Option")}</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
 
               <div className="field">
-                <Label htmlFor="repo-ret">Retain full backups</Label>
+                <Label htmlFor="repo-ret">{t("backups.repoModal.retainFull")}</Label>
                 <Input
                   id="repo-ret"
                   type="number"
@@ -980,7 +1009,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
 
             {repoKind === "disk" ? (
               <div className="field">
-                <Label htmlFor="repo-disk-path">Persistent directory path (on the database host)</Label>
+                <Label htmlFor="repo-disk-path">{t("backups.repoModal.diskPathLabel")}</Label>
                 <Input
                   id="repo-disk-path"
                   value={repoPath}
@@ -994,7 +1023,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
               <div className="grid gap-3">
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div className="field">
-                    <Label htmlFor="repo-s3-bucket">S3 bucket</Label>
+                    <Label htmlFor="repo-s3-bucket">{t("backups.repoModal.s3Bucket")}</Label>
                     <Input
                       id="repo-s3-bucket"
                       value={s3Bucket}
@@ -1005,7 +1034,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                     />
                   </div>
                   <div className="field">
-                    <Label htmlFor="repo-s3-region">Region</Label>
+                    <Label htmlFor="repo-s3-region">{t("backups.repoModal.s3Region")}</Label>
                     <Input
                       id="repo-s3-region"
                       value={s3Region}
@@ -1019,7 +1048,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
 
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div className="field">
-                    <Label htmlFor="repo-s3-prefix">Repository path prefix</Label>
+                    <Label htmlFor="repo-s3-prefix">{t("backups.repoModal.s3Prefix")}</Label>
                     <Input
                       id="repo-s3-prefix"
                       value={s3PathPrefix}
@@ -1030,7 +1059,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                     />
                   </div>
                   <div className="field">
-                    <Label htmlFor="repo-s3-endpoint">Custom S3 endpoint (optional)</Label>
+                    <Label htmlFor="repo-s3-endpoint">{t("backups.repoModal.s3Endpoint")}</Label>
                     <Input
                       id="repo-s3-endpoint"
                       value={s3Endpoint}
@@ -1043,21 +1072,25 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
 
                 <div className="grid gap-3 sm:grid-cols-3">
                   <div className="field">
-                    <Label htmlFor="repo-s3-auth">Agent credential source</Label>
+                    <Label htmlFor="repo-s3-auth">{t("backups.repoModal.s3AuthSource")}</Label>
                     <Select value={s3AuthMode} onValueChange={(v) => v && setS3AuthMode(v as "env" | "role")}>
                       <SelectTrigger id="repo-s3-auth" className="w-full">
-                        <SelectValue />
+                        <SelectValue>
+                          {(v: string | null) =>
+                            v === "role" ? t("backups.repoModal.s3AuthRole") : t("backups.repoModal.s3AuthEnv")
+                          }
+                        </SelectValue>
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="env">Agent host env vars</SelectItem>
-                        <SelectItem value="role">IAM instance / pod role</SelectItem>
+                        <SelectItem value="env">{t("backups.repoModal.s3AuthEnv")}</SelectItem>
+                        <SelectItem value="role">{t("backups.repoModal.s3AuthRole")}</SelectItem>
                       </SelectContent>
                     </Select>
                   </div>
                   {s3AuthMode === "env" && (
                     <>
                       <div className="field">
-                        <Label htmlFor="repo-s3-key-env">Access key env var</Label>
+                        <Label htmlFor="repo-s3-key-env">{t("backups.repoModal.s3KeyEnv")}</Label>
                         <Input
                           id="repo-s3-key-env"
                           value={s3KeyEnv}
@@ -1067,7 +1100,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                         />
                       </div>
                       <div className="field">
-                        <Label htmlFor="repo-s3-sec-env">Secret key env var</Label>
+                        <Label htmlFor="repo-s3-sec-env">{t("backups.repoModal.s3SecretEnv")}</Label>
                         <Input
                           id="repo-s3-sec-env"
                           value={s3SecretEnv}
@@ -1088,13 +1121,13 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                 checked={autoVerifyAfterSave}
                 onCheckedChange={(c) => setAutoVerifyAfterSave(Boolean(c))}
               />
-              Immediately queue stanza initialization &amp; WAL archive verification on the agent
+              {t("backups.repoModal.autoVerifyLabel")}
             </Label>
 
             <div className="flex justify-end gap-2 pt-2">
-              <DialogClose render={<Button type="button" variant="ghost" />}>Cancel</DialogClose>
+              <DialogClose render={<Button type="button" variant="ghost" />}>{t("common.cancel")}</DialogClose>
               <Button type="submit" disabled={busyAction === "save-repo"}>
-                {busyAction === "save-repo" ? "Saving…" : "Save repository"}
+                {busyAction === "save-repo" ? t("common.saving") : t("backups.repoModal.saveRepo")}
               </Button>
             </div>
           </form>
@@ -1105,10 +1138,9 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
       <Dialog open={scheduleOpen} onOpenChange={setScheduleOpen}>
         <DialogContent size="lg">
           <div>
-            <DialogTitle>Automatic backup schedules</DialogTitle>
+            <DialogTitle>{t("backups.scheduleModal.title")}</DialogTitle>
             <DialogDescription className="mt-1">
-              Default template runs a weekly Full backup on Sunday and Differential backups Monday–Saturday. Same-slot
-              conflicts give Full priority; active overlaps record as skipped without piling up.
+              {t("backups.scheduleModal.description")}
             </DialogDescription>
           </div>
 
@@ -1121,12 +1153,12 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
 
             <div className="flex flex-wrap items-end justify-between gap-3">
               <div className="field flex-1">
-                <Label htmlFor="sched-tz">IANA timezone</Label>
+                <Label htmlFor="sched-tz">{t("backups.scheduleModal.ianaTimezone")}</Label>
                 <Input
                   id="sched-tz"
                   value={timezone}
                   onChange={(e) => setTimezone(e.target.value)}
-                  placeholder="UTC or Asia/Shanghai"
+                  placeholder={t("backups.scheduleModal.tzPlaceholder")}
                   className="font-mono"
                   required
                 />
@@ -1144,7 +1176,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                   setDiffTime("02:00");
                 }}
               >
-                Apply weekly Full + daily Diff template
+                {t("backups.scheduleModal.applyTemplate")}
               </Button>
             </div>
 
@@ -1152,8 +1184,8 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
               {
                 key: "full",
                 checkboxId: "sched-full-on",
-                title: "Full backup schedule",
-                timeLabel: "Full backup local time",
+                title: t("backups.scheduleModal.fullTitle"),
+                timeLabel: t("backups.scheduleModal.fullTimeAria"),
                 enabled: fullEnabled,
                 setEnabled: setFullEnabled,
                 time: fullTime,
@@ -1164,8 +1196,8 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
               {
                 key: "diff",
                 checkboxId: "sched-diff-on",
-                title: "Differential backup schedule",
-                timeLabel: "Differential backup local time",
+                title: t("backups.scheduleModal.diffTitle"),
+                timeLabel: t("backups.scheduleModal.diffTimeAria"),
                 enabled: diffEnabled,
                 setEnabled: setDiffEnabled,
                 time: diffTime,
@@ -1193,7 +1225,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                   />
                 </div>
                 <div className="flex flex-wrap gap-1.5">
-                  {WEEK_DAY_LABELS.map((w) => (
+                  {WEEK_DAY_KEYS.map((w) => (
                     <Button
                       key={`${row.key}-${w.day}`}
                       type="button"
@@ -1201,7 +1233,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                       variant={row.days.includes(w.day) ? "default" : "outline"}
                       onClick={() => toggleWeekDay(row.days, w.day, row.setDays)}
                     >
-                      {w.short}
+                      {t(w.key)}
                     </Button>
                   ))}
                 </div>
@@ -1209,9 +1241,9 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
             ))}
 
             <div className="flex justify-end gap-2 pt-1">
-              <DialogClose render={<Button type="button" variant="ghost" />}>Cancel</DialogClose>
+              <DialogClose render={<Button type="button" variant="ghost" />}>{t("common.cancel")}</DialogClose>
               <Button type="submit" disabled={busyAction === "save-schedules"}>
-                {busyAction === "save-schedules" ? "Saving…" : "Save schedules"}
+                {busyAction === "save-schedules" ? t("common.saving") : t("backups.scheduleModal.saveSchedules")}
               </Button>
             </div>
           </form>
@@ -1222,10 +1254,10 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
       <Dialog open={guideSet !== null} onOpenChange={(open) => !open && setGuideSet(null)}>
         <DialogContent size="lg">
           <div>
-            <DialogTitle>Isolated restore guide · {guideSet?.label}</DialogTitle>
+            <DialogTitle>{t("backups.guideModal.title", { label: guideSet?.label ?? "" })}</DialogTitle>
             <DialogDescription className="mt-1">
-              Restore onto an isolated host matching the source PostgreSQL major version and record the result, or run
-              an automated drill on an agent started with <code>--allow-restore-drills</code>.
+              {t("backups.guideModal.descPrefix")}
+              <code>--allow-restore-drills</code>.
             </DialogDescription>
           </div>
 
@@ -1233,7 +1265,8 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
             <div className="grid gap-3.5 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-[#fbfbf9] px-3 py-2">
                 <span>
-                  Stanza <span className="font-mono font-semibold">{guideSet.restoreGuide.stanza}</span> ·{" "}
+                  {t("backups.guideModal.stanzaLabel")}{" "}
+                  <span className="font-mono font-semibold">{guideSet.restoreGuide.stanza}</span> ·{" "}
                   <span className="font-mono">{guideSet.restoreGuide.repositorySummary}</span>
                 </span>
                 <Button
@@ -1242,7 +1275,7 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                   variant="outline"
                   onClick={() => void copyText("restore", guideSet.restoreGuide.commandSnippet)}
                 >
-                  {copiedKey === "restore" ? "Copied!" : "Copy commands"}
+                  {copiedKey === "restore" ? t("common.copied") : t("backups.guideModal.copyCommands")}
                 </Button>
               </div>
 
@@ -1253,11 +1286,11 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
               {guideSet.availability === "available" && guideSet.repositoryId === repo?.id && (
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="max-w-sm text-muted-foreground">
-                    The agent restores to a temporary directory and verifies recovery over a private socket.
+                    {t("backups.guideModal.autoDrillDesc")}
                   </p>
                   <Button type="button" variant="outline" onClick={() => void handleRunDrill()}
                     disabled={!agent?.online || overview?.awaitingReconcile || Boolean(busyAction)}>
-                    {busyAction === "run-drill" ? "Queuing…" : "Run isolated restore drill"}
+                    {busyAction === "run-drill" ? t("backups.guideModal.queuing") : t("backups.guideModal.runAutoDrill")}
                   </Button>
                 </div>
               )}
@@ -1270,35 +1303,39 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
                 )}
                 <div className="grid gap-3 sm:grid-cols-[160px_1fr]">
                   <div className="field">
-                    <Label htmlFor="drill-outcome">Drill outcome</Label>
+                    <Label htmlFor="drill-outcome">{t("backups.guideModal.drillOutcome")}</Label>
                     <Select
                       value={drillOutcome}
                       onValueChange={(v) => v && setDrillOutcome(v as "succeeded" | "failed")}
                     >
                       <SelectTrigger id="drill-outcome" className="w-full">
-                        <SelectValue />
+                        <SelectValue>
+                          {(v: string | null) =>
+                            v === "failed" ? t("common.status.failed") : t("common.status.succeeded")
+                          }
+                        </SelectValue>
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="succeeded">Succeeded</SelectItem>
-                        <SelectItem value="failed">Failed</SelectItem>
+                        <SelectItem value="succeeded">{t("common.status.succeeded")}</SelectItem>
+                        <SelectItem value="failed">{t("common.status.failed")}</SelectItem>
                       </SelectContent>
                     </Select>
                   </div>
                   <div className="field">
-                    <Label htmlFor="drill-notes">Verification notes</Label>
+                    <Label htmlFor="drill-notes">{t("backups.guideModal.verificationNotes")}</Label>
                     <Input
                       id="drill-notes"
                       value={drillNotes}
                       onChange={(e) => setDrillNotes(e.target.value)}
-                      placeholder="e.g. Restored onto isolated host :55432 and verified orders count"
+                      placeholder={t("backups.guideModal.notesPlaceholder")}
                       required
                     />
                   </div>
                 </div>
                 <div className="flex justify-end gap-2">
-                  <DialogClose render={<Button type="button" variant="ghost" />}>Close</DialogClose>
+                  <DialogClose render={<Button type="button" variant="ghost" />}>{t("common.close")}</DialogClose>
                   <Button type="submit" disabled={busyAction === "save-drill"}>
-                    {busyAction === "save-drill" ? "Recording…" : "Record restore drill"}
+                    {busyAction === "save-drill" ? t("backups.guideModal.recording") : t("backups.guideModal.recordDrill")}
                   </Button>
                 </div>
               </form>
@@ -1311,10 +1348,9 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
       <Dialog open={reconcileRun !== null} onOpenChange={(open) => !open && setReconcileRun(null)}>
         <DialogContent>
           <div>
-            <DialogTitle>Reconcile uncertain backup run</DialogTitle>
+            <DialogTitle>{t("backups.reconcileModal.title")}</DialogTitle>
             <DialogDescription className="mt-1">
-              Confirm whether the interrupted command produced a valid backup on the database host before resuming
-              automated schedules.
+              {t("backups.reconcileModal.description")}
             </DialogDescription>
           </div>
 
@@ -1325,34 +1361,40 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
               </div>
             )}
             <div className="field">
-              <Label htmlFor="recon-outcome">Observed outcome</Label>
+              <Label htmlFor="recon-outcome">{t("backups.reconcileModal.observedOutcome")}</Label>
               <Select
                 value={reconcileOutcome}
                 onValueChange={(v) => v && setReconcileOutcome(v as "succeeded" | "failed")}
               >
                 <SelectTrigger id="recon-outcome" className="w-full">
-                  <SelectValue />
+                  <SelectValue>
+                    {(v: string | null) =>
+                      v === "succeeded"
+                        ? t("backups.reconcileModal.optionSucceeded")
+                        : t("backups.reconcileModal.optionFailed")
+                    }
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="failed">Failed / Interrupted (no usable backup created)</SelectItem>
-                  <SelectItem value="succeeded">Succeeded (confirmed in pgBackRest info)</SelectItem>
+                  <SelectItem value="failed">{t("backups.reconcileModal.optionFailed")}</SelectItem>
+                  <SelectItem value="succeeded">{t("backups.reconcileModal.optionSucceeded")}</SelectItem>
                 </SelectContent>
               </Select>
             </div>
             <div className="field">
-              <Label htmlFor="recon-note">Verification note</Label>
+              <Label htmlFor="recon-note">{t("backups.reconcileModal.verificationNote")}</Label>
               <Textarea
                 id="recon-note"
                 value={reconcileNote}
                 onChange={(e) => setReconcileNote(e.target.value)}
-                placeholder="Describe what you verified via pgbackrest info on the database host…"
+                placeholder={t("backups.reconcileModal.notePlaceholder")}
                 required
               />
             </div>
             <div className="flex justify-end gap-2">
-              <DialogClose render={<Button type="button" variant="ghost" />}>Cancel</DialogClose>
+              <DialogClose render={<Button type="button" variant="ghost" />}>{t("common.cancel")}</DialogClose>
               <Button type="submit" disabled={busyAction === "reconcile"}>
-                {busyAction === "reconcile" ? "Saving…" : "Confirm reconciliation"}
+                {busyAction === "reconcile" ? t("common.saving") : t("backups.reconcileModal.confirmReconciliation")}
               </Button>
             </div>
           </form>
@@ -1362,15 +1404,17 @@ export function BackupsPage({ server }: { server: ManagedServer }) {
   );
 }
 
-function formatRunTitle(run: BackupRunItem): string {
+function formatRunTitle(run: BackupRunItem, t: TFunction): string {
   switch (run.action) {
     case "verify_and_init":
-      return "VERIFY & STANZA INIT";
+      return t("backups.runs.actionVerifyInit");
     case "sync_info":
-      return "SYNC REPO INFO";
+      return t("backups.runs.actionSyncInfo");
     case "restore_drill":
-      return "RESTORE DRILL";
+      return t("backups.runs.actionRestoreDrill");
     case "backup":
-      return `${(run.actualType || run.requestedType || "backup").toUpperCase()} BACKUP`;
+      return t("backups.runs.actionBackup", {
+        type: (run.actualType || run.requestedType || "backup").toUpperCase(),
+      });
   }
 }

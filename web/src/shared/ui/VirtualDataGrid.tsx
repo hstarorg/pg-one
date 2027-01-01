@@ -1,4 +1,5 @@
-import { memo } from "react";
+import { memo, useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { Button } from "./button";
 import { Dialog, DialogClose, DialogContent, DialogTitle } from "./dialog";
 import { useVirtualRows } from "./useVirtualRows";
@@ -13,7 +14,7 @@ function VirtualDataGridInner<T>({
   rows,
   getCellValue,
   isLoading = false,
-  loadingMessage = "Loading rows…",
+  loadingMessage,
   emptyMessage,
   maxHeightPx = 540,
   onCopyCell,
@@ -29,6 +30,8 @@ function VirtualDataGridInner<T>({
   onCopyCell?: (raw: unknown) => void;
   onExpandCell: (title: string, content: string) => void;
 }) {
+  const { t } = useTranslation();
+  const resolvedLoadingMessage = loadingMessage ?? t("common.grid.loadingRows");
   const virtual = useVirtualRows(isLoading ? 0 : rows.length, 36, 16, maxHeightPx);
   const colSpan = Math.max(1, columns.length);
   const visibleRows = virtual.isVirtualized ? rows.slice(virtual.startIndex, virtual.endIndex) : rows;
@@ -61,7 +64,7 @@ function VirtualDataGridInner<T>({
           {isLoading ? (
             <tr>
               <td colSpan={colSpan} className="px-4 py-8 text-center font-sans text-muted-foreground">
-                {loadingMessage}
+                {resolvedLoadingMessage}
               </td>
             </tr>
           ) : rows.length === 0 ? (
@@ -88,7 +91,7 @@ function VirtualDataGridInner<T>({
                           key={`${col.name}-${cIdx}`}
                           className="max-w-[260px] px-3 py-2 align-top"
                           onDoubleClick={onCopyCell ? () => onCopyCell(val) : undefined}
-                          title={onCopyCell ? "Double-click to copy cell value" : undefined}
+                          title={onCopyCell ? t("common.grid.doubleClickToCopy") : undefined}
                         >
                           <DataCellValue column={col.name} value={val} onExpand={onExpandCell} />
                         </td>
@@ -121,6 +124,7 @@ function DataCellValue({
   value: unknown;
   onExpand: (title: string, content: string) => void;
 }) {
+  const { t } = useTranslation();
   if (value === null || value === undefined) {
     return <span className="italic text-muted-foreground">NULL</span>;
   }
@@ -133,9 +137,9 @@ function DataCellValue({
     return (
       <button
         type="button"
-        onClick={() => onExpand(`Column "${column}" (JSON / Array)`, pretty)}
+        onClick={() => onExpand(t("common.grid.columnJsonTitle", { column }), pretty)}
         className="max-w-full truncate rounded bg-accent/60 px-1.5 py-0.5 text-left text-primary hover:bg-accent"
-        title="Click to inspect JSON"
+        title={t("common.grid.clickToInspectJson")}
       >
         {compact}
       </button>
@@ -146,7 +150,7 @@ function DataCellValue({
     return (
       <button
         type="button"
-        onClick={() => onExpand(`Column "${column}"`, text)}
+        onClick={() => onExpand(t("common.grid.columnTitle", { column }), text)}
         className="max-w-full truncate text-left underline decoration-dotted underline-offset-2"
       >
         {text.slice(0, 46)}…
@@ -163,8 +167,24 @@ export function CellInspectorDialog({
 }: {
   cell: { title: string; content: string } | null;
   onClose: () => void;
-  onCopy?: (content: string) => void;
+  onCopy?: (content: string) => boolean | Promise<boolean> | void;
 }) {
+  const { t } = useTranslation();
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    setCopied(false);
+  }, [cell]);
+
+  async function handleCopy() {
+    if (!cell || !onCopy) return;
+    const res = await onCopy(cell.content);
+    if (res !== false) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    }
+  }
+
   return (
     <Dialog open={cell !== null} onOpenChange={(open) => !open && onClose()}>
       <DialogContent size="lg">
@@ -174,11 +194,11 @@ export function CellInspectorDialog({
         </pre>
         <div className="flex justify-end gap-2">
           {onCopy && (
-            <Button type="button" variant="ghost" size="sm" onClick={() => cell && onCopy(cell.content)}>
-              Copy
+            <Button type="button" variant="ghost" size="sm" onClick={() => void handleCopy()}>
+              {copied ? t("common.copied") : t("common.copy")}
             </Button>
           )}
-          <DialogClose render={<Button type="button" variant="outline" size="sm" />}>Close</DialogClose>
+          <DialogClose render={<Button type="button" variant="outline" size="sm" />}>{t("common.close")}</DialogClose>
         </div>
       </DialogContent>
     </Dialog>

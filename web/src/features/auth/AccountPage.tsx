@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
@@ -10,6 +11,7 @@ import { changePassword } from "./api";
 import { useUpdateSession } from "./session";
 
 export function AccountPage({ username }: { username: string }) {
+  const { t } = useTranslation();
   const updateSession = useUpdateSession();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
@@ -22,7 +24,7 @@ export function AccountPage({ username }: { username: string }) {
     const confirmPassword = String(form.get("confirmPassword") ?? "");
 
     if (newPassword !== confirmPassword) {
-      setError("New password confirmation does not match.");
+      setError(t("account.passwordMismatch"));
       return;
     }
 
@@ -43,18 +45,18 @@ export function AccountPage({ username }: { username: string }) {
   }
 
   return (
-    <Panel title="Account settings">
+    <Panel title={t("account.title")}>
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-[#fbfbf9] px-3.5 py-2.5 text-xs">
         <div>
-          <span className="text-muted-foreground">Administrator </span>
+          <span className="text-muted-foreground">{t("account.administratorLabel")} </span>
           <strong className="font-mono text-sm text-foreground">{username}</strong>
         </div>
-        <Badge variant="ok">Active session</Badge>
+        <Badge variant="ok">{t("account.activeSession")}</Badge>
       </div>
 
       <form className="form" onSubmit={(e) => void submitPassword(e)} aria-busy={pending}>
         <div className="field">
-          <Label htmlFor="current-password">Current password</Label>
+          <Label htmlFor="current-password">{t("account.currentPassword")}</Label>
           <Input
             id="current-password"
             autoComplete="current-password"
@@ -65,7 +67,7 @@ export function AccountPage({ username }: { username: string }) {
           />
         </div>
         <div className="field">
-          <Label htmlFor="new-password">New password</Label>
+          <Label htmlFor="new-password">{t("account.newPassword")}</Label>
           <Input
             id="new-password"
             name="newPassword"
@@ -74,12 +76,12 @@ export function AccountPage({ username }: { username: string }) {
             aria-describedby="change-password-hint"
             minLength={8}
             maxLength={1024}
-            placeholder="At least 8 characters"
+            placeholder={t("account.newPasswordPlaceholder")}
             required
           />
         </div>
         <div className="field">
-          <Label htmlFor="confirm-password">Confirm new password</Label>
+          <Label htmlFor="confirm-password">{t("account.confirmNewPassword")}</Label>
           <Input
             id="confirm-password"
             name="confirmPassword"
@@ -90,7 +92,7 @@ export function AccountPage({ username }: { username: string }) {
             required
           />
           <small id="change-password-hint">
-            Changing your password signs you out of all active sessions.
+            {t("account.passwordChangeHint")}
           </small>
         </div>
 
@@ -102,10 +104,10 @@ export function AccountPage({ username }: { username: string }) {
 
         <div className="actions">
           <Button className="min-h-11" disabled={pending} type="submit">
-            {pending ? "Updating password…" : "Update password"}
+            {pending ? t("account.updatingPassword") : t("account.updatePassword")}
           </Button>
           <Button render={<Link to="/" />} variant="outline" className="min-h-11">
-            Cancel
+            {t("common.cancel")}
           </Button>
         </div>
       </form>

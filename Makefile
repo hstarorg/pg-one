@@ -1,4 +1,4 @@
-.PHONY: build test test-all test-integration test-e2e coverage
+.PHONY: build test test-all test-integration test-e2e coverage coverage-e2e coverage-all
 
 COVER_PKGS := ./internal/...
 MODULE_PREFIX := github.com/hstarorg/pg-one/
@@ -34,3 +34,8 @@ coverage:
 	@go tool covdata percent -i=".coverage/raw" | sed 's|$(MODULE_PREFIX)||'
 	@go tool cover -func=".coverage/coverage.out" | awk '/^total:/ {printf "Total: %s\n", $$3}'
 	@echo "HTML report: .coverage/coverage.html"
+
+coverage-e2e:
+	pnpm --dir tests/e2e run test:coverage
+
+coverage-all: coverage coverage-e2e

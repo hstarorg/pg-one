@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { useTranslation } from "react-i18next";
 import { Button } from "@/shared/ui/button";
 import { Input } from "@/shared/ui/input";
 import { Label } from "@/shared/ui/label";
@@ -8,6 +9,7 @@ import { setupAdministrator, signIn } from "./api";
 import { useUpdateSession } from "./session";
 
 export function AuthPage({ mode }: { mode: "setup" | "login" }) {
+  const { t } = useTranslation();
   const setup = mode === "setup";
   const updateSession = useUpdateSession();
   const [pending, setPending] = useState(false);
@@ -41,19 +43,17 @@ export function AuthPage({ mode }: { mode: "setup" | "login" }) {
   }
 
   return (
-    <Panel title={setup ? "Set up PGOne" : "Sign in to PGOne"}>
+    <Panel title={setup ? t("auth.setupTitle") : t("auth.loginTitle")}>
       <p>
-        {setup
-          ? "Create the administrator account for this PGOne installation."
-          : "Sign in with your administrator credentials."}
+        {setup ? t("auth.setupDescription") : t("auth.loginDescription")}
       </p>
       <form className="form" onSubmit={submit} aria-busy={pending}>
         <div className="field">
-          <Label htmlFor="username">Username</Label>
+          <Label htmlFor="username">{t("auth.username")}</Label>
           <Input id="username" autoComplete="username" name="username" maxLength={64} required />
         </div>
         <div className="field">
-          <Label htmlFor="password">Password</Label>
+          <Label htmlFor="password">{t("auth.password")}</Label>
           <Input
             id="password"
             name="password"
@@ -64,7 +64,7 @@ export function AuthPage({ mode }: { mode: "setup" | "login" }) {
             maxLength={1024}
             required
           />
-          {setup && <small id="password-hint">At least 8 characters.</small>}
+          {setup && <small id="password-hint">{t("auth.passwordHint")}</small>}
         </div>
         {error && (
           <p className="error" role="alert">
@@ -72,7 +72,13 @@ export function AuthPage({ mode }: { mode: "setup" | "login" }) {
           </p>
         )}
         <Button className="min-h-11" disabled={pending} type="submit">
-          {pending ? (setup ? "Creating account…" : "Signing in…") : setup ? "Create account" : "Sign in"}
+          {pending
+            ? setup
+              ? t("auth.creatingAccount")
+              : t("auth.signingIn")
+            : setup
+              ? t("auth.createAccount")
+              : t("auth.signIn")}
         </Button>
       </form>
     </Panel>

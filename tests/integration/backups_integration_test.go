@@ -822,3 +822,241 @@ func TestBackupsCompletionRetryWALTransitionsAndReconciliationUnblockIntegration
 		t.Fatalf("expected repo 2 status='active' and awaitingReconcile=false after manual verify reconciliation, got awaiting=%v repo=%+v", ov.AwaitingReconcile, ov.Repository)
 	}
 }
+
+func TestBackupsValidationMissedWindowsAndRestoreDrillIntegration(t *testing.T) {
+	pg := acquirePostgresTarget(t)
+	ts := NewTestServer(t, "", nil)
+	cookie := bootstrapSignedInAdmin(t, ts)
+
+	srv := registerTestServer(t, ts, pg, cookie, "Restore Drill PG", false)
+	base := "/api/v1/servers/" + srv.ID + "/backup"
+
+	// 1. Repository validation errors covering every mapRepoValidationErr branch
+	for _, tc := range []struct {
+		name string
+		req  biz.SaveRepositoryRequest
+	}{
+		{"invalid stanza", biz.SaveRepositoryRequest{Stanza: "bad stanza!", Kind: "disk", RepoPath: "/tmp/repo"}},
+		{"invalid retentionFull", biz.SaveRepositoryRequest{Stanza: "ok-stanza", Kind: "disk", RepoPath: "/tmp/repo", RetentionFull: 150}},
+		{"relative repoPath", biz.SaveRepositoryRequest{Stanza: "ok-stanza", Kind: "disk", RepoPath: "relative/path"}},
+		{"invalid kind", biz.SaveRepositoryRequest{Stanza: "ok-stanza", Kind: "gcs", RepoPath: "/tmp/repo"}},
+		{"missing s3Bucket", biz.SaveRepositoryRequest{Stanza: "ok-stanza", Kind: "s3", S3Region: "us-east-1"}},
+		{"missing s3Region", biz.SaveRepositoryRequest{Stanza: "ok-stanza", Kind: "s3", S3Bucket: "valid-bucket"}},
+		{"invalid s3PathPrefix", biz.SaveRepositoryRequest{Stanza: "ok-stanza", Kind: "s3", S3Bucket: "valid-bucket", S3Region: "us-east-1", S3PathPrefix: "/bad\tprefix"}},
+		{"invalid s3Endpoint", biz.SaveRepositoryRequest{Stanza: "ok-stanza", Kind: "s3", S3Bucket: "valid-bucket", S3Region: "us-east-1", S3Endpoint: "bad endpoint!"}},
+		{"invalid s3AuthMode", biz.SaveRepositoryRequest{Stanza: "ok-stanza", Kind: "s3", S3Bucket: "valid-bucket", S3Region: "us-east-1", S3AuthMode: "static"}},
+		{"invalid s3KeyEnv", biz.SaveRepositoryRequest{Stanza: "ok-stanza", Kind: "s3", S3Bucket: "valid-bucket", S3Region: "us-east-1", S3AuthMode: "env", S3KeyEnv: "lowercase_bad"}},
+	} {
+		r, b := ts.RequestJSON(http.MethodPut, base+"/repository", tc.req, cookie)
+		if r.StatusCode != http.StatusBadRequest {
+			t.Fatalf("repo validation %s = %d, want 400: %s", tc.name, r.StatusCode, string(b))
+		}
+	}
+
+	// 2. Setup valid disk repo, agent token, fake pgBackRest, and run initial Full backup
+	sysID := ""
+	if srv.Probe != nil {
+		sysID = srv.Probe.SystemIdentifier
+	}
+	pgDataDir := writeFakePGData(t, sysID)
+	fakeStateDir := filepath.Join(t.TempDir(), "fake-pgbr-drill")
+	fakeBin := buildFakePGBackRestExecutable(t, fakeStateDir)
+
+	var tok biz.IssueAgentTokenResponse
+	ts.MustJSON(http.MethodPost, base+"/agent-token", nil, cookie, http.StatusOK, &tok)
+
+	repoDir := filepath.Join(t.TempDir(), "drill-repo")
+	ts.MustJSON(http.MethodPut, base+"/repository", biz.SaveRepositoryRequest{
+		Stanza:        "drill-main",
+		Kind:          "disk",
+		RepoPath:      repoDir,
+		RetentionFull: 2,
+	}, cookie, http.StatusOK, nil)
+
+	agentNoDrill, err := pgbackrest.NewAgent(pgbackrest.AgentConfig{
+		ServerURL:          ts.Server.URL,
+		Token:              tok.Token,
+		WorkDir:            filepath.Join(t.TempDir(), "agent-nodrill"),
+		PGDataPath:         pgDataDir,
+		PGPort:             pg.Port,
+		PGUser:             pg.AdminUser,
+		BinaryPath:         fakeBin,
+		PollWaitSeconds:    1,
+		HeartbeatInterval:  80 * time.Millisecond,
+		HTTPClient:         ts.Client,
+		AllowRestoreDrills: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify repo & take one full backup
+	ts.MustJSON(http.MethodPost, base+"/repository/verify", nil, cookie, http.StatusAccepted, nil)
+	if ok, err := agentNoDrill.PollOnce(t.Context(), 1); err != nil || !ok {
+		t.Fatalf("verify PollOnce: ok=%v err=%v", ok, err)
+	}
+	ts.MustJSON(http.MethodPost, base+"/runs", biz.TriggerBackupRunRequest{Action: "backup", BackupType: "full"}, cookie, http.StatusAccepted, nil)
+	if ok, err := agentNoDrill.PollOnce(t.Context(), 1); err != nil || !ok {
+		t.Fatalf("full backup PollOnce: ok=%v err=%v", ok, err)
+	}
+
+	var ov biz.BackupOverviewDTO
+	ts.MustJSON(http.MethodGet, base+"/overview", nil, cookie, http.StatusOK, &ov)
+	if len(ov.Sets) != 1 {
+		t.Fatalf("expected 1 backup set, got %+v", ov.Sets)
+	}
+	setID := ov.Sets[0].ID
+
+	// 3. RecordRestoreDrill validation errors & date parsing & failed outcome
+	for _, tc := range []struct {
+		name  string
+		path  string
+		body  biz.RecordRestoreDrillRequest
+		want  int
+	}{
+		{"invalid outcome", base + "/sets/" + setID + "/drills", biz.RecordRestoreDrillRequest{Outcome: "unknown", Notes: "ok"}, http.StatusBadRequest},
+		{"empty notes", base + "/sets/" + setID + "/drills", biz.RecordRestoreDrillRequest{Outcome: "succeeded", Notes: "   "}, http.StatusBadRequest},
+		{"invalid verifiedAt", base + "/sets/" + setID + "/drills", biz.RecordRestoreDrillRequest{Outcome: "succeeded", Notes: "ok", VerifiedAt: "yesterday"}, http.StatusBadRequest},
+		{"unknown set", base + "/sets/bks_missing/drills", biz.RecordRestoreDrillRequest{Outcome: "succeeded", Notes: "ok"}, http.StatusNotFound},
+		{"unknown server", "/api/v1/servers/srv_missing/backup/sets/" + setID + "/drills", biz.RecordRestoreDrillRequest{Outcome: "succeeded", Notes: "ok"}, http.StatusNotFound},
+	} {
+		r, b := ts.RequestJSON(http.MethodPost, tc.path, tc.body, cookie)
+		if r.StatusCode != tc.want {
+			t.Fatalf("record drill %s = %d, want %d: %s", tc.name, r.StatusCode, tc.want, string(b))
+		}
+	}
+	var manualDrill biz.RestoreDrillDTO
+	ts.MustJSON(http.MethodPost, base+"/sets/"+setID+"/drills", biz.RecordRestoreDrillRequest{
+		Outcome:    "failed",
+		Notes:      "Manual check saw missing WAL segment on test box.",
+		VerifiedAt: "2026-12-10",
+	}, cookie, http.StatusCreated, &manualDrill)
+	if manualDrill.Outcome != "failed" || !strings.HasPrefix(manualDrill.VerifiedAt, "2026-12-10T") {
+		t.Fatalf("unexpected manual drill DTO: %+v", manualDrill)
+	}
+
+	// 4. Automated restore_drill: validation, disabled-on-agent rejection, full success, restore failure redaction, early postgres exit
+	resp, _ := ts.RequestJSON(http.MethodPost, base+"/runs", biz.TriggerBackupRunRequest{Action: "restore_drill", BackupSetID: "bks_missing"}, cookie)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("restore_drill unknown set = %d, want 404", resp.StatusCode)
+	}
+
+	// Agent without AllowRestoreDrills refuses cleanly
+	var deniedRun biz.BackupRunDTO
+	ts.MustJSON(http.MethodPost, base+"/runs", biz.TriggerBackupRunRequest{Action: "restore_drill", BackupSetID: setID}, cookie, http.StatusAccepted, &deniedRun)
+	if ok, err := agentNoDrill.PollOnce(t.Context(), 1); err != nil || !ok {
+		t.Fatalf("denied restore_drill PollOnce: ok=%v err=%v", ok, err)
+	}
+	ovAfterDeny := waitForBackupRunTerminal(t, ts, cookie, srv.ID, deniedRun.ID, 3*time.Second)
+	if ovAfterDeny.Runs[0].Status != "failed" || !strings.Contains(ovAfterDeny.Runs[0].ErrorMessage, "allow-restore-drills") {
+		t.Fatalf("expected allow-restore-drills failure, got %+v", ovAfterDeny.Runs[0])
+	}
+
+	// Install fake `postgres` & `psql` shims on PATH so verifyRestoredCluster runs end-to-end in-process!
+	fakePGToolsDir := t.TempDir()
+	fakePGExitFlag := filepath.Join(fakePGToolsDir, "PG_FAIL_EXIT")
+	fakePostgresScript := fmt.Sprintf(`#!/bin/sh
+if [ -f %q ]; then
+  echo "FATAL: simulated corrupt pg_control during isolated startup" >&2
+  exit 1
+fi
+trap 'exit 0' INT TERM
+while true; do sleep 1; done
+`, fakePGExitFlag)
+	fakePsqlScript := fmt.Sprintf(`#!/bin/sh
+if [ -f %q ]; then
+  exit 1
+fi
+echo "t"
+exit 0
+`, fakePGExitFlag)
+	if err := os.WriteFile(filepath.Join(fakePGToolsDir, "postgres"), []byte(fakePostgresScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fakePGToolsDir, "psql"), []byte(fakePsqlScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakePGToolsDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	agentWithDrill, err := pgbackrest.NewAgent(pgbackrest.AgentConfig{
+		ServerURL:          ts.Server.URL,
+		Token:              tok.Token,
+		WorkDir:            filepath.Join(t.TempDir(), "agent-drill"),
+		PGDataPath:         pgDataDir,
+		PGPort:             pg.Port,
+		PGUser:             pg.AdminUser,
+		BinaryPath:         fakeBin,
+		PollWaitSeconds:    1,
+		HeartbeatInterval:  80 * time.Millisecond,
+		HTTPClient:         ts.Client,
+		AllowRestoreDrills: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Happy path automated isolated restore drill
+	var okDrillRun biz.BackupRunDTO
+	ts.MustJSON(http.MethodPost, base+"/runs", biz.TriggerBackupRunRequest{Action: "restore_drill", BackupSetID: setID}, cookie, http.StatusAccepted, &okDrillRun)
+	if ok, err := agentWithDrill.PollOnce(t.Context(), 1); err != nil || !ok {
+		t.Fatalf("ok restore_drill PollOnce: ok=%v err=%v", ok, err)
+	}
+	ovAfterDrill := waitForBackupRunTerminal(t, ts, cookie, srv.ID, okDrillRun.ID, 5*time.Second)
+	if ovAfterDrill.Runs[0].Status != "succeeded" {
+		t.Fatalf("expected automated restore_drill succeeded, got %+v", ovAfterDrill.Runs[0])
+	}
+	if ovAfterDrill.Sets[0].LatestDrill == nil || ovAfterDrill.Sets[0].LatestDrill.Outcome != "succeeded" ||
+		!strings.Contains(ovAfterDrill.Sets[0].LatestDrill.Notes, "private socket") {
+		t.Fatalf("expected automated restore drill recorded on set, got %+v", ovAfterDrill.Sets[0].LatestDrill)
+	}
+
+	// Restore CLI failure redacts secrets
+	_ = os.WriteFile(filepath.Join(fakeStateDir, "FAIL_STAGE"), []byte("restore"), 0o600)
+	var failRestoreRun biz.BackupRunDTO
+	ts.MustJSON(http.MethodPost, base+"/runs", biz.TriggerBackupRunRequest{Action: "restore_drill", BackupSetID: setID}, cookie, http.StatusAccepted, &failRestoreRun)
+	if ok, err := agentWithDrill.PollOnce(t.Context(), 1); err != nil || !ok {
+		t.Fatalf("fail restore_drill PollOnce: ok=%v err=%v", ok, err)
+	}
+	_ = os.Remove(filepath.Join(fakeStateDir, "FAIL_STAGE"))
+	ovFailRestore := waitForBackupRunTerminal(t, ts, cookie, srv.ID, failRestoreRun.ID, 5*time.Second)
+	if ovFailRestore.Runs[0].Status != "failed" || strings.Contains(ovFailRestore.Runs[0].ErrorMessage, "TOPSECRET123") {
+		t.Fatalf("expected failed restore without secret leak, got %+v", ovFailRestore.Runs[0])
+	}
+
+	// Isolated postgres exits early -> error captures postgres.log
+	_ = os.WriteFile(fakePGExitFlag, []byte("1"), 0o600)
+	var failPGStartRun biz.BackupRunDTO
+	ts.MustJSON(http.MethodPost, base+"/runs", biz.TriggerBackupRunRequest{Action: "restore_drill", BackupSetID: setID}, cookie, http.StatusAccepted, &failPGStartRun)
+	if ok, err := agentWithDrill.PollOnce(t.Context(), 1); err != nil || !ok {
+		t.Fatalf("early-exit restore_drill PollOnce: ok=%v err=%v", ok, err)
+	}
+	_ = os.Remove(fakePGExitFlag)
+	ovFailPG := waitForBackupRunTerminal(t, ts, cookie, srv.ID, failPGStartRun.ID, 5*time.Second)
+	if ovFailPG.Runs[0].Status != "failed" || !strings.Contains(ovFailPG.Runs[0].ErrorMessage, "simulated corrupt pg_control") {
+		t.Fatalf("expected early postgres exit log detail, got %+v", ovFailPG.Runs[0])
+	}
+
+	// 5. Missed-window recovery on startup (recoverMissedWindowsOnStartup + AdvanceScheduleMissedWindow)
+	pastDue := time.Date(2026, time.December, 13, 1, 59, 0, 0, time.UTC)
+	ts.Backups.SetClockForTest(func() time.Time { return pastDue })
+	ts.MustJSON(http.MethodPut, base+"/schedules", biz.SaveSchedulesRequest{
+		Timezone: "UTC",
+		Schedules: []biz.BackupScheduleItemInput{
+			{BackupType: "full", WeekDays: []int{0}, LocalTime: "02:00", Enabled: true},
+		},
+	}, cookie, http.StatusOK, nil)
+
+	// Simulate downtime of 10 minutes past the Sunday 02:00 window and start scheduler -> advances schedule without catch-up!
+	afterDowntime := time.Date(2026, time.December, 13, 2, 10, 0, 0, time.UTC)
+	ts.Backups.SetClockForTest(func() time.Time { return afterDowntime })
+	schedCtx, cancelSched := context.WithCancel(t.Context())
+	if err := ts.Backups.StartScheduler(schedCtx); err != nil {
+		t.Fatalf("StartScheduler missed window recovery: %v", err)
+	}
+	cancelSched()
+
+	_, auditBody := ts.RequestJSON(http.MethodGet, "/api/v1/servers/"+srv.ID+"/audit-events?limit=20", nil, cookie)
+	if !strings.Contains(string(auditBody), "backup.schedule_missed_downtime") {
+		t.Fatalf("expected backup.schedule_missed_downtime audit event, got %s", string(auditBody))
+	}
+}

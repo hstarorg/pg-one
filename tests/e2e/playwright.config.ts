@@ -2,14 +2,15 @@ import { existsSync } from "node:fs";
 import { chromium, defineConfig } from "@playwright/test";
 
 function resolveBrowserLaunchOptions() {
+  const args = ["--host-resolver-rules=MAP pgone.lan 127.0.0.1"];
   if (process.env.PLAYWRIGHT_EXECUTABLE_PATH) {
-    return { executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH };
+    return { executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH, args };
   }
 
   try {
     const defaultPath = chromium.executablePath();
     if (defaultPath && existsSync(defaultPath)) {
-      return {};
+      return { args };
     }
   } catch {
     // Fall through to system Chrome/Edge on macOS when Playwright Chromium isn't installed locally
@@ -20,10 +21,10 @@ function resolveBrowserLaunchOptions() {
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
   ]) {
     if (existsSync(candidate)) {
-      return { executablePath: candidate };
+      return { executablePath: candidate, args };
     }
   }
-  return {};
+  return { args };
 }
 
 export default defineConfig({
@@ -36,6 +37,7 @@ export default defineConfig({
   reporter: "list",
   timeout: 30_000,
   use: {
+    locale: "en-US",
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
     viewport: { width: 1440, height: 900 },

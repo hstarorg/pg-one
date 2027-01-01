@@ -6,7 +6,8 @@
   "packageManager": "pnpm@12.28.0",
   "scripts": {
     "test": "playwright test",
-    "test:ui": "playwright test --ui"
+    "test:ui": "playwright test --ui",
+    "test:coverage": "PGONE_E2E_COVERAGE=1 playwright test && node coverage-report.mjs"
   },
   "devDependencies": {
     "@playwright/test": "^1.59.1",

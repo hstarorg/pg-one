@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { APIError, errorMessage } from "@/shared/api/client";
 import { Button } from "@/shared/ui/button";
@@ -16,6 +17,7 @@ import {
 } from "./api";
 
 export function NewServerPage({ onCreated }: { onCreated: (server: ManagedServer) => void }) {
+  const { t } = useTranslation();
   const [name, setName] = useState("");
   const [host, setHost] = useState("127.0.0.1");
   const [port, setPort] = useState("5432");
@@ -55,19 +57,19 @@ export function NewServerPage({ onCreated }: { onCreated: (server: ManagedServer
   const probeIsFresh = probe !== null && testedSignature === currentSignature;
 
   function validateConnectionFields(): string | null {
-    if (!host.trim()) return "Enter the PostgreSQL host or IP address.";
+    if (!host.trim()) return t("servers.new.validation.hostRequired");
     if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
-      return "Enter a valid TCP port between 1 and 65535.";
+      return t("servers.new.validation.portInvalid");
     }
-    if (!maintenanceDatabase.trim()) return "Enter a maintenance database (usually postgres).";
-    if (!adminUsername.trim()) return "Enter an admin connection role.";
-    if (!adminPassword) return "Enter the password for the admin connection role.";
+    if (!maintenanceDatabase.trim()) return t("servers.new.validation.maintenanceDbRequired");
+    if (!adminUsername.trim()) return t("servers.new.validation.adminRoleRequired");
+    if (!adminPassword) return t("servers.new.validation.adminPasswordRequired");
     if (queryConnectionEnabled) {
-      if (!queryUsername.trim()) return "Enter a read-only query role, or uncheck the separate query connection.";
+      if (!queryUsername.trim()) return t("servers.new.validation.queryRoleRequired");
       if (queryUsername.trim() === adminUsername.trim()) {
-        return "Use a separate low-privilege role for the query connection instead of the admin role.";
+        return t("servers.new.validation.queryRoleDistinct");
       }
-      if (!queryPassword) return "Enter the password for the query connection role.";
+      if (!queryPassword) return t("servers.new.validation.queryPasswordRequired");
     }
     return null;
   }
@@ -109,7 +111,7 @@ export function NewServerPage({ onCreated }: { onCreated: (server: ManagedServer
     setFormError("");
 
     if (!name.trim()) {
-      setFormError("Enter a display name for this server.");
+      setFormError(t("servers.new.validation.nameRequired"));
       return;
     }
 
@@ -146,7 +148,7 @@ export function NewServerPage({ onCreated }: { onCreated: (server: ManagedServer
         if (failedProbe) {
           setProbe(failedProbe);
           setTestedSignature(snapshotSignature);
-          setFormError("Connection check failed. Fix the highlighted issue below before registering this server.");
+          setFormError(t("servers.new.validation.probeFailed"));
           return;
         }
       }
@@ -166,17 +168,16 @@ export function NewServerPage({ onCreated }: { onCreated: (server: ManagedServer
         <div>
           <div className="mb-2 flex items-center gap-2 text-sm text-muted-foreground">
             <Link to="/servers" className="text-link">
-              Servers
+              {t("servers.new.breadcrumbServers")}
             </Link>
             <span aria-hidden="true">/</span>
-            <span>Register instance</span>
+            <span>{t("servers.new.breadcrumbRegister")}</span>
           </div>
           <h1 id="register-server-heading" className="text-3xl font-bold tracking-tight">
-            Add PostgreSQL server
+            {t("servers.new.title")}
           </h1>
           <p className="mt-1.5 max-w-2xl text-sm text-muted-foreground">
-            Register an existing PostgreSQL cluster with separate admin and read-only query roles. Passwords are only
-            used during verification and never echoed back.
+            {t("servers.new.subtitle")}
           </p>
         </div>
       </div>
@@ -185,15 +186,15 @@ export function NewServerPage({ onCreated }: { onCreated: (server: ManagedServer
         <div className="grid gap-5 rounded-lg border border-border border-t-[3px] border-t-primary bg-card p-5 sm:p-7">
           {/* Section 1: Instance & Network */}
           <fieldset className="grid gap-4 border-0 p-0 m-0">
-            <legend className="text-base font-semibold">Instance &amp; endpoint</legend>
+            <legend className="text-base font-semibold">{t("servers.new.sectionInstance")}</legend>
             <div className="field">
-              <Label htmlFor="server-name">Display name</Label>
+              <Label htmlFor="server-name">{t("servers.new.displayName")}</Label>
               <Input
                 id="server-name"
                 name="name"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="Production primary"
+                placeholder={t("servers.new.displayNamePlaceholder")}
                 maxLength={64}
                 required
               />
@@ -201,20 +202,20 @@ export function NewServerPage({ onCreated }: { onCreated: (server: ManagedServer
 
             <div className="grid gap-4 sm:grid-cols-[1fr_132px]">
               <div className="field">
-                <Label htmlFor="server-host">Host</Label>
+                <Label htmlFor="server-host">{t("servers.new.host")}</Label>
                 <Input
                   id="server-host"
                   name="host"
                   value={host}
                   onChange={(e) => setHost(e.target.value)}
-                  placeholder="db.internal or 127.0.0.1"
+                  placeholder={t("servers.new.hostPlaceholder")}
                   className="font-mono"
                   maxLength={255}
                   required
                 />
               </div>
               <div className="field">
-                <Label htmlFor="server-port">Port</Label>
+                <Label htmlFor="server-port">{t("servers.new.port")}</Label>
                 <Input
                   id="server-port"
                   name="port"
@@ -230,7 +231,7 @@ export function NewServerPage({ onCreated }: { onCreated: (server: ManagedServer
             </div>
 
             <div className="field">
-              <Label htmlFor="maintenance-db">Maintenance database</Label>
+              <Label htmlFor="maintenance-db">{t("servers.new.maintenanceDb")}</Label>
               <Input
                 id="maintenance-db"
                 name="maintenanceDatabase"
@@ -241,7 +242,7 @@ export function NewServerPage({ onCreated }: { onCreated: (server: ManagedServer
                 maxLength={63}
                 required
               />
-              <small>Initial database used to verify cluster identity and discover databases.</small>
+              <small>{t("servers.new.maintenanceDbHint")}</small>
             </div>
           </fieldset>
 
@@ -249,7 +250,7 @@ export function NewServerPage({ onCreated }: { onCreated: (server: ManagedServer
 
           {/* Section 2: Transport Security */}
           <fieldset className="grid gap-4 border-0 p-0 m-0">
-            <legend className="text-base font-semibold">TLS &amp; transport security</legend>
+            <legend className="text-base font-semibold">{t("servers.new.sectionTls")}</legend>
             <TlsPolicyFields
               tlsMode={tlsMode}
               onTlsModeChange={setTlsMode}
@@ -257,7 +258,7 @@ export function NewServerPage({ onCreated }: { onCreated: (server: ManagedServer
               onCaCertRefChange={setCaCertRef}
               selectId="tls-mode"
               caInputId="ca-cert-ref"
-              label="SSL / TLS mode"
+              label={t("servers.new.tlsModeLabel")}
               showDescription
             />
           </fieldset>
@@ -267,14 +268,14 @@ export function NewServerPage({ onCreated }: { onCreated: (server: ManagedServer
           {/* Section 3: Admin Connection */}
           <fieldset className="grid gap-4 border-0 p-0 m-0">
             <div>
-              <legend className="text-base font-semibold">Admin connection</legend>
+              <legend className="text-base font-semibold">{t("servers.new.sectionAdmin")}</legend>
               <p className="mt-1 text-xs text-muted-foreground">
-                Used for catalog discovery, creating databases/schemas, managing roles, and executing DDL/DML tickets.
+                {t("servers.new.adminDescription")}
               </p>
             </div>
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="field">
-                <Label htmlFor="admin-username">Admin role</Label>
+                <Label htmlFor="admin-username">{t("servers.new.adminRole")}</Label>
                 <Input
                   id="admin-username"
                   name="adminUsername"
@@ -287,14 +288,14 @@ export function NewServerPage({ onCreated }: { onCreated: (server: ManagedServer
                 />
               </div>
               <div className="field">
-                <Label htmlFor="admin-password">Password</Label>
+                <Label htmlFor="admin-password">{t("servers.new.password")}</Label>
                 <Input
                   id="admin-password"
                   name="adminPassword"
                   type="password"
                   value={adminPassword}
                   onChange={(e) => setAdminPassword(e.target.value)}
-                  placeholder="Enter admin role password"
+                  placeholder={t("servers.new.adminPasswordPlaceholder")}
                   autoComplete="new-password"
                   required
                 />
@@ -308,10 +309,11 @@ export function NewServerPage({ onCreated }: { onCreated: (server: ManagedServer
           <fieldset className="grid gap-4 border-0 p-0 m-0">
             <div className="flex items-start justify-between gap-3">
               <div>
-                <legend className="text-base font-semibold">Separate read-only query role (optional)</legend>
+                <legend className="text-base font-semibold">{t("servers.new.sectionQuery")}</legend>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  Optional low-privilege role for SQL workbench and previews. Leave off to use the admin connection in
-                  strict <code className="font-mono">READ ONLY</code> transaction mode.
+                  {t("servers.new.queryDescriptionPrefix")}
+                  <code className="font-mono">READ ONLY</code>
+                  {t("servers.new.queryDescriptionSuffix")}
                 </p>
               </div>
               <Label htmlFor="configure-query-now" className="cursor-pointer">
@@ -320,14 +322,14 @@ export function NewServerPage({ onCreated }: { onCreated: (server: ManagedServer
                   checked={queryConnectionEnabled}
                   onCheckedChange={(checked) => setQueryConnectionEnabled(Boolean(checked))}
                 />
-                Enable dedicated query role
+                {t("servers.new.enableQueryRole")}
               </Label>
             </div>
 
             {queryConnectionEnabled ? (
               <div className="grid gap-4 sm:grid-cols-2">
                 <div className="field">
-                  <Label htmlFor="query-username">Query role</Label>
+                  <Label htmlFor="query-username">{t("servers.new.queryRole")}</Label>
                   <Input
                     id="query-username"
                     name="queryUsername"
@@ -339,23 +341,25 @@ export function NewServerPage({ onCreated }: { onCreated: (server: ManagedServer
                   />
                 </div>
                 <div className="field">
-                  <Label htmlFor="query-password">Password</Label>
+                  <Label htmlFor="query-password">{t("servers.new.password")}</Label>
                   <Input
                     id="query-password"
                     name="queryPassword"
                     type="password"
                     value={queryPassword}
                     onChange={(e) => setQueryPassword(e.target.value)}
-                    placeholder="Enter query role password"
+                    placeholder={t("servers.new.queryPasswordPlaceholder")}
                     autoComplete="new-password"
                   />
                 </div>
               </div>
             ) : (
               <div className="rounded-md border border-border bg-muted/50 px-3.5 py-2.5 text-xs text-muted-foreground">
-                Default mode: SQL workbench and table data previews will run via{" "}
-                <code className="font-mono">{adminUsername || "admin"}</code> inside an enforced{" "}
-                <code className="font-mono">SET TRANSACTION READ ONLY</code> transaction with static SQL guard checks.
+                {t("servers.new.defaultQueryNoticePrefix")}
+                <code className="font-mono">{adminUsername || "admin"}</code>
+                {t("servers.new.defaultQueryNoticeMid")}
+                <code className="font-mono">SET TRANSACTION READ ONLY</code>
+                {t("servers.new.defaultQueryNoticeSuffix")}
               </div>
             )}
           </fieldset>
@@ -378,18 +382,18 @@ export function NewServerPage({ onCreated }: { onCreated: (server: ManagedServer
                 onClick={() => void runConnectionTest()}
                 disabled={testing || submitting}
               >
-                {testing ? "Testing connection…" : "Test connection"}
+                {testing ? t("servers.new.testingConnection") : t("servers.new.testConnection")}
               </Button>
               <Button className="min-h-11 px-5" type="submit" disabled={testing || submitting}>
                 {submitting
-                  ? "Registering…"
+                  ? t("servers.new.registering")
                   : probeIsFresh && probe?.overall === "ok"
-                    ? "Register server"
-                    : "Test & register server"}
+                    ? t("servers.new.registerServer")
+                    : t("servers.new.testAndRegister")}
               </Button>
             </div>
             <Button render={<Link to="/servers" />} variant="ghost" className="min-h-11">
-              Cancel
+              {t("common.cancel")}
             </Button>
           </div>
         </div>

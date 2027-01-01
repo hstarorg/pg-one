@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
 import { useNavigate, useParams } from "react-router";
 import { errorMessage } from "@/shared/api/client";
 import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
 import { Checkbox } from "@/shared/ui/checkbox";
+import { copyToClipboard } from "@/shared/ui/clipboard";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@/shared/ui/dialog";
 import { Input } from "@/shared/ui/input";
 import { Label } from "@/shared/ui/label";
@@ -30,6 +32,7 @@ const WHOLE_DB_VALUE = "__whole_database__";
 const NEW_SCHEMA_VALUE = "__create_new_schema__";
 
 export function RolesPage({ server }: { server: ManagedServer }) {
+  const { t } = useTranslation();
   const { roleOid } = useParams();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -78,6 +81,8 @@ export function RolesPage({ server }: { server: ManagedServer }) {
   const [roleName, setRoleName] = useState("");
   const [newRoleCanLogin, setNewRoleCanLogin] = useState(true);
   const [initialPassword, setInitialPassword] = useState("");
+  const [showInitialPassword, setShowInitialPassword] = useState(false);
+  const [passwordCopied, setPasswordCopied] = useState(false);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState("");
 
@@ -208,11 +213,13 @@ export function RolesPage({ server }: { server: ManagedServer }) {
       setRoleName("");
       setNewRoleCanLogin(true);
       setInitialPassword("");
+      setShowInitialPassword(false);
+      setPasswordCopied(false);
       setErrorBanner("");
       setFeedbackBanner(
         newRoleCanLogin
-          ? `Created LOGIN role "${created.name}" using SCRAM-SHA-256 verifier. Click "Grant template" to scope its database or schema privileges.`
-          : `Created NOLOGIN group role "${created.name}". Assign shared privileges via "Grant template", then add LOGIN roles as members.`,
+          ? t("roles.feedback.createdLogin", { name: created.name })
+          : t("roles.feedback.createdGroup", { name: created.name }),
       );
       navigate(`${base}/roles/${created.oid}`);
     } catch (cause) {
@@ -230,7 +237,7 @@ export function RolesPage({ server }: { server: ManagedServer }) {
       const updated = await grantServerRoleMembership(server.id, selectedRole.oid, membershipSelection);
       queryClient.setQueryData(["roles", server.id, "detail", selectedRole.oid], updated);
       await refreshRolesAndAudit(selectedRole.oid);
-      setFeedbackBanner(`Added "${selectedRole.name}" to role "${membershipSelection}".`);
+      setFeedbackBanner(t("roles.feedback.membershipAdded", { role: selectedRole.name, group: membershipSelection }));
     } catch (cause) {
       setErrorBanner(errorMessage(cause));
     } finally {
@@ -246,7 +253,7 @@ export function RolesPage({ server }: { server: ManagedServer }) {
       const updated = await revokeServerRoleMembership(server.id, selectedRole.oid, groupRole);
       queryClient.setQueryData(["roles", server.id, "detail", selectedRole.oid], updated);
       await refreshRolesAndAudit(selectedRole.oid);
-      setFeedbackBanner(`Revoked "${groupRole}" membership from "${selectedRole.name}".`);
+      setFeedbackBanner(t("roles.feedback.membershipRevoked", { role: selectedRole.name, group: groupRole }));
     } catch (cause) {
       setErrorBanner(errorMessage(cause));
     } finally {
@@ -264,8 +271,8 @@ export function RolesPage({ server }: { server: ManagedServer }) {
       await refreshRolesAndAudit(selectedRole.oid);
       setFeedbackBanner(
         !nextCanLogin
-          ? `Disabled LOGIN on "${selectedRole.name}". Note: existing active PostgreSQL connections remain open until terminated.`
-          : `Re-enabled LOGIN on "${selectedRole.name}".`,
+          ? t("roles.feedback.loginDisabled", { name: selectedRole.name })
+          : t("roles.feedback.loginEnabled", { name: selectedRole.name }),
       );
     } catch (cause) {
       setErrorBanner(errorMessage(cause));
@@ -291,12 +298,10 @@ export function RolesPage({ server }: { server: ManagedServer }) {
       setErrorBanner("");
       if (res.generatedPassword) {
         setFeedbackBanner(
-          `Reset password for "${res.roleName}". Copy one-time generated secret now: ${res.generatedPassword} (never stored or shown again).`,
+          t("roles.feedback.passwordGenerated", { name: res.roleName, password: res.generatedPassword }),
         );
       } else {
-        setFeedbackBanner(
-          `Updated password for "${res.roleName}" via SCRAM-SHA-256 verifier (redacted from audit history).`,
-        );
+        setFeedbackBanner(t("roles.feedback.passwordUpdated", { name: res.roleName }));
       }
     } catch (cause) {
       setResetError(errorMessage(cause));
@@ -309,7 +314,7 @@ export function RolesPage({ server }: { server: ManagedServer }) {
     e.preventDefault();
     if (!selectedRole || !grantDbName) return;
     if (!isWholeDbScope && !effectiveSchemaName) {
-      setGrantError("Select or enter a target schema name.");
+      setGrantError(t("roles.feedback.schemaRequired"));
       return;
     }
 
@@ -331,8 +336,12 @@ export function RolesPage({ server }: { server: ManagedServer }) {
       setGrantOpen(false);
       setNewSchemaInput("");
       setErrorBanner("");
-      const scopeLabel = isWholeDbScope ? `${grantDbName} (all schemas)` : `${grantDbName}.${effectiveSchemaName}`;
-      setFeedbackBanner(`Applied ${grantTemplate} template on ${scopeLabel} to "${selectedRole.name}".`);
+      const scopeLabel = isWholeDbScope
+        ? t("roles.feedback.scopeAllSchemas", { db: grantDbName })
+        : `${grantDbName}.${effectiveSchemaName}`;
+      setFeedbackBanner(
+        t("roles.feedback.grantApplied", { template: grantTemplate, scope: scopeLabel, role: selectedRole.name }),
+      );
     } catch (cause) {
       setGrantError(errorMessage(cause));
     } finally {
@@ -363,10 +372,21 @@ export function RolesPage({ server }: { server: ManagedServer }) {
 
       if (remainingSources.length > 0) {
         setFeedbackBanner(
-          `Revoked direct ${g.scope} grant on ${g.target}. Note: "${selectedRole.name}" still retains access via ${remainingSources.join(", ")}.`,
+          t("roles.feedback.revokedRetained", {
+            scope: g.scope,
+            target: g.target,
+            role: selectedRole.name,
+            sources: remainingSources.join(", "),
+          }),
         );
       } else {
-        setFeedbackBanner(`Revoked direct ${g.scope} privileges (${g.privileges.join(", ")}) on ${g.target}.`);
+        setFeedbackBanner(
+          t("roles.feedback.revokedDirect", {
+            scope: g.scope,
+            privileges: g.privileges.join(", "),
+            target: g.target,
+          }),
+        );
       }
     } catch (cause) {
       setErrorBanner(errorMessage(cause));
@@ -386,9 +406,7 @@ export function RolesPage({ server }: { server: ManagedServer }) {
       });
       queryClient.setQueryData(["roles", server.id, "detail", selectedRole.oid], updated);
       await queryClient.invalidateQueries({ queryKey: ["servers", server.id, "audit-events"] });
-      setFeedbackBanner(
-        `Revoked default PUBLIC CONNECT on database "${databaseName}". Roles without explicit grants can no longer access it.`,
-      );
+      setFeedbackBanner(t("roles.feedback.lockedPublic", { db: databaseName }));
     } catch (cause) {
       setErrorBanner(errorMessage(cause));
     } finally {
@@ -498,12 +516,13 @@ export function RolesPage({ server }: { server: ManagedServer }) {
       <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 id="roles-heading" className="text-3xl font-bold tracking-tight">
-            Roles &amp; privileges
+            {t("roles.title")}
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            PostgreSQL login roles and isolated <code className="font-mono text-xs">app_owner</code> /{" "}
-            <code className="font-mono text-xs">app_rw</code> / <code className="font-mono text-xs">app_ro</code>{" "}
-            authorization templates (supports both 1-Schema-per-App and 1-DB-per-App).
+            {t("roles.subtitlePrefix")}
+            <code className="font-mono text-xs">app_owner</code> /{" "}
+            <code className="font-mono text-xs">app_rw</code> / <code className="font-mono text-xs">app_ro</code>
+            {t("roles.subtitleSuffix")}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -514,17 +533,19 @@ export function RolesPage({ server }: { server: ManagedServer }) {
             onClick={() => void refreshRolesAndAudit(selectedRole?.oid)}
             disabled={rolesQuery.isFetching || roleDetailQuery.isFetching}
           >
-            {rolesQuery.isFetching || roleDetailQuery.isFetching ? "Refreshing…" : "Refresh"}
+            {rolesQuery.isFetching || roleDetailQuery.isFetching ? t("common.refreshing") : t("common.refresh")}
           </Button>
           <Button
             type="button"
             className="min-h-10 px-4"
             onClick={() => {
               setCreateError("");
+              setShowInitialPassword(false);
+              setPasswordCopied(false);
               setCreateOpen(true);
             }}
           >
-            Create role
+            {t("roles.createRole")}
           </Button>
         </div>
       </div>
@@ -536,7 +557,7 @@ export function RolesPage({ server }: { server: ManagedServer }) {
         >
           <span className="font-mono wrap-anywhere">{feedbackBanner}</span>
           <button type="button" className="shrink-0 font-semibold underline" onClick={() => setFeedbackBanner("")}>
-            Dismiss
+            {t("common.dismiss")}
           </button>
         </div>
       )}
@@ -554,10 +575,10 @@ export function RolesPage({ server }: { server: ManagedServer }) {
         {/* Role List */}
         <aside className="rounded-lg border border-border bg-card">
           <div className="border-b border-border px-4 py-3 text-xs font-semibold text-muted-foreground">
-            Cluster roles ({roles.length})
+            {t("roles.clusterRoles", { count: roles.length })}
           </div>
           {rolesQuery.isLoading ? (
-            <p className="px-4 py-5 text-xs text-muted-foreground">Loading PostgreSQL roles…</p>
+            <p className="px-4 py-5 text-xs text-muted-foreground">{t("roles.loading")}</p>
           ) : (
             <ul className="divide-y divide-border">
               {roles.map((role) => {
@@ -577,12 +598,12 @@ export function RolesPage({ server }: { server: ManagedServer }) {
                         </p>
                         <p className="mt-0.5 truncate text-xs text-muted-foreground">
                           {role.memberOf.length > 0
-                            ? `inherits ${role.memberOf.join(", ")}`
+                            ? t("roles.inherits", { roles: role.memberOf.join(", ") })
                             : role.isSuperuser
-                              ? "cluster superuser"
+                              ? t("roles.clusterSuperuser")
                               : role.canLogin
-                                ? "login role"
-                                : "nologin role"}
+                                ? t("roles.loginRole")
+                                : t("roles.nologinRole")}
                         </p>
                       </div>
                       <div className="flex shrink-0 flex-col items-end gap-1">
@@ -611,7 +632,7 @@ export function RolesPage({ server }: { server: ManagedServer }) {
                   <h2 className="font-mono text-2xl font-bold">{selectedRole.name}</h2>
                   <Badge variant="mono">OID {selectedRole.oid}</Badge>
                   {selectedRole.canLogin ? <Badge variant="ok">LOGIN</Badge> : <Badge variant="neutral">NOLOGIN</Badge>}
-                  {selectedRole.isSuperuser && <Badge variant="warn">SUPERUSER (read-only)</Badge>}
+                  {selectedRole.isSuperuser && <Badge variant="warn">{t("roles.superuserReadOnly")}</Badge>}
                   {selectedRole.replication && <Badge variant="mono">REPLICATION</Badge>}
                   {selectedRole.bypassRls && <Badge variant="mono">BYPASSRLS</Badge>}
                 </div>
@@ -627,7 +648,7 @@ export function RolesPage({ server }: { server: ManagedServer }) {
                     disabled={togglingLogin}
                     onClick={() => void handleToggleLogin()}
                   >
-                    {selectedRole.canLogin ? "Disable login" : "Enable login"}
+                    {selectedRole.canLogin ? t("roles.disableLogin") : t("roles.enableLogin")}
                   </Button>
                   {selectedRole.canLogin && (
                     <Button
@@ -640,7 +661,7 @@ export function RolesPage({ server }: { server: ManagedServer }) {
                         setResetOpen(true);
                       }}
                     >
-                      Reset password
+                      {t("roles.resetPassword")}
                     </Button>
                   )}
                   <Button
@@ -651,7 +672,7 @@ export function RolesPage({ server }: { server: ManagedServer }) {
                       setGrantOpen(true);
                     }}
                   >
-                    Grant template
+                    {t("roles.grantTemplate")}
                   </Button>
                 </div>
               )}
@@ -660,7 +681,7 @@ export function RolesPage({ server }: { server: ManagedServer }) {
             {/* Attributes, Bound search_path & Isolation Notes */}
             <div className="grid gap-4 rounded-md border border-border bg-[#fbfbf9] p-3.5 text-xs sm:grid-cols-2">
               <div>
-                <span className="text-muted-foreground">Attributes &amp; bound settings</span>
+                <span className="text-muted-foreground">{t("roles.attributesTitle")}</span>
                 <p className="mt-1 font-mono font-medium">
                   {[
                     selectedRole.canLogin ? "LOGIN" : "NOLOGIN",
@@ -682,9 +703,9 @@ export function RolesPage({ server }: { server: ManagedServer }) {
                 )}
                 <div className="mt-2.5 grid gap-2">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-muted-foreground">Inherited roles:</span>
+                    <span className="text-muted-foreground">{t("roles.inheritedRoles")}</span>
                     {selectedRole.memberOf.length === 0 ? (
-                      <span className="text-[11px] text-muted-foreground">none</span>
+                      <span className="text-[11px] text-muted-foreground">{t("common.none")}</span>
                     ) : (
                       selectedRole.memberOf.map((grp) => (
                         <span
@@ -698,8 +719,8 @@ export function RolesPage({ server }: { server: ManagedServer }) {
                               disabled={mutatingMembership !== null}
                               onClick={() => void handleRevokeMembership(grp)}
                               className="text-muted-foreground hover:text-destructive"
-                              aria-label={`Revoke membership in ${grp}`}
-                              title={`Revoke ${grp} membership`}
+                              aria-label={t("roles.revokeMembershipAria", { group: grp })}
+                              title={t("roles.revokeMembershipTitle", { group: grp })}
                             >
                               ×
                             </button>
@@ -718,15 +739,15 @@ export function RolesPage({ server }: { server: ManagedServer }) {
                       >
                         <SelectTrigger
                           className="h-7 w-44 bg-card font-mono text-[11px]"
-                          aria-label="Select group role"
+                          aria-label={t("roles.selectGroupAria")}
                         >
-                          <SelectValue>{() => membershipSelection || "Select role"}</SelectValue>
+                          <SelectValue>{() => membershipSelection || t("roles.selectRole")}</SelectValue>
                         </SelectTrigger>
                         <SelectContent>
                           {assignableGroupRoles.map((r) => (
                             <SelectItem key={r.oid} value={r.name}>
                               <span className="font-mono">
-                                {r.name} {!r.canLogin ? "(group)" : ""}
+                                {r.name} {!r.canLogin ? t("roles.groupSuffix") : ""}
                               </span>
                             </SelectItem>
                           ))}
@@ -739,7 +760,9 @@ export function RolesPage({ server }: { server: ManagedServer }) {
                         disabled={!membershipSelection || mutatingMembership !== null}
                         onClick={() => void handleGrantMembership()}
                       >
-                        {mutatingMembership === membershipSelection ? "Adding…" : "Add membership"}
+                        {mutatingMembership === membershipSelection
+                          ? t("roles.addingMembership")
+                          : t("roles.addMembership")}
                       </Button>
                     </div>
                   )}
@@ -747,11 +770,13 @@ export function RolesPage({ server }: { server: ManagedServer }) {
               </div>
 
               <div>
-                <span className="text-muted-foreground">Isolation &amp; privilege sources</span>
+                <span className="text-muted-foreground">{t("roles.isolationTitle")}</span>
                 <p className="mt-1 leading-relaxed text-muted-foreground">
-                  Effective access includes object ownership, direct grants, inherited roles, and{" "}
-                  <code className="font-mono">PUBLIC</code>. Enable <strong>Strict isolation</strong> in Grant template
-                  to lock a role strictly to one Database &amp; Schema.
+                  {t("roles.isolationDescPrefix")}
+                  <code className="font-mono">PUBLIC</code>
+                  {t("roles.isolationDescMid")}
+                  <strong>{t("roles.isolationDescStrong")}</strong>
+                  {t("roles.isolationDescSuffix")}
                 </p>
               </div>
             </div>
@@ -760,42 +785,48 @@ export function RolesPage({ server }: { server: ManagedServer }) {
             <div className="grid gap-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h3 className="text-sm font-semibold">Effective permissions by database &amp; schema</h3>
-                  <p className="text-xs text-muted-foreground">
-                    Live capabilities computed from PostgreSQL ownership, direct grants, group inheritance, and default
-                    privileges
-                  </p>
+                  <h3 className="text-sm font-semibold">{t("roles.effectiveTitle")}</h3>
+                  <p className="text-xs text-muted-foreground">{t("roles.effectiveSubtitle")}</p>
                 </div>
                 {roleDetailQuery.isFetching && (
-                  <span className="text-xs text-muted-foreground">Refreshing permissions…</span>
+                  <span className="text-xs text-muted-foreground">{t("roles.refreshingPermissions")}</span>
                 )}
               </div>
 
               {selectedRole.isSuperuser ? (
                 <div className="rounded-lg border border-[#d9c99e] bg-[#fdf9ec] p-4 text-xs text-[#6e5314]">
-                  <p className="font-semibold">Unrestricted Cluster Superuser</p>
+                  <p className="font-semibold">{t("roles.superuserCardTitle")}</p>
                   <p className="mt-1">
-                    <strong>{selectedRole.name}</strong> has <code className="font-mono">SUPERUSER</code> enabled and
-                    bypasses all PostgreSQL database, schema, table, and Row-Level Security privilege checks.
+                    <strong>{selectedRole.name}</strong>
+                    {t("roles.superuserCardMid")}
+                    <code className="font-mono">SUPERUSER</code>
+                    {t("roles.superuserCardSuffix")}
                   </p>
                 </div>
               ) : roleDetailQuery.isLoading && databaseAccessGroups.length === 0 ? (
                 <p className="rounded-md border border-border p-4 text-xs text-muted-foreground">
-                  Inspecting effective database, schema, table, sequence, and default privilege capabilities…
+                  {t("roles.inspecting")}
                 </p>
               ) : explicitDbGroups.length === 0 && publicOnlyDbGroups.length === 0 ? (
                 <div className="rounded-md border border-border bg-[#fbfbf9] p-4 text-xs text-muted-foreground">
-                  <strong>{selectedRole.name}</strong> currently has <strong>no access to any database</strong> on this
-                  server. Click <strong>Grant template</strong> above to assign <code className="font-mono">app_owner</code>,{" "}
-                  <code className="font-mono">app_rw</code>, or <code className="font-mono">app_ro</code>.
+                  <strong>{selectedRole.name}</strong>
+                  {t("roles.noAccessMid")}
+                  <strong>{t("roles.noAccessStrong")}</strong>
+                  {t("roles.noAccessAfter")}
+                  <strong>{t("roles.noAccessGrantStrong")}</strong>
+                  {t("roles.noAccessEnd")}
+                  <code className="font-mono">app_owner</code>, <code className="font-mono">app_rw</code>,{" "}
+                  {t("roles.or")} <code className="font-mono">app_ro</code>.
                 </div>
               ) : (
                 <>
                   {explicitDbGroups.length === 0 && (
                     <div className="rounded-md border border-border bg-[#fbfbf9] p-3.5 text-xs text-muted-foreground">
-                      No dedicated application databases or schemas granted yet. Click <strong>Grant template</strong>{" "}
-                      to assign <code className="font-mono">app_owner</code>, <code className="font-mono">app_rw</code>,
-                      or <code className="font-mono">app_ro</code>.
+                      {t("roles.noExplicitPrefix")}
+                      <strong>{t("roles.noAccessGrantStrong")}</strong>
+                      {t("roles.noExplicitMid")}
+                      <code className="font-mono">app_owner</code>, <code className="font-mono">app_rw</code>,{" "}
+                      {t("roles.or")} <code className="font-mono">app_ro</code>.
                     </div>
                   )}
 
@@ -822,13 +853,14 @@ export function RolesPage({ server }: { server: ManagedServer }) {
                         <div>
                           <div className="flex items-center gap-2">
                             <span className="font-semibold text-[#6e5314]">
-                              Default PUBLIC access on other databases ({publicOnlyDbGroups.length})
+                              {t("roles.publicExposure.title", { count: publicOnlyDbGroups.length })}
                             </span>
-                            <Badge variant="warn">PUBLIC open</Badge>
+                            <Badge variant="warn">{t("roles.publicExposure.badge")}</Badge>
                           </div>
                           <p className="mt-0.5 text-[#6e5314]/90">
-                            PostgreSQL allows every login role to connect to these databases because default{" "}
-                            <code className="font-mono">PUBLIC</code> connect has not been revoked on them yet.
+                            {t("roles.publicExposure.descPrefix")}
+                            <code className="font-mono">PUBLIC</code>
+                            {t("roles.publicExposure.descSuffix")}
                           </p>
                         </div>
                       </div>
@@ -847,7 +879,9 @@ export function RolesPage({ server }: { server: ManagedServer }) {
                                   <Badge variant="mono">CONNECT</Badge>
                                   {schemaNames.map((sName) => (
                                     <span key={sName} className="font-mono text-[11px] text-muted-foreground">
-                                      schema <code className="font-mono">{sName}</code> (USAGE via PUBLIC)
+                                      {t("roles.publicExposure.schemaUsage")}
+                                      <code className="font-mono">{sName}</code>
+                                      {t("roles.publicExposure.schemaUsageSuffix")}
                                     </span>
                                   ))}
                                 </div>
@@ -859,7 +893,9 @@ export function RolesPage({ server }: { server: ManagedServer }) {
                                 disabled={lockingPublicDb === pubDb.databaseName}
                                 onClick={() => void handleLockPublicDatabase(pubDb.databaseName)}
                               >
-                                {lockingPublicDb === pubDb.databaseName ? "Locking…" : "Lock PUBLIC connect"}
+                                {lockingPublicDb === pubDb.databaseName
+                                  ? t("roles.publicExposure.locking")
+                                  : t("roles.publicExposure.lockButton")}
                               </Button>
                             </li>
                           );
@@ -875,19 +911,30 @@ export function RolesPage({ server }: { server: ManagedServer }) {
       </div>
 
       {/* Create Role Modal */}
-      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
+      <Dialog
+        open={createOpen}
+        onOpenChange={(open) => {
+          setCreateOpen(open);
+          if (!open) {
+            setShowInitialPassword(false);
+            setPasswordCopied(false);
+          }
+        }}
+      >
         <DialogContent>
           <div>
-            <DialogTitle>Create PostgreSQL user role</DialogTitle>
+            <DialogTitle>{t("roles.createModal.title")}</DialogTitle>
             <DialogDescription className="mt-1">
-              Creates a non-superuser <code className="font-mono text-xs">LOGIN</code> role (authenticated via
-              SCRAM-SHA-256) or a <code className="font-mono text-xs">NOLOGIN</code> group role. Sensitive attributes
-              (SUPERUSER, REPLICATION, BYPASSRLS) are never granted from the Web UI.
+              {t("roles.createModal.desc1")}
+              <code className="font-mono text-xs">LOGIN</code>
+              {t("roles.createModal.desc2")}
+              <code className="font-mono text-xs">NOLOGIN</code>
+              {t("roles.createModal.desc3")}
             </DialogDescription>
           </div>
           <form onSubmit={(e) => void handleCreateRole(e)} className="grid gap-4">
             <div className="field">
-              <Label htmlFor="new-role-name">Role name</Label>
+              <Label htmlFor="new-role-name">{t("roles.createModal.roleNameLabel")}</Label>
               <Input
                 id="new-role-name"
                 value={roleName}
@@ -906,45 +953,86 @@ export function RolesPage({ server }: { server: ManagedServer }) {
                 onCheckedChange={(checked) => {
                   const next = Boolean(checked);
                   setNewRoleCanLogin(next);
-                  if (!next) setInitialPassword("");
+                  if (!next) {
+                    setInitialPassword("");
+                    setShowInitialPassword(false);
+                    setPasswordCopied(false);
+                  }
                 }}
               />
               <span>
-                Allow direct client login (<code className="font-mono">LOGIN</code>) — uncheck for a{" "}
-                <code className="font-mono">NOLOGIN</code> group role
+                {t("roles.createModal.canLoginPrefix")}
+                <code className="font-mono">LOGIN</code>
+                {t("roles.createModal.canLoginMid")}
+                <code className="font-mono">NOLOGIN</code>
+                {t("roles.createModal.canLoginSuffix")}
               </span>
             </Label>
 
             {newRoleCanLogin ? (
               <div className="field">
                 <div className="flex items-center justify-between gap-2">
-                  <Label htmlFor="new-role-pass">Initial password</Label>
+                  <Label htmlFor="new-role-pass">{t("roles.createModal.initialPassword")}</Label>
                   <button
                     type="button"
                     className="text-xs font-semibold text-primary hover:underline"
                     onClick={() => {
                       const generated = generateRandomClientPassword();
                       setInitialPassword(generated);
-                      void navigator.clipboard?.writeText(generated);
+                      setShowInitialPassword(true);
+                      void copyToClipboard(generated).then((ok) => {
+                        if (!ok) return;
+                        setPasswordCopied(true);
+                        window.setTimeout(() => setPasswordCopied(false), 1800);
+                      });
                     }}
                   >
-                    Generate &amp; copy random
+                    {passwordCopied ? t("roles.createModal.generatedAndCopied") : t("roles.createModal.generateRandom")}
                   </button>
                 </div>
-                <Input
-                  id="new-role-pass"
-                  type="password"
-                  value={initialPassword}
-                  onChange={(e) => setInitialPassword(e.target.value)}
-                  placeholder="At least 8 characters (transmitted once)"
-                  autoComplete="new-password"
-                  required
-                />
+                <div className="relative">
+                  <Input
+                    id="new-role-pass"
+                    type={showInitialPassword ? "text" : "password"}
+                    value={initialPassword}
+                    onChange={(e) => setInitialPassword(e.target.value)}
+                    placeholder={t("roles.createModal.passwordPlaceholder")}
+                    className={showInitialPassword ? "pr-10 font-mono" : "pr-10"}
+                    autoComplete="new-password"
+                    required
+                  />
+                  <button
+                    type="button"
+                    aria-label={
+                      showInitialPassword ? t("roles.createModal.hidePassword") : t("roles.createModal.showPassword")
+                    }
+                    aria-pressed={showInitialPassword}
+                    onClick={() => setShowInitialPassword((prev) => !prev)}
+                    className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded p-1 text-muted-foreground hover:text-foreground"
+                  >
+                    {showInitialPassword ? (
+                      <svg viewBox="0 0 24 24" className="size-4" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                        <path d="M17.94 17.94A10.94 10.94 0 0 1 12 20c-7 0-11-8-11-8a21.77 21.77 0 0 1 5.06-5.94" />
+                        <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a21.8 21.8 0 0 1-2.16 3.19" />
+                        <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24" />
+                        <path d="M1 1l22 22" />
+                      </svg>
+                    ) : (
+                      <svg viewBox="0 0 24 24" className="size-4" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                        <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8S1 12 1 12Z" />
+                        <circle cx="12" cy="12" r="3" />
+                      </svg>
+                    )}
+                  </button>
+                </div>
               </div>
             ) : (
               <p className="rounded-md border border-border bg-[#fbfbf9] px-3 py-2 text-xs text-muted-foreground">
-                Group roles (<code className="font-mono">NOLOGIN</code>) cannot accept direct client connections; grant
-                templates to this group and add <code className="font-mono">LOGIN</code> roles as members.
+                {t("roles.createModal.groupNotice1")}
+                <code className="font-mono">NOLOGIN</code>
+                {t("roles.createModal.groupNotice2")}
+                <code className="font-mono">LOGIN</code>
+                {t("roles.createModal.groupNotice3")}
               </p>
             )}
 
@@ -958,9 +1046,9 @@ export function RolesPage({ server }: { server: ManagedServer }) {
             )}
 
             <div className="flex justify-end gap-2 pt-2">
-              <DialogClose render={<Button type="button" variant="ghost" />}>Cancel</DialogClose>
+              <DialogClose render={<Button type="button" variant="ghost" />}>{t("common.cancel")}</DialogClose>
               <Button type="submit" disabled={creating}>
-                {creating ? "Creating…" : "Create role"}
+                {creating ? t("common.creating") : t("roles.createRole")}
               </Button>
             </div>
           </form>
@@ -972,22 +1060,22 @@ export function RolesPage({ server }: { server: ManagedServer }) {
         <DialogContent>
           <div>
             <DialogTitle>
-              Reset password for <span className="font-mono">{selectedRole?.name}</span>
+              {t("roles.resetModal.titlePrefix")}
+              <span className="font-mono">{selectedRole?.name}</span>
             </DialogTitle>
             <DialogDescription className="mt-1">
-              Updates the role&apos;s SCRAM-SHA-256 verifier inside PostgreSQL. Leave blank to generate a one-time random
-              password, or enter a custom password (minimum 8 characters).
+              {t("roles.resetModal.description")}
             </DialogDescription>
           </div>
           <form onSubmit={(e) => void handleResetPassword(e)} className="grid gap-4">
             <div className="field">
-              <Label htmlFor="reset-role-pass">New password (optional)</Label>
+              <Label htmlFor="reset-role-pass">{t("roles.resetModal.newPasswordLabel")}</Label>
               <Input
                 id="reset-role-pass"
                 type="password"
                 value={customResetPassword}
                 onChange={(e) => setCustomResetPassword(e.target.value)}
-                placeholder="Leave blank to auto-generate one-time password"
+                placeholder={t("roles.resetModal.placeholder")}
                 autoComplete="new-password"
               />
             </div>
@@ -1002,13 +1090,13 @@ export function RolesPage({ server }: { server: ManagedServer }) {
             )}
 
             <div className="flex justify-end gap-2 pt-2">
-              <DialogClose render={<Button type="button" variant="ghost" />}>Cancel</DialogClose>
+              <DialogClose render={<Button type="button" variant="ghost" />}>{t("common.cancel")}</DialogClose>
               <Button type="submit" disabled={resetting}>
                 {resetting
-                  ? "Resetting…"
+                  ? t("roles.resetModal.resetting")
                   : customResetPassword.trim()
-                    ? "Set password"
-                    : "Generate & reset password"}
+                    ? t("roles.resetModal.setPassword")
+                    : t("roles.resetModal.generateAndReset")}
               </Button>
             </div>
           </form>
@@ -1020,17 +1108,18 @@ export function RolesPage({ server }: { server: ManagedServer }) {
         <DialogContent size="lg">
           <div>
             <DialogTitle>
-              Apply application role template to <span className="font-mono">{selectedRole?.name}</span>
+              {t("roles.grantModal.titlePrefix")}
+              <span className="font-mono">{selectedRole?.name}</span>
             </DialogTitle>
             <DialogDescription className="mt-1">
-              Choose an isolated single-schema boundary (1 Schema = 1 App) or whole-database boundary (1 DB = 1 App).
+              {t("roles.grantModal.description")}
             </DialogDescription>
           </div>
 
           <form onSubmit={(e) => void handleApplyGrant(e)} className="grid gap-4">
             {/* Step 1: Role Template Selection (3 Cards) */}
             <div className="grid gap-2">
-              <span className="text-xs font-semibold text-muted-foreground">1. Application role responsibility</span>
+              <span className="text-xs font-semibold text-muted-foreground">{t("roles.grantModal.step1")}</span>
               <div className="grid gap-2.5 sm:grid-cols-3">
                 <button
                   type="button"
@@ -1043,10 +1132,12 @@ export function RolesPage({ server }: { server: ManagedServer }) {
                 >
                   <div className="flex items-center justify-between gap-1.5">
                     <span className="font-mono text-xs font-bold">app_owner</span>
-                    <Badge variant={grantTemplate === "app_owner" ? "default" : "mono"}>DDL + Owner</Badge>
+                    <Badge variant={grantTemplate === "app_owner" ? "default" : "mono"}>
+                      {t("roles.grantModal.ownerBadge")}
+                    </Badge>
                   </div>
                   <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
-                    Owns the target Schema (or DB). Creates &amp; alters tables, indexes, views, and sequences.
+                    {t("roles.grantModal.ownerDesc")}
                   </p>
                 </button>
 
@@ -1061,11 +1152,14 @@ export function RolesPage({ server }: { server: ManagedServer }) {
                 >
                   <div className="flex items-center justify-between gap-1.5">
                     <span className="font-mono text-xs font-bold">app_rw</span>
-                    <Badge variant={grantTemplate === "app_rw" ? "default" : "mono"}>DML Only</Badge>
+                    <Badge variant={grantTemplate === "app_rw" ? "default" : "mono"}>
+                      {t("roles.grantModal.rwBadge")}
+                    </Badge>
                   </div>
                   <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
-                    Reads &amp; writes table data and uses sequences. <strong>No DDL</strong> (cannot create/drop
-                    tables).
+                    {t("roles.grantModal.rwDescPrefix")}
+                    <strong>{t("roles.grantModal.rwDescStrong")}</strong>
+                    {t("roles.grantModal.rwDescSuffix")}
                   </p>
                 </button>
 
@@ -1080,11 +1174,14 @@ export function RolesPage({ server }: { server: ManagedServer }) {
                 >
                   <div className="flex items-center justify-between gap-1.5">
                     <span className="font-mono text-xs font-bold">app_ro</span>
-                    <Badge variant={grantTemplate === "app_ro" ? "default" : "mono"}>SELECT Only</Badge>
+                    <Badge variant={grantTemplate === "app_ro" ? "default" : "mono"}>
+                      {t("roles.grantModal.roBadge")}
+                    </Badge>
                   </div>
                   <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
-                    Read-only <code className="font-mono">SELECT</code> on tables, views, and sequences. No writes or
-                    DDL.
+                    {t("roles.grantModal.roDescPrefix")}
+                    <code className="font-mono">SELECT</code>
+                    {t("roles.grantModal.roDescSuffix")}
                   </p>
                 </button>
               </div>
@@ -1093,7 +1190,7 @@ export function RolesPage({ server }: { server: ManagedServer }) {
             {/* Step 2: Target Database & Scope (Single Schema vs Whole DB) */}
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="field">
-                <Label htmlFor="grant-db">2. Target database</Label>
+                <Label htmlFor="grant-db">{t("roles.grantModal.step2Db")}</Label>
                 <Select
                   value={grantDbName}
                   onValueChange={(v) => {
@@ -1119,7 +1216,7 @@ export function RolesPage({ server }: { server: ManagedServer }) {
               </div>
 
               <div className="field">
-                <Label htmlFor="grant-schema">Target boundary (Schema vs Whole DB)</Label>
+                <Label htmlFor="grant-schema">{t("roles.grantModal.targetBoundary")}</Label>
                 <Select
                   value={grantSchemaSelection}
                   onValueChange={(v) => {
@@ -1129,9 +1226,11 @@ export function RolesPage({ server }: { server: ManagedServer }) {
                   <SelectTrigger id="grant-schema">
                     <SelectValue>
                       {(val: string | null) => {
-                        if (val === WHOLE_DB_VALUE) return "All user schemas (1 DB = 1 App)";
-                        if (val === NEW_SCHEMA_VALUE) return "+ Create new app schema…";
-                        return val ? `Schema: ${val} (1 Schema = 1 App)` : "Select scope";
+                        if (val === WHOLE_DB_VALUE) return t("roles.grantModal.wholeDbOption");
+                        if (val === NEW_SCHEMA_VALUE) return t("roles.grantModal.newSchemaOption");
+                        return val
+                          ? t("roles.grantModal.singleSchemaValue", { name: val })
+                          : t("roles.grantModal.selectScope");
                       }}
                     </SelectValue>
                   </SelectTrigger>
@@ -1139,16 +1238,16 @@ export function RolesPage({ server }: { server: ManagedServer }) {
                     {availableSchemas.map((s) => (
                       <SelectItem key={s.name} value={s.name}>
                         <span className="font-mono">{s.name}</span>
-                        <span className="text-xs text-muted-foreground">Single schema</span>
+                        <span className="text-xs text-muted-foreground">{t("roles.grantModal.singleSchemaTag")}</span>
                       </SelectItem>
                     ))}
                     {grantTemplate === "app_owner" && (
                       <SelectItem value={NEW_SCHEMA_VALUE}>
-                        <span className="font-semibold text-primary">+ Create new app schema…</span>
+                        <span className="font-semibold text-primary">{t("roles.grantModal.newSchemaOption")}</span>
                       </SelectItem>
                     )}
                     <SelectItem value={WHOLE_DB_VALUE}>
-                      <span className="font-semibold">All user schemas (Whole DB)</span>
+                      <span className="font-semibold">{t("roles.grantModal.wholeDbItem")}</span>
                     </SelectItem>
                   </SelectContent>
                 </Select>
@@ -1157,7 +1256,7 @@ export function RolesPage({ server }: { server: ManagedServer }) {
 
             {isCreatingNewSchema && (
               <div className="field">
-                <Label htmlFor="new-app-schema-name">New application schema name</Label>
+                <Label htmlFor="new-app-schema-name">{t("roles.grantModal.newSchemaLabel")}</Label>
                 <Input
                   id="new-app-schema-name"
                   value={newSchemaInput}
@@ -1180,10 +1279,16 @@ export function RolesPage({ server }: { server: ManagedServer }) {
                   className="mt-0.5"
                 />
                 <span>
-                  <strong>Strict database &amp; schema isolation</strong> — revokes default{" "}
-                  <code className="font-mono">PUBLIC</code> connect on <code className="font-mono">{grantDbName}</code>{" "}
-                  and <code className="font-mono">PUBLIC</code> access on <code className="font-mono">public</code>{" "}
-                  schema so roles cannot cross into other databases or schemas
+                  <strong>{t("roles.grantModal.strictTitle")}</strong>
+                  {t("roles.grantModal.strictDesc1")}
+                  <code className="font-mono">PUBLIC</code>
+                  {t("roles.grantModal.strictDesc2")}
+                  <code className="font-mono">{grantDbName}</code>
+                  {t("roles.grantModal.strictDesc3")}
+                  <code className="font-mono">PUBLIC</code>
+                  {t("roles.grantModal.strictDesc4")}
+                  <code className="font-mono">public</code>
+                  {t("roles.grantModal.strictDesc5")}
                 </span>
               </Label>
 
@@ -1196,11 +1301,14 @@ export function RolesPage({ server }: { server: ManagedServer }) {
                     className="mt-0.5"
                   />
                   <span>
-                    <strong>Auto-bind role default search_path</strong> — sets{" "}
+                    <strong>{t("roles.grantModal.searchPathTitle")}</strong>
+                    {t("roles.grantModal.searchPathDesc1")}
                     <code className="font-mono">
                       search_path = &quot;{effectiveSchemaName || "schema"}&quot;, pg_catalog
-                    </code>{" "}
-                    on <code className="font-mono">{grantDbName}</code> (zero-config for ORMs)
+                    </code>
+                    {t("roles.grantModal.searchPathDesc2")}
+                    <code className="font-mono">{grantDbName}</code>
+                    {t("roles.grantModal.searchPathDesc3")}
                   </span>
                 </Label>
               )}
@@ -1215,21 +1323,26 @@ export function RolesPage({ server }: { server: ManagedServer }) {
                       className="mt-0.5"
                     />
                     <span>
-                      <strong>Inherit future objects automatically</strong> — configures{" "}
-                      <code className="font-mono">ALTER DEFAULT PRIVILEGES</code> for future tables &amp; sequences
+                      <strong>{t("roles.grantModal.defaultsTitle")}</strong>
+                      {t("roles.grantModal.defaultsDesc1")}
+                      <code className="font-mono">ALTER DEFAULT PRIVILEGES</code>
+                      {t("roles.grantModal.defaultsDesc2")}
                     </span>
                   </Label>
 
                   {includeDefaults && (
                     <div className="flex flex-wrap items-center gap-2 pl-6">
-                      <span className="text-muted-foreground">When objects are created by (usually app_owner):</span>
+                      <span className="text-muted-foreground">{t("roles.grantModal.creatorRoleLabel")}</span>
                       <Select
                         value={defaultCreatorRole}
                         onValueChange={(v) => {
                           if (v) setDefaultCreatorRole(v);
                         }}
                       >
-                        <SelectTrigger className="h-7 w-44 bg-card font-mono text-xs" aria-label="Object creator role">
+                        <SelectTrigger
+                          className="h-7 w-44 bg-card font-mono text-xs"
+                          aria-label={t("roles.grantModal.creatorRoleAria")}
+                        >
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
@@ -1249,8 +1362,9 @@ export function RolesPage({ server }: { server: ManagedServer }) {
             {/* Live Expanded SQL Manifest */}
             <div className="min-w-0 rounded-md border border-border bg-[#fbfbf9] p-3.5">
               <p className="mb-2 text-xs font-semibold text-muted-foreground">
-                Expanded SQL manifest (
-                {isWholeDbScope ? `${grantDbName}.*` : `${grantDbName}.${effectiveSchemaName || "?"}`}):
+                {t("roles.grantModal.manifestTitle", {
+                  target: isWholeDbScope ? `${grantDbName}.*` : `${grantDbName}.${effectiveSchemaName || "?"}`,
+                })}
               </p>
               <pre className="max-h-44 overflow-auto font-mono text-[11px] leading-relaxed text-foreground">
                 {previewManifestLines.join("\n")}
@@ -1267,12 +1381,12 @@ export function RolesPage({ server }: { server: ManagedServer }) {
             )}
 
             <div className="flex justify-end gap-2 pt-1">
-              <DialogClose render={<Button type="button" variant="ghost" />}>Cancel</DialogClose>
+              <DialogClose render={<Button type="button" variant="ghost" />}>{t("common.cancel")}</DialogClose>
               <Button
                 type="submit"
                 disabled={granting || !grantDbName || (!isWholeDbScope && !effectiveSchemaName)}
               >
-                {granting ? "Applying template…" : "Execute grant manifest"}
+                {granting ? t("roles.grantModal.applying") : t("roles.grantModal.executeManifest")}
               </Button>
             </div>
           </form>
@@ -1460,16 +1574,19 @@ function buildDatabaseAccessGroups(
   return result;
 }
 
-function summarizeSchemaPosture(schema: MergedSchemaAccess): {
+function summarizeSchemaPosture(
+  schema: MergedSchemaAccess,
+  t: (key: string) => string,
+): {
   label: string;
   tone: "ok" | "default" | "neutral" | "warn";
   description: string;
 } {
   if (schema.isOwner) {
     return {
-      label: "app_owner · Schema Owner",
+      label: t("roles.accessCard.posture.ownerLabel"),
       tone: "ok",
-      description: "Full DDL (create/alter/drop tables, indexes, views, sequences) + full data read/write",
+      description: t("roles.accessCard.posture.ownerDesc"),
     };
   }
   const hasCreate = schema.privileges.includes("CREATE");
@@ -1489,36 +1606,38 @@ function summarizeSchemaPosture(schema: MergedSchemaAccess): {
 
   if (hasCreate) {
     return {
-      label: "DDL + Schema Create",
+      label: t("roles.accessCard.posture.createLabel"),
       tone: "ok",
-      description: "Can create new objects in this schema" + (hasWrite ? " and read/write data" : ""),
+      description: hasWrite
+        ? t("roles.accessCard.posture.createDescWithWrite")
+        : t("roles.accessCard.posture.createDesc"),
     };
   }
   if (hasWrite) {
     return {
-      label: "app_rw · Read-Write Data",
+      label: t("roles.accessCard.posture.rwLabel"),
       tone: "default",
-      description: "Can SELECT, INSERT, UPDATE, DELETE rows and use sequences (DDL blocked)",
+      description: t("roles.accessCard.posture.rwDesc"),
     };
   }
   if (hasRead) {
     return {
-      label: "app_ro · Read-Only Query",
+      label: t("roles.accessCard.posture.roLabel"),
       tone: "neutral",
-      description: "Can SELECT from tables & views (writes and DDL blocked)",
+      description: t("roles.accessCard.posture.roDesc"),
     };
   }
   if (schema.sources.length === 1 && schema.sources[0] === "PUBLIC") {
     return {
-      label: "PUBLIC schema visibility",
+      label: t("roles.accessCard.posture.publicLabel"),
       tone: "warn",
-      description: "Default PUBLIC USAGE only — cannot read tables unless explicitly granted",
+      description: t("roles.accessCard.posture.publicDesc"),
     };
   }
   return {
-    label: "Schema lookup (USAGE)",
+    label: t("roles.accessCard.posture.usageLabel"),
     tone: "neutral",
-    description: "Can resolve objects in this schema; grant table or default privileges to read/write rows",
+    description: t("roles.accessCard.posture.usageDesc"),
   };
 }
 
@@ -1539,6 +1658,7 @@ function DatabaseAccessCard({
   onRevokeGrant: (grant: RoleGrantItem) => void;
   onLockPublicDb: (dbName: string) => void;
 }) {
+  const { t } = useTranslation();
   const hasPublicConnect = group.dbSources.includes("PUBLIC");
 
   return (
@@ -1547,10 +1667,10 @@ function DatabaseAccessCard({
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-[#fbfbf9] px-4 py-3">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-semibold text-muted-foreground">Database</span>
+            <span className="text-xs font-semibold text-muted-foreground">{t("roles.accessCard.databaseLabel")}</span>
             <span className="font-mono text-base font-bold text-foreground">{group.databaseName}</span>
             {group.isDbOwner ? (
-              <Badge variant="ok">DATABASE OWNER</Badge>
+              <Badge variant="ok">{t("roles.accessCard.dbOwnerBadge")}</Badge>
             ) : (
               group.dbPrivileges.map((p) => (
                 <Badge key={p} variant="mono">
@@ -1565,7 +1685,7 @@ function DatabaseAccessCard({
 
           {group.boundSettings.length > 0 && (
             <p className="mt-1 font-mono text-[11px] text-primary">
-              Default session setting: {group.boundSettings.join(" · ")}
+              {t("roles.accessCard.defaultSessionSetting", { settings: group.boundSettings.join(" · ") })}
             </p>
           )}
         </div>
@@ -1578,9 +1698,11 @@ function DatabaseAccessCard({
               size="xs"
               disabled={lockingPublicDb === group.databaseName}
               onClick={() => onLockPublicDb(group.databaseName)}
-              title="Revoke CONNECT FROM PUBLIC on this database"
+              title={t("roles.accessCard.lockPublicTitle")}
             >
-              {lockingPublicDb === group.databaseName ? "Locking…" : "Lock PUBLIC connect"}
+              {lockingPublicDb === group.databaseName
+                ? t("roles.publicExposure.locking")
+                : t("roles.publicExposure.lockButton")}
             </Button>
           )}
           {group.directDbGrant && !group.isDbOwner && (
@@ -1592,7 +1714,9 @@ function DatabaseAccessCard({
               disabled={revokingGrantId === group.directDbGrant.id}
               onClick={() => onRevokeGrant(group.directDbGrant!)}
             >
-              {revokingGrantId === group.directDbGrant.id ? "Revoking…" : "Revoke DB connect"}
+              {revokingGrantId === group.directDbGrant.id
+                ? t("roles.accessCard.revoking")
+                : t("roles.accessCard.revokeDbConnect")}
             </Button>
           )}
         </div>
@@ -1603,7 +1727,8 @@ function DatabaseAccessCard({
         <div className="border-b border-border bg-accent/25 px-4 py-2.5 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="font-semibold text-foreground">
-              Database-wide future objects (<code className="font-mono">DEFAULT PRIVILEGES</code>):
+              {t("roles.accessCard.dbWideDefaultsPrefix")}
+              <code className="font-mono">DEFAULT PRIVILEGES</code>):
             </span>
             <div className="flex flex-wrap items-center gap-2">
               {group.dbWideDefaults.map((def) => (
@@ -1612,14 +1737,18 @@ function DatabaseAccessCard({
                   className="inline-flex items-center gap-1.5 rounded border border-border bg-card px-2 py-0.5 font-mono text-[11px]"
                 >
                   <span>
-                    future {def.objectKind?.toLowerCase()} by {def.creatorRole}: {def.privileges.join(", ")}
+                    {t("roles.accessCard.futureBy", {
+                      kind: def.objectKind?.toLowerCase() ?? "",
+                      creator: def.creatorRole ?? "",
+                      privileges: def.privileges.join(", "),
+                    })}
                   </span>
                   {def.source === "direct" && (
                     <button
                       type="button"
                       onClick={() => onRevokeGrant(def)}
                       className="text-destructive hover:underline"
-                      title="Revoke default privilege"
+                      title={t("roles.accessCard.revokeDefaultTitle")}
                     >
                       ×
                     </button>
@@ -1634,13 +1763,14 @@ function DatabaseAccessCard({
       {/* Per-Schema Capabilities inside this Database */}
       {group.schemas.length === 0 ? (
         <p className="px-4 py-3.5 text-xs text-muted-foreground">
-          Can connect to <code className="font-mono">{group.databaseName}</code>, but has no access to any schema inside
-          it.
+          {t("roles.accessCard.noSchemaAccessPrefix")}
+          <code className="font-mono">{group.databaseName}</code>
+          {t("roles.accessCard.noSchemaAccessSuffix")}
         </p>
       ) : (
         <div className="divide-y divide-border">
           {group.schemas.map((schema) => {
-            const posture = summarizeSchemaPosture(schema);
+            const posture = summarizeSchemaPosture(schema, t);
             const expandKey = `${group.databaseName}:${schema.schemaName}`;
             const isExpanded = Boolean(expandedSchemas[expandKey]);
             const tableCount = schema.objects.filter((o) => o.scope === "TABLE").length;
@@ -1653,7 +1783,7 @@ function DatabaseAccessCard({
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-muted-foreground">Schema</span>
+                      <span className="text-muted-foreground">{t("roles.accessCard.schemaLabel")}</span>
                       <span className="font-mono text-sm font-bold text-foreground">{schema.schemaName}</span>
                       <Badge variant={posture.tone}>{posture.label}</Badge>
                       {!schema.isOwner &&
@@ -1678,7 +1808,9 @@ function DatabaseAccessCard({
                       disabled={revokingGrantId === schema.directSchemaGrant.id}
                       onClick={() => onRevokeGrant(schema.directSchemaGrant!)}
                     >
-                      {revokingGrantId === schema.directSchemaGrant.id ? "Revoking…" : "Revoke schema"}
+                      {revokingGrantId === schema.directSchemaGrant.id
+                        ? t("roles.accessCard.revoking")
+                        : t("roles.accessCard.revokeSchema")}
                     </Button>
                   )}
                 </div>
@@ -1686,14 +1818,19 @@ function DatabaseAccessCard({
                 {/* Schema-scoped Default Privileges */}
                 {schema.defaultPrivileges.length > 0 && (
                   <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-                    <span className="text-[11px] font-medium text-muted-foreground">Auto-inherited future objects:</span>
+                    <span className="text-[11px] font-medium text-muted-foreground">
+                      {t("roles.accessCard.autoInherited")}
+                    </span>
                     {schema.defaultPrivileges.map((def) => (
                       <span
                         key={def.id}
                         className="inline-flex items-center gap-1.5 rounded border border-border bg-[#fbfbf9] px-2 py-0.5 font-mono text-[11px]"
                       >
                         <span>
-                          future {def.objectKind?.toLowerCase()} (by {def.creatorRole}):{" "}
+                          {t("roles.accessCard.futureInSchema", {
+                            kind: def.objectKind?.toLowerCase() ?? "",
+                            creator: def.creatorRole ?? "",
+                          })}{" "}
                           <strong>{def.privileges.join(", ")}</strong>
                         </span>
                         {def.source === "direct" && (
@@ -1702,7 +1839,7 @@ function DatabaseAccessCard({
                             onClick={() => onRevokeGrant(def)}
                             disabled={revokingGrantId === def.id}
                             className="ml-0.5 text-muted-foreground hover:text-destructive"
-                            aria-label={`Revoke default privileges on ${def.objectKind}`}
+                            aria-label={t("roles.accessCard.revokeDefaultAria", { kind: def.objectKind ?? "" })}
                           >
                             ×
                           </button>
@@ -1720,12 +1857,12 @@ function DatabaseAccessCard({
                       onClick={() => onToggleSchemaObjects(expandKey)}
                       className="inline-flex items-center gap-1.5 font-semibold text-primary hover:underline"
                     >
-                      <span>{isExpanded ? "▾ Hide" : "▸ Show"} existing objects</span>
+                      <span>{isExpanded ? t("roles.accessCard.hideObjects") : t("roles.accessCard.showObjects")}</span>
                       <span className="font-mono text-[11px] font-normal text-muted-foreground">
                         ({[
-                          tableCount > 0 ? `${tableCount} table${tableCount > 1 ? "s" : ""}` : null,
-                          viewCount > 0 ? `${viewCount} view${viewCount > 1 ? "s" : ""}` : null,
-                          seqCount > 0 ? `${seqCount} sequence${seqCount > 1 ? "s" : ""}` : null,
+                          tableCount > 0 ? t("roles.accessCard.tableCount", { count: tableCount }) : null,
+                          viewCount > 0 ? t("roles.accessCard.viewCount", { count: viewCount }) : null,
+                          seqCount > 0 ? t("roles.accessCard.seqCount", { count: seqCount }) : null,
                         ]
                           .filter(Boolean)
                           .join(", ")}
@@ -1738,11 +1875,11 @@ function DatabaseAccessCard({
                         <table className="w-full border-collapse text-left text-xs">
                           <thead>
                             <tr className="border-b border-border bg-[#fbfbf9] text-muted-foreground">
-                              <th className="px-3 py-2">Type</th>
-                              <th className="px-3 py-2">Object</th>
-                              <th className="px-3 py-2">Effective privileges</th>
-                              <th className="px-3 py-2">Source</th>
-                              <th className="px-3 py-2 text-right">Action</th>
+                              <th className="px-3 py-2">{t("roles.accessCard.colType")}</th>
+                              <th className="px-3 py-2">{t("roles.accessCard.colObject")}</th>
+                              <th className="px-3 py-2">{t("roles.accessCard.colEffectivePrivileges")}</th>
+                              <th className="px-3 py-2">{t("roles.accessCard.colSource")}</th>
+                              <th className="px-3 py-2 text-right">{t("roles.accessCard.colAction")}</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-border">
@@ -1753,7 +1890,7 @@ function DatabaseAccessCard({
                                 <td className="px-3 py-2">
                                   <div className="flex flex-wrap gap-1">
                                     {obj.isOwner ? (
-                                      <Badge variant="ok">OWNER (ALL)</Badge>
+                                      <Badge variant="ok">{t("roles.accessCard.ownerAllBadge")}</Badge>
                                     ) : (
                                       obj.privileges.map((p) => (
                                         <Badge key={p} variant="mono">
@@ -1780,11 +1917,15 @@ function DatabaseAccessCard({
                                       disabled={revokingGrantId === obj.directGrant.id}
                                       onClick={() => onRevokeGrant(obj.directGrant!)}
                                     >
-                                      {revokingGrantId === obj.directGrant.id ? "Revoking…" : "Revoke"}
+                                      {revokingGrantId === obj.directGrant.id
+                                        ? t("roles.accessCard.revoking")
+                                        : t("roles.accessCard.revoke")}
                                     </Button>
                                   ) : (
                                     <span className="text-[11px] text-muted-foreground">
-                                      {obj.isOwner ? "via ownership" : `via ${obj.sources.join(", ")}`}
+                                      {obj.isOwner
+                                        ? t("roles.accessCard.viaOwnership")
+                                        : t("roles.accessCard.viaSources", { sources: obj.sources.join(", ") })}
                                     </span>
                                   )}
                                 </td>
@@ -1806,14 +1947,15 @@ function DatabaseAccessCard({
 }
 
 function SourcePill({ source }: { source: RoleGrantItem["source"] }) {
+  const { t } = useTranslation();
   switch (source) {
     case "owner":
-      return <Badge variant="ok">owner</Badge>;
+      return <Badge variant="ok">{t("roles.accessCard.sourceOwner")}</Badge>;
     case "direct":
-      return <Badge variant="default">direct</Badge>;
+      return <Badge variant="default">{t("roles.accessCard.sourceDirect")}</Badge>;
     case "inherited":
-      return <Badge variant="neutral">inherited</Badge>;
+      return <Badge variant="neutral">{t("roles.accessCard.sourceInherited")}</Badge>;
     case "PUBLIC":
-      return <Badge variant="warn">PUBLIC</Badge>;
+      return <Badge variant="warn">{t("roles.accessCard.sourcePublic")}</Badge>;
   }
 }

@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -89,11 +89,29 @@ function waitForContainerPostgres(
 }
 
 export default async function globalSetup() {
+  const collectCoverage = process.env.PGONE_E2E_COVERAGE === "1";
+  if (collectCoverage) {
+    const covDir = join(repoRoot, ".coverage", "e2e-v8");
+    await rm(covDir, { recursive: true, force: true });
+    await mkdir(covDir, { recursive: true });
+  }
+
   if (!process.env.PGONE_SKIP_WEB_BUILD) {
-    execFileSync("pnpm", ["--dir", "web", "build"], {
-      cwd: repoRoot,
-      stdio: "inherit",
-    });
+    if (collectCoverage) {
+      execFileSync("pnpm", ["--dir", "web", "run", "typecheck"], {
+        cwd: repoRoot,
+        stdio: "inherit",
+      });
+      execFileSync("pnpm", ["--dir", "web", "exec", "vite", "build", "--sourcemap"], {
+        cwd: repoRoot,
+        stdio: "inherit",
+      });
+    } else {
+      execFileSync("pnpm", ["--dir", "web", "build"], {
+        cwd: repoRoot,
+        stdio: "inherit",
+      });
+    }
   }
 
   const binDir = await mkdtemp(join(tmpdir(), "pgone-e2e-bin-"));

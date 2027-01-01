@@ -1,4 +1,5 @@
 import { lazy, Suspense } from "react";
+import { useTranslation } from "react-i18next";
 import { Navigate, Outlet, Route, Routes, useMatch, useNavigate } from "react-router";
 import { Button } from "@/shared/ui/button";
 import { AuthPage } from "../features/auth/AuthPage";
@@ -39,6 +40,7 @@ const ServerHistoryPage = lazy(() =>
 );
 
 export function AppRouter() {
+  const { t } = useTranslation();
   const session = useSession();
   const updateSession = useUpdateSession();
   const current = session.data;
@@ -64,7 +66,7 @@ export function AppRouter() {
   if (!current) {
     return (
       <Shell authenticated={false}>
-        <Panel title={session.isError ? "Could not connect" : "Loading PGOne"}>
+        <Panel title={session.isError ? t("nav.bootstrap.connectErrorTitle") : t("nav.bootstrap.loadingTitle")}>
           {session.isError ? (
             <>
               <p className="error" role="alert">
@@ -77,12 +79,12 @@ export function AppRouter() {
                   disabled={session.isFetching}
                   onClick={() => void session.refetch()}
                 >
-                  {session.isFetching ? "Connecting…" : "Try again"}
+                  {session.isFetching ? t("nav.bootstrap.connecting") : t("common.tryAgain")}
                 </Button>
               </div>
             </>
           ) : (
-            <p role="status">Checking the application session.</p>
+            <p role="status">{t("nav.bootstrap.checkingSession")}</p>
           )}
         </Panel>
       </Shell>
@@ -104,7 +106,7 @@ export function AppRouter() {
   if (current.authenticated && (serversLoading || serversError)) {
     return (
       <Shell authenticated={true} username={current.username} onSignOut={() => void handleSignOut()}>
-        <Panel title={serversError ? "Could not load PostgreSQL servers" : "Loading servers"}>
+        <Panel title={serversError ? t("nav.bootstrap.loadServersErrorTitle") : t("nav.bootstrap.loadingServersTitle")}>
           {serversError ? (
             <>
               <p className="error" role="alert">
@@ -112,12 +114,12 @@ export function AppRouter() {
               </p>
               <div className="mt-5">
                 <Button type="button" className="min-h-11" onClick={() => void refetchServers()}>
-                  Retry
+                  {t("common.retry")}
                 </Button>
               </div>
             </>
           ) : (
-            <p role="status">Loading registered PostgreSQL servers…</p>
+            <p role="status">{t("nav.bootstrap.loadingServersMessage")}</p>
           )}
         </Panel>
       </Shell>
@@ -141,7 +143,7 @@ export function AppRouter() {
       serverCount={servers.length}
       showServerNav={current.authenticated && Boolean(routeServer)}
     >
-      <Suspense fallback={<div className="w-full text-sm text-muted-foreground">Loading module…</div>}>
+      <Suspense fallback={<div className="w-full text-sm text-muted-foreground">{t("common.loadingModule")}</div>}>
         <Routes>
           <Route
             path="/setup"

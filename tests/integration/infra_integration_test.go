@@ -11,9 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hstarorg/pg-one/internal/data/postgres"
 	"github.com/hstarorg/pg-one/internal/infra/pgbackrest"
 	"github.com/hstarorg/pg-one/internal/infra/secretbox"
 	"github.com/hstarorg/pg-one/internal/infra/sqlguard"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestSecretboxKeyParsingAndSealOpenIntegration(t *testing.T) {
@@ -154,6 +156,12 @@ func TestSQLGuardValidateReadOnlySelectIntegration(t *testing.T) {
 		{name: "unterminated string literal", sql: "SELECT 'broken", wantCode: "syntax_error"},
 		{name: "unterminated block comment", sql: "SELECT /* broken", wantCode: "syntax_error"},
 		{name: "unterminated dollar string", sql: "SELECT $body$broken", wantCode: "syntax_error"},
+		{name: "parenthesized INSERT subquery", sql: "SELECT * FROM (INSERT INTO public.orders VALUES (1) RETURNING *) t", wantCode: "read_only_violation"},
+		{name: "parenthesized MERGE subquery", sql: "SELECT * FROM (MERGE INTO public.orders USING src ON true WHEN MATCHED THEN DELETE) t", wantCode: "read_only_violation"},
+		{name: "parenthesized DELETE subquery", sql: "SELECT * FROM (DELETE FROM public.orders RETURNING *) t", wantCode: "read_only_violation"},
+		{name: "parenthesized DELETE ONLY subquery", sql: "SELECT * FROM (DELETE ONLY public.orders RETURNING *) t", wantCode: "read_only_violation"},
+		{name: "parenthesized UPDATE subquery", sql: "SELECT * FROM (UPDATE public.orders SET status = 'x' RETURNING *) t", wantCode: "read_only_violation"},
+		{name: "nested parenthesized UPDATE subquery", sql: "SELECT * FROM ((UPDATE public.orders SET status = 'x' RETURNING *)) t", wantCode: "read_only_violation"},
 	}
 
 	for _, tc := range rejectedCases {
@@ -203,6 +211,21 @@ func TestSQLGuardCredentialsAndBatchReviewIntegration(t *testing.T) {
 		if !resTx.HasErrors {
 			t.Fatalf("expected explicit BEGIN/COMMIT to produce blocking error")
 		}
+		for _, txSQL := range []string{
+			"START TRANSACTION;",
+			"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;",
+			"SAVEPOINT sp1;",
+			"RELEASE SAVEPOINT sp1;",
+			"ROLLBACK;",
+			"ABORT;",
+		} {
+			if r := sqlguard.SplitAndReviewTicketSQL(txSQL, "DML", "single_tx"); !r.HasErrors {
+				t.Fatalf("expected tx control %q to produce error", txSQL)
+			}
+		}
+		if r := sqlguard.SplitAndReviewTicketSQL("VACUUM public.orders;", "DDL", "autocommit"); !r.HasErrors {
+			t.Fatalf("expected VACUUM to produce error")
+		}
 		resDb := sqlguard.SplitAndReviewTicketSQL("CREATE DATABASE rogue_db;", "DDL", "single_tx")
 		if !resDb.HasErrors {
 			t.Fatalf("expected CREATE DATABASE to produce blocking error")
@@ -215,7 +238,10 @@ func TestSQLGuardCredentialsAndBatchReviewIntegration(t *testing.T) {
 			"RESET ROLE;",
 			"SET SESSION AUTHORIZATION postgres;",
 			`SET "session_authorization" TO DEFAULT;`,
+			`RESET SESSION AUTHORIZATION;`,
 			`SELECT set_config('role', 'none', false);`,
+			`SELECT set_config(E'role', 'none', false);`,
+			`SELECT set_config($$role$$, 'none', false);`,
 			`SELECT set_config('ro' || 'le', 'none', false);`,
 			`DO $$ BEGIN RESET ROLE; DELETE FROM public.orders WHERE id = 1; END $$;`,
 			`DO $$ BEGIN PERFORM set_config('role', 'none', false); END $$;`,
@@ -245,7 +271,7 @@ func TestSQLGuardCredentialsAndBatchReviewIntegration(t *testing.T) {
 		}
 	})
 
-	t.Run("flags unscoped UPDATE/DELETE and DROP/TRUNCATE as warnings requiring confirmation", func(t *testing.T) {
+	t.Run("flags unscoped UPDATE/DELETE, DROP/TRUNCATE, ADD COLUMN NOT NULL, kind mismatch, and standard CREATE INDEX", func(t *testing.T) {
 		resUnscoped := sqlguard.SplitAndReviewTicketSQL("DELETE FROM public.temp_logs;", "DML", "single_tx")
 		if resUnscoped.HasErrors || !resUnscoped.RequiresConfirm {
 			t.Fatalf("expected unscoped DELETE to require confirmation, got: %+v", resUnscoped)
@@ -253,6 +279,52 @@ func TestSQLGuardCredentialsAndBatchReviewIntegration(t *testing.T) {
 		resDrop := sqlguard.SplitAndReviewTicketSQL("DROP TABLE IF EXISTS public.legacy_items;", "DDL", "single_tx")
 		if resDrop.HasErrors || !resDrop.RequiresConfirm {
 			t.Fatalf("expected DROP TABLE to require confirmation, got: %+v", resDrop)
+		}
+		resNotNull := sqlguard.SplitAndReviewTicketSQL("ALTER TABLE public.orders ADD COLUMN sku text NOT NULL;", "DDL", "single_tx")
+		if resNotNull.HasErrors || !resNotNull.RequiresConfirm {
+			t.Fatalf("expected ADD COLUMN NOT NULL without DEFAULT to warn, got: %+v", resNotNull)
+		}
+		resWithDefault := sqlguard.SplitAndReviewTicketSQL("ALTER TABLE public.orders ADD COLUMN sku text NOT NULL DEFAULT 'none';", "DDL", "single_tx")
+		if resWithDefault.HasErrors || resWithDefault.HasWarnings {
+			t.Fatalf("expected ADD COLUMN NOT NULL WITH DEFAULT to pass cleanly, got: %+v", resWithDefault)
+		}
+		resStdIdx := sqlguard.SplitAndReviewTicketSQL("CREATE UNIQUE INDEX idx_orders_sku ON public.orders (sku);", "DDL", "single_tx")
+		if resStdIdx.HasErrors || len(resStdIdx.Findings) == 0 || resStdIdx.Findings[0].RuleID != "pg.ddl.prefer-index-concurrently" {
+			t.Fatalf("expected standard CREATE UNIQUE INDEX info finding, got: %+v", resStdIdx)
+		}
+		resMismatch1 := sqlguard.SplitAndReviewTicketSQL("CREATE TABLE public.tmp_x (id int);", "DML", "single_tx")
+		if !resMismatch1.HasWarnings {
+			t.Fatalf("expected DDL inside DML warning, got: %+v", resMismatch1)
+		}
+		resMismatch2 := sqlguard.SplitAndReviewTicketSQL("INSERT INTO public.orders (id) VALUES (1);", "DDL", "single_tx")
+		if !resMismatch2.HasWarnings {
+			t.Fatalf("expected DML inside DDL warning, got: %+v", resMismatch2)
+		}
+	})
+
+	t.Run("maps PostgreSQL SQLSTATE errors via DescribePgError", func(t *testing.T) {
+		for _, tc := range []struct {
+			sqlState string
+			wantCode string
+			wantHTTP int
+		}{
+			{"42P04", "duplicate_database", 409},
+			{"42P06", "duplicate_schema", 409},
+			{"42710", "duplicate_role", 409},
+			{"42501", "insufficient_privilege", 403},
+			{"42704", "undefined_object", 400},
+			{"3D000", "database_not_found", 404},
+			{"42P01", "relation_not_found", 404},
+			{"57014", "query_timeout", 504},
+			{"22P02", "postgres_error", 422},
+		} {
+			code, status, msg := postgres.DescribePgError(&pgconn.PgError{Code: tc.sqlState, Message: "detail"})
+			if code != tc.wantCode || status != tc.wantHTTP || msg == "" {
+				t.Fatalf("DescribePgError(%s) = (%q, %d, %q), want (%q, %d)", tc.sqlState, code, status, msg, tc.wantCode, tc.wantHTTP)
+			}
+		}
+		if code, status, _ := postgres.DescribePgError(context.Canceled); code != "" || status != 0 {
+			t.Fatalf("expected non-PgError to return empty, got (%q, %d)", code, status)
 		}
 	})
 }

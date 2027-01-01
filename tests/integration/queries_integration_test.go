@@ -88,6 +88,30 @@ func TestSqlWorkbenchQueriesCancelAndHistoryIntegration(t *testing.T) {
 		t.Fatalf("expected the explain request to enforce the read-only policy: %d %s", resp.StatusCode, body)
 	}
 
+	// Explicitly requesting mode="query_role" before a dedicated query role is configured returns 409 query_role_required
+	resp, body = ts.RequestJSON(http.MethodPost, queriesPath, map[string]any{
+		"mode": "query_role",
+		"sql":  "SELECT 1;",
+	}, cookie)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("mode=query_role without query role status = %d, want 409: %s", resp.StatusCode, string(body))
+	}
+
+	// Invalid mode and oversized SQL return 400
+	resp, _ = ts.RequestJSON(http.MethodPost, queriesPath, map[string]any{
+		"mode": "superuser_rw",
+		"sql":  "SELECT 1;",
+	}, cookie)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid mode status = %d, want 400", resp.StatusCode)
+	}
+	resp, _ = ts.RequestJSON(http.MethodPost, queriesPath, map[string]any{
+		"sql": "SELECT '" + strings.Repeat("a", 65*1024) + "';",
+	}, cookie)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("oversized SQL status = %d, want 400", resp.StatusCode)
+	}
+
 	// Enable dedicated read-only query role via PATCH /servers/:id and verify subsequent queries switch to QueryUser
 	resp, body = ts.RequestJSON(http.MethodPatch, "/api/v1/servers/"+srv.ID, map[string]any{
 		"queryConnectionEnabled": true,
@@ -295,5 +319,103 @@ func TestSqlWorkbenchQueriesCancelAndHistoryIntegration(t *testing.T) {
 		if !seenStatuses[want] {
 			t.Fatalf("expected status %q in query_history, saw %+v", want, seenStatuses)
 		}
+	}
+
+	// Verify cursor pagination on /query-history
+	var page1 biz.QueryHistoryPageDTO
+	ts.MustJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/query-history?databaseId=%s&limit=2", srv.ID, maintDBID), nil, cookie, http.StatusOK, &page1)
+	if len(page1.Items) != 2 || !page1.HasMore || page1.NextCursor == "" {
+		t.Fatalf("expected paginated first page with nextCursor, got %+v", page1)
+	}
+	var page2 biz.QueryHistoryPageDTO
+	ts.MustJSON(http.MethodGet, fmt.Sprintf("/api/v1/servers/%s/query-history?databaseId=%s&limit=2&cursor=%s", srv.ID, maintDBID, page1.NextCursor), nil, cookie, http.StatusOK, &page2)
+	if len(page2.Items) == 0 || page2.Items[0].ID == page1.Items[0].ID || page2.Items[0].ID == page1.Items[1].ID {
+		t.Fatalf("expected distinct second page items, page1=%+v page2=%+v", page1.Items, page2.Items)
+	}
+}
+
+func TestSavedQueriesCRUDAndValidationIntegration(t *testing.T) {
+	pg := acquirePostgresTarget(t)
+	ts := NewTestServer(t, "", nil)
+	cookie := bootstrapSignedInAdmin(t, ts)
+
+	srv1 := registerTestServer(t, ts, pg, cookie, "Saved Queries PG 1", false)
+	srv2 := registerTestServer(t, ts, pg, cookie, "Saved Queries PG 2", false)
+	db1ID := lookupDatabaseID(t, ts, cookie, srv1.ID, pg.Database)
+
+	savedPath := "/api/v1/servers/" + srv1.ID + "/saved-queries"
+
+	// 1. Validation rejections
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+		want int
+	}{
+		{name: "empty name", body: map[string]any{"databaseId": db1ID, "name": "   ", "sql": "SELECT 1"}, want: http.StatusBadRequest},
+		{name: "overlong name", body: map[string]any{"databaseId": db1ID, "name": strings.Repeat("x", 121), "sql": "SELECT 1"}, want: http.StatusBadRequest},
+		{name: "oversized sql", body: map[string]any{"databaseId": db1ID, "name": "Too big", "sql": "SELECT '" + strings.Repeat("a", 65*1024) + "'"}, want: http.StatusBadRequest},
+		{name: "credential sql", body: map[string]any{"databaseId": db1ID, "name": "Bad cred", "sql": "ALTER ROLE app PASSWORD 'secret'"}, want: http.StatusBadRequest},
+		{name: "non-readonly sql", body: map[string]any{"databaseId": db1ID, "name": "Write query", "sql": "DELETE FROM public.users"}, want: http.StatusBadRequest},
+		{name: "unknown database", body: map[string]any{"databaseId": "dbr_missing", "name": "Missing DB", "sql": "SELECT 1"}, want: http.StatusNotFound},
+	} {
+		resp, raw := ts.RequestJSON(http.MethodPost, savedPath, tc.body, cookie)
+		if resp.StatusCode != tc.want {
+			t.Fatalf("saved query validation %s: status = %d, want %d: %s", tc.name, resp.StatusCode, tc.want, string(raw))
+		}
+	}
+
+	// 2. Create two valid saved queries
+	var q1 biz.SavedQuery
+	ts.MustJSON(http.MethodPost, savedPath, map[string]any{
+		"databaseId": db1ID,
+		"name":       "Active connections",
+		"sql":        "SELECT pid, state FROM pg_stat_activity LIMIT 20;",
+	}, cookie, http.StatusCreated, &q1)
+	if !strings.HasPrefix(q1.ID, "fav_") || q1.DatabaseID != db1ID || q1.DatabaseName != pg.Database || q1.Name != "Active connections" {
+		t.Fatalf("unexpected created saved query: %+v", q1)
+	}
+
+	time.Sleep(5 * time.Millisecond)
+	var q2 biz.SavedQuery
+	ts.MustJSON(http.MethodPost, savedPath, map[string]any{
+		"databaseId": db1ID,
+		"name":       "Database sizes",
+		"sql":        "SELECT datname, pg_database_size(datname) FROM pg_database;",
+	}, cookie, http.StatusCreated, &q2)
+
+	// 3. List saved queries for srv1 returns both; srv2 is isolated and empty
+	var list1 struct {
+		Queries []biz.SavedQuery `json:"queries"`
+	}
+	ts.MustJSON(http.MethodGet, savedPath, nil, cookie, http.StatusOK, &list1)
+	if len(list1.Queries) != 2 {
+		t.Fatalf("expected 2 saved queries on srv1, got %+v", list1.Queries)
+	}
+
+	var list2 struct {
+		Queries []biz.SavedQuery `json:"queries"`
+	}
+	ts.MustJSON(http.MethodGet, "/api/v1/servers/"+srv2.ID+"/saved-queries", nil, cookie, http.StatusOK, &list2)
+	if len(list2.Queries) != 0 {
+		t.Fatalf("expected 0 saved queries on srv2, got %+v", list2.Queries)
+	}
+
+	// 4. Cross-server delete returns 404; own-server delete returns 204; repeat delete returns 404
+	resp, _ := ts.RequestJSON(http.MethodDelete, "/api/v1/servers/"+srv2.ID+"/saved-queries/"+q1.ID, nil, cookie)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("cross-server delete status = %d, want 404", resp.StatusCode)
+	}
+	resp, _ = ts.RequestJSON(http.MethodDelete, savedPath+"/"+q1.ID, nil, cookie)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete saved query status = %d, want 204", resp.StatusCode)
+	}
+	resp, _ = ts.RequestJSON(http.MethodDelete, savedPath+"/"+q1.ID, nil, cookie)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("second delete saved query status = %d, want 404", resp.StatusCode)
+	}
+
+	ts.MustJSON(http.MethodGet, savedPath, nil, cookie, http.StatusOK, &list1)
+	if len(list1.Queries) != 1 || list1.Queries[0].ID != q2.ID {
+		t.Fatalf("expected only q2 remaining, got %+v", list1.Queries)
 	}
 }

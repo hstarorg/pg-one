@@ -22,11 +22,38 @@ test("create LOGIN and NOLOGIN group roles, manage memberships, apply app_ro gra
   await expect(page).toHaveURL(/\/roles\/\d+$/);
   await expect(page.getByRole("heading", { name: groupName })).toBeVisible();
 
-  // 2. Create a SCRAM-SHA-256 LOGIN role and grant + revoke membership in the NOLOGIN group role
+  // 2. Create a SCRAM-SHA-256 LOGIN role (verify generate-random auto-reveal, show/hide toggle, and reset on toggle/reopen)
   await page.getByRole("button", { name: "Create role", exact: true }).click();
   await expect(createDialog).toBeVisible();
   await createDialog.getByLabel("Role name").fill(roleName);
-  await createDialog.getByLabel("Initial password").fill(secretPass);
+  const initialPassInput = createDialog.getByLabel("Initial password");
+  await expect(initialPassInput).toHaveAttribute("type", "password");
+  await createDialog.getByRole("button", { name: "Generate & copy random" }).click();
+  await expect(initialPassInput).toHaveAttribute("type", "text");
+  expect((await initialPassInput.inputValue()).length).toBeGreaterThanOrEqual(16);
+  await expect(createDialog.getByRole("button", { name: "Generated & copied!" })).toBeVisible();
+  await createDialog.getByRole("button", { name: "Hide password" }).click();
+  await expect(initialPassInput).toHaveAttribute("type", "password");
+  await createDialog.getByRole("button", { name: "Show password" }).click();
+  await expect(initialPassInput).toHaveAttribute("type", "text");
+
+  // Unchecking/rechecking LOGIN and closing/reopening the dialog must reset visibility back to hidden
+  const loginCheckbox = createDialog.getByRole("checkbox", { name: /Allow direct client login/ });
+  await loginCheckbox.click();
+  await expect(initialPassInput).not.toBeVisible();
+  await loginCheckbox.click();
+  await expect(initialPassInput).toHaveAttribute("type", "password");
+
+  await createDialog.getByRole("button", { name: "Show password" }).click();
+  await expect(initialPassInput).toHaveAttribute("type", "text");
+  await createDialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(createDialog).not.toBeVisible();
+
+  await page.getByRole("button", { name: "Create role", exact: true }).click();
+  await expect(createDialog).toBeVisible();
+  await expect(initialPassInput).toHaveAttribute("type", "password");
+  await createDialog.getByLabel("Role name").fill(roleName);
+  await initialPassInput.fill(secretPass);
   await createDialog.getByRole("button", { name: "Create role", exact: true }).click();
   await expect(createDialog).not.toBeVisible();
   await expect(page).toHaveURL(/\/roles\/\d+$/);
@@ -58,4 +85,72 @@ test("create LOGIN and NOLOGIN group roles, manage memberships, apply app_ro gra
   await expect(page.getByText("PASSWORD '********'")).toBeVisible();
   await expect(page.locator("body")).not.toContainText(secretPass);
   await expect(page.locator("body")).not.toContainText("SCRAM-SHA-256$");
+});
+
+test("toggles login, resets passwords, applies app_owner and app_rw templates, and revokes direct grants", async ({
+  authedPage: page,
+}) => {
+  const suffix = uniqueSuffix();
+  const ownerRole = `owner_e2e_${suffix}`;
+  const rwRole = `rw_e2e_${suffix}`;
+  const appSchema = `app_${suffix}`;
+
+  await page.getByRole("link", { name: "Roles & Grants", exact: true }).click();
+  await expect(page).toHaveURL(/\/roles$/);
+
+  const createDialog = page.getByRole("dialog", { name: "Create PostgreSQL user role" });
+  const createLoginRole = async (name: string) => {
+    await page.getByRole("button", { name: "Create role", exact: true }).click();
+    await expect(createDialog).toBeVisible();
+    await createDialog.getByLabel("Role name").fill(name);
+    await createDialog.getByLabel("Initial password").fill("InitialRole99!Pass");
+    await createDialog.getByRole("button", { name: "Create role", exact: true }).click();
+    await expect(createDialog).not.toBeVisible();
+    await expect(page.getByRole("heading", { name })).toBeVisible();
+  };
+
+  // 1. Create owner role -> Disable/Enable login -> Generated & Custom password reset
+  await createLoginRole(ownerRole);
+
+  await page.getByRole("button", { name: "Disable login" }).click();
+  await expect(page.getByText(new RegExp(`Disabled LOGIN on "${ownerRole}"`))).toBeVisible();
+  await page.getByRole("button", { name: "Enable login" }).click();
+  await expect(page.getByText(new RegExp(`Re-enabled LOGIN on "${ownerRole}"`))).toBeVisible();
+
+  await page.getByRole("button", { name: "Reset password" }).click();
+  const resetDialog = page.getByRole("dialog");
+  await resetDialog.getByRole("button", { name: "Generate & reset password" }).click();
+  await expect(resetDialog).not.toBeVisible();
+  await expect(page.getByText(/Copy one-time generated secret now: pg1_/)).toBeVisible();
+
+  await page.getByRole("button", { name: "Reset password" }).click();
+  await resetDialog.getByLabel("New password (optional)").fill("CustomReset99!E2E");
+  await resetDialog.getByRole("button", { name: "Set password" }).click();
+  await expect(resetDialog).not.toBeVisible();
+  await expect(page.getByText(new RegExp(`Updated password for "${ownerRole}" via SCRAM-SHA-256 verifier`))).toBeVisible();
+
+  // 2. Apply app_owner template with "+ Create new app schema…"
+  await page.getByRole("button", { name: "Grant template" }).click();
+  const grantDialog = page.getByRole("dialog");
+  await grantDialog.getByRole("button", { name: /app_owner/ }).click();
+  await grantDialog.getByLabel("Target boundary (Schema vs Whole DB)").click();
+  await page.getByRole("option", { name: "+ Create new app schema…" }).click();
+  await grantDialog.getByLabel("New application schema name").fill(appSchema);
+  await grantDialog.getByRole("button", { name: "Execute grant manifest" }).click();
+  await expect(grantDialog).not.toBeVisible();
+  await expect(page.getByText(new RegExp(`Applied app_owner template`))).toBeVisible();
+  await expect(page.getByText("app_owner · Schema Owner")).toBeVisible();
+
+  // 3. Create rw role -> apply app_rw template on appSchema -> revoke direct schema grant
+  await createLoginRole(rwRole);
+  await page.getByRole("button", { name: "Grant template" }).click();
+  await grantDialog.getByRole("button", { name: /app_rw/ }).click();
+  await grantDialog.getByLabel("Target boundary (Schema vs Whole DB)").click();
+  await page.getByRole("option", { name: new RegExp(appSchema) }).click();
+  await grantDialog.getByRole("button", { name: "Execute grant manifest" }).click();
+  await expect(grantDialog).not.toBeVisible();
+  await expect(page.getByText("app_rw · Read-Write Data")).toBeVisible();
+
+  await page.getByRole("button", { name: "Revoke schema" }).first().click();
+  await expect(page.getByText(/Revoked direct SCHEMA/)).toBeVisible();
 });

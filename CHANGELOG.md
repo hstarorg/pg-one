@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.0 - 2027-01-01
+
+### Features
+
+- (web) Add i18n core infrastructure and locale dictionaries
+- (web) Add language switcher and localize shell, auth, and server views
+- (web) Localize catalog, roles, sql workbench, tickets, and backups
+- (tests) Add Playwright V8 frontend coverage reporting
+- (web) Add password visibility toggle and copy feedback in create role modal
+
+### Bug Fixes
+
+- (web) Harden clipboard copy and client ID generation under plain HTTP
+
 ## 0.1.0 - 2026-12-29
 
 ### Features
